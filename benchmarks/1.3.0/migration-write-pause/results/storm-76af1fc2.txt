@@ -1,0 +1,6 @@
+build=76af1fc2 rep=1 lists=256 list_kb=1000 rate=10000 moves=600000 capture_pause_ms=4 write_pause_ms=2123 migration_s=60.76 ended_under_load=no mismatches=0
+build=76af1fc2 rep=1   Slots 13513-13513 captured in 493 round(s), 9153 key(s) taken again; writes held 4 ms at most, 2117 ms in all
+build=76af1fc2 rep=2 lists=256 list_kb=1000 rate=10000 moves=600000 capture_pause_ms=4 write_pause_ms=2062 migration_s=60.85 ended_under_load=no mismatches=0
+build=76af1fc2 rep=2   Slots 13513-13513 captured in 479 round(s), 9261 key(s) taken again; writes held 4 ms at most, 2055 ms in all
+build=76af1fc2 rep=3 lists=256 list_kb=1000 rate=10000 moves=600000 capture_pause_ms=4 write_pause_ms=1934 migration_s=60.88 ended_under_load=no mismatches=0
+build=76af1fc2 rep=3   Slots 13513-13513 captured in 449 round(s), 9371 key(s) taken again; writes held 4 ms at most, 1928 ms in all

@@ -1563,7 +1563,6 @@ fn a_reply_the_client_turned_off_does_not_count() {
 
 // ── Replicas ──────────────────────────────────────────────────────────────────
 
-#[cfg(target_os = "linux")]
 fn info_number(server: &Server, name: &str) -> u64 {
     server.info_field(name).parse().unwrap()
 }
@@ -1667,4 +1666,424 @@ fn a_replica_drains_after_its_sync_and_is_dropped_only_when_it_stays_over() {
         stop.store(true, Ordering::Relaxed);
         writing.join().unwrap();
     }
+}
+
+// ── Pub/Sub backpressure (drop | disconnect) ──────────────────────────────────
+
+fn client_list_field(list: &str, needle: &str, field: &str) -> u64 {
+    let line = list
+        .lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line matching {needle:?} in {list}"));
+    line.split(' ')
+        .find_map(|f| f.strip_prefix(&format!("{field}=")))
+        .unwrap_or_else(|| panic!("no {field}= in {line}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn pubsub_backpressure_config_set_get_and_rewrite_round_trip() {
+    let _turn = serial();
+    let server = Server::start_with_config("tokio", Some("pubsub-backpressure disconnect\n"));
+    assert_eq!(server.get("pubsub-backpressure"), "disconnect");
+
+    let bad = server
+        .conn()
+        .cmd(&["CONFIG", "SET", "pubsub-backpressure", "block"]);
+    assert!(matches!(bad, V::Err(_)), "{bad:?}");
+    assert_eq!(server.get("pubsub-backpressure"), "disconnect");
+
+    assert!(
+        server
+            .conn()
+            .cmd(&["CONFIG", "SET", "pubsub-backpressure", "drop"])
+            .ok()
+    );
+    assert_eq!(server.get("pubsub-backpressure"), "drop");
+
+    assert!(server.conn().cmd(&["CONFIG", "REWRITE"]).ok());
+    let written = std::fs::read_to_string(server.dir.join("kividb.conf")).unwrap();
+    assert!(
+        written.lines().any(|l| l == "pubsub-backpressure drop"),
+        "{written}"
+    );
+
+    let server = server.restart("tokio");
+    assert_eq!(server.get("pubsub-backpressure"), "drop");
+}
+
+#[test]
+fn slow_subscriber_in_drop_mode_stays_connected_and_resumes_after_reading() {
+    let _turn = serial();
+    for &io_model in io_models() {
+        let server = Server::start(io_model);
+        assert!(
+            server
+                .conn()
+                .cmd(&["CONFIG", "SET", "pubsub-backpressure", "drop"])
+                .ok()
+        );
+        server.config_set("pubsub 1mb 0 0");
+
+        let mut sub = subscriber(&server, "ch");
+        let mut pub_conn = server.conn();
+        let payload = "p".repeat(512 * 1024);
+
+        let mut queued = 0usize;
+        let mut dropped = 0usize;
+        for _ in 0..20 {
+            match pub_conn.cmd(&["PUBLISH", "ch", &payload]).i() {
+                1 => queued += 1,
+                0 => dropped += 1,
+                other => panic!("{io_model}: unexpected PUBLISH count {other}"),
+            }
+        }
+        assert!(queued >= 1, "{io_model}: expected at least 1 queued");
+        assert!(dropped >= 1, "{io_model}: expected at least 1 dropped");
+        assert_eq!(
+            info_number(&server, "client_output_buffer_limit_disconnections"),
+            0,
+            "{io_model}"
+        );
+        assert_eq!(
+            info_number(&server, "pubsub_dropped_messages"),
+            dropped as u64,
+            "{io_model}"
+        );
+
+        let list = pub_conn.cmd(&["CLIENT", "LIST"]).text();
+        assert_eq!(
+            client_list_field(&list, " sub=1 ", "pubsub-dropped"),
+            dropped as u64,
+            "{io_model}: {list}"
+        );
+
+        // PING and SUBSCRIBE replies still arrive while messages were dropped.
+        sub.send(&[b"PING", b"hi"]);
+        sub.send(&[b"SUBSCRIBE", b"ch2"]);
+
+        let mut got_messages = 0usize;
+        let mut got_pong = false;
+        let mut got_sub2 = false;
+        while !(got_pong && got_sub2 && got_messages == queued) {
+            let frame = sub.read().expect("subscriber should stay connected");
+            if let V::Arr(items) = frame {
+                match items.first().map(V::text).as_deref() {
+                    Some("message") => got_messages += 1,
+                    Some("pong") => {
+                        assert_eq!(items.get(1).map(V::text).as_deref(), Some("hi"));
+                        got_pong = true;
+                    }
+                    Some("subscribe") => {
+                        assert_eq!(items.get(1).map(V::text).as_deref(), Some("ch2"));
+                        got_sub2 = true;
+                    }
+                    other => panic!("{io_model}: unexpected frame {other:?}"),
+                }
+            }
+        }
+        assert_eq!(got_messages, queued, "{io_model}");
+
+        // Once drained, delivery resumes.
+        assert_eq!(pub_conn.cmd(&["PUBLISH", "ch", "after-drain"]), V::Int(1));
+        match sub.read().expect("resumed message") {
+            V::Arr(items) => {
+                assert_eq!(items[0].text(), "message");
+                assert_eq!(items[1].text(), "ch");
+                assert_eq!(items[2].text(), "after-drain");
+            }
+            other => panic!("{io_model}: {other:?}"),
+        }
+
+        // CONFIG RESETSTAT clears pubsub_dropped_messages.
+        assert!(pub_conn.cmd(&["CONFIG", "RESETSTAT"]).ok());
+        assert_eq!(
+            info_number(&server, "pubsub_dropped_messages"),
+            0,
+            "{io_model}"
+        );
+    }
+}
+
+#[test]
+fn drop_mode_handles_pattern_shard_and_resp3_subscribers() {
+    let _turn = serial();
+    for &io_model in io_models() {
+        let server = Server::start(io_model);
+        assert!(
+            server
+                .conn()
+                .cmd(&["CONFIG", "SET", "pubsub-backpressure", "drop"])
+                .ok()
+        );
+        server.config_set("pubsub 1mb 0 0");
+        let payload = "x".repeat(512 * 1024);
+        let mut pub_conn = server.conn();
+
+        // Pattern subscriber.
+        let mut psub = server.conn();
+        assert!(matches!(
+            psub.cmd(&["PSUBSCRIBE", "pat:*"]),
+            V::Arr(ref a) if a[0].text() == "psubscribe"
+        ));
+        let mut pdropped = 0;
+        for _ in 0..16 {
+            if pub_conn.cmd(&["PUBLISH", "pat:1", &payload]).i() == 0 {
+                pdropped += 1;
+            }
+        }
+        assert!(pdropped >= 1, "{io_model}: pattern drops");
+        assert!(
+            !psub.closed_within(Duration::from_millis(200)),
+            "{io_model}"
+        );
+
+        // Shard subscriber + SPUBLISH.
+        let mut ssub = server.conn();
+        assert!(matches!(
+            ssub.cmd(&["SSUBSCRIBE", "sh"]),
+            V::Arr(ref a) if a[0].text() == "ssubscribe"
+        ));
+        let mut sdropped = 0;
+        for _ in 0..16 {
+            if pub_conn.cmd(&["SPUBLISH", "sh", &payload]).i() == 0 {
+                sdropped += 1;
+            }
+        }
+        assert!(sdropped >= 1, "{io_model}: shard drops");
+        assert!(
+            !ssub.closed_within(Duration::from_millis(200)),
+            "{io_model}"
+        );
+
+        // RESP3 subscriber + CLIENT INFO.
+        let mut r3 = server.conn();
+        assert!(matches!(r3.cmd(&["HELLO", "3"]), V::Arr(_)));
+        assert!(matches!(
+            r3.cmd(&["SUBSCRIBE", "r3"]),
+            V::Arr(ref a) if a[0].text() == "subscribe"
+        ));
+        let mut r3_dropped = 0u64;
+        for _ in 0..16 {
+            if pub_conn.cmd(&["PUBLISH", "r3", &payload]).i() == 0 {
+                r3_dropped += 1;
+            }
+        }
+        assert!(r3_dropped >= 1, "{io_model}: resp3 drops");
+        r3.send(&[b"CLIENT", b"INFO"]);
+        let client_info = loop {
+            match r3.read().expect("resp3 subscriber stays connected") {
+                V::Bulk(b) => break String::from_utf8_lossy(&b).into_owned(),
+                V::Arr(_) => continue,
+                other => panic!("{io_model}: unexpected CLIENT INFO reply {other:?}"),
+            }
+        };
+        assert_eq!(
+            client_list_field(&client_info, "id=", "pubsub-dropped"),
+            r3_dropped,
+            "{io_model}: {client_info}"
+        );
+    }
+}
+
+#[test]
+fn switching_from_drop_to_disconnect_closes_subscriber_over_soft_limit() {
+    let _turn = serial();
+    for &io_model in io_models() {
+        let server = Server::start(io_model);
+        assert!(
+            server
+                .conn()
+                .cmd(&["CONFIG", "SET", "pubsub-backpressure", "drop"])
+                .ok()
+        );
+        server.config_set("pubsub 0 1mb 1");
+
+        let mut sub = subscriber(&server, "slow");
+        let mut pub_conn = server.conn();
+        let payload = "s".repeat(4 * MB);
+        for _ in 0..6 {
+            pub_conn.cmd(&["PUBLISH", "slow", &payload]);
+        }
+
+        // Stays connected past soft_seconds while in drop mode (check via
+        // PUBSUB NUMSUB without reading from `sub`, so its queue stays full).
+        std::thread::sleep(Duration::from_secs(3));
+        let numsub = pub_conn.cmd(&["PUBSUB", "NUMSUB", "slow"]);
+        let still = match numsub {
+            V::Arr(items) => items[1].i(),
+            other => panic!("{io_model}: {other:?}"),
+        };
+        assert_eq!(still, 1, "{io_model}: subscriber disconnected in drop mode");
+
+        // Switching back to disconnect lets the soft-limit timer close it.
+        assert!(
+            pub_conn
+                .cmd(&["CONFIG", "SET", "pubsub-backpressure", "disconnect"])
+                .ok()
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let numsub = pub_conn.cmd(&["PUBSUB", "NUMSUB", "slow"]);
+            if let V::Arr(items) = numsub
+                && items[1].i() == 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{io_model}: subscriber was not closed within 3s after switching to disconnect"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            sub.closed_within(Duration::from_secs(5)),
+            "{io_model}: subscriber socket was not closed after switching to disconnect"
+        );
+    }
+}
+
+// ── client-query-buffer-limit ─────────────────────────────────────────────────
+
+/// How a request is taken under a `client-query-buffer-limit` of 1 MB: sent
+/// whole, whether the client is then closed, and what it was answered.
+fn sent_under_a_1mb_query_limit(server: &Server, request: Vec<u8>) -> (bool, Vec<u8>) {
+    let mut c = server.conn();
+    let mut writer = c.writer.try_clone().unwrap();
+    let sending = std::thread::spawn(move || {
+        // Refused part way when the server closes first.
+        let _ = writer.write_all(&request);
+        // The end of what is sent, for a client that is kept.
+        let _ = writer.write_all(&encode(&[b"ECHO", b"the end"]));
+    });
+    let mut got = Vec::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    let closed = loop {
+        match c.reader.read(&mut chunk) {
+            Ok(0) => break true,
+            Ok(n) => got.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(e) => panic!("neither closed nor answered: {e}"),
+        }
+        if got.ends_with(b"$7\r\nthe end\r\n") {
+            break false;
+        }
+    };
+    sending.join().unwrap();
+    (closed, got)
+}
+
+/// `client-query-buffer-limit` holds every client, waiting or not, by what
+/// Redis 8.12 counts: the argument still arriving, its line end included,
+/// and the arguments a transaction has queued. The arguments of a request
+/// that have arrived, and the commands of a pipeline, are not counted
+/// together. A client past it is closed without an error, after the replies
+/// it is owed, and counted.
+#[test]
+fn the_query_buffer_limit_holds_every_request() {
+    let _turn = serial();
+    for &io_model in io_models() {
+        let server = Server::start(io_model);
+        let limit = |value: &str| {
+            let set = server
+                .conn()
+                .cmd(&["CONFIG", "SET", "client-query-buffer-limit", value]);
+            assert!(set.ok(), "{set:?}");
+        };
+        limit("1mb");
+        let value = |len: usize| vec![b'x'; len];
+        let transaction = |commands: usize| {
+            let mut sent = encode(&[b"MULTI"]);
+            for _ in 0..commands {
+                sent.extend(encode(&[b"SET", b"t", &value(100_000)]));
+            }
+            sent.extend(encode(&[b"EXEC"]));
+            sent
+        };
+        let many: Vec<Vec<u8>> = (0..50)
+            .map(|i| format!("k{i}").into_bytes())
+            .flat_map(|key| [key, value(100_000)])
+            .collect();
+        let mut mset: Vec<&[u8]> = vec![b"MSET"];
+        mset.extend(many.iter().map(Vec::as_slice));
+
+        let mut closed_so_far = 0;
+        for (what, sent, closes) in [
+            // The argument and its line end come to the limit.
+            (
+                "at the limit",
+                encode(&[b"SET", b"k", &value(MB - 2)]),
+                false,
+            ),
+            ("a byte over", encode(&[b"SET", b"k", &value(MB - 1)]), true),
+            ("three times", encode(&[b"SET", b"k", &value(3 * MB)]), true),
+            ("5 MB of small arguments", encode(&mset), false),
+            (
+                "a 5 MB pipeline",
+                encode(&[b"SET", b"p", &value(50)]).repeat(5 * MB / 80),
+                false,
+            ),
+            (
+                "a 5 MB pipeline of 100 KB values",
+                encode(&[b"SET", b"p", &value(100_000)]).repeat(50),
+                false,
+            ),
+            ("a 500 KB transaction", transaction(5), false),
+            ("a 3 MB transaction", transaction(30), true),
+        ] {
+            let (closed, got) = sent_under_a_1mb_query_limit(&server, sent);
+            assert_eq!(closed, closes, "{io_model}: {what}");
+            assert!(
+                !got.windows(4).any(|w| w == b"-ERR"),
+                "{io_model}: {what}: {:?}",
+                String::from_utf8_lossy(&got)
+            );
+            closed_so_far += u32::from(closes);
+            assert_eq!(
+                server.info_field("client_query_buffer_limit_disconnections"),
+                closed_so_far.to_string(),
+                "{io_model}: {what}"
+            );
+        }
+        assert_eq!(server.conn().cmd(&["EXISTS", "t"]), V::Int(1));
+
+        // Set while a request is arriving: the next bytes are held to it.
+        limit("10mb");
+        let mut c = server.conn();
+        let big = encode(&[b"SET", b"live", &value(5 * MB)]);
+        c.writer.write_all(&big[..3 * MB]).unwrap();
+        assert_eq!(server.conn().cmd(&["EXISTS", "live"]), V::Int(0));
+        limit("1mb");
+        let _ = c.writer.write_all(&big[3 * MB..3 * MB + 100_000]);
+        assert!(c.closed_within(Duration::from_secs(10)), "{io_model}");
+        limit("10mb");
+        let mut c = server.conn();
+        c.writer.write_all(&big).unwrap();
+        assert_eq!(c.read(), Some(V::Str("OK".into())), "{io_model}");
+    }
+}
+
+/// What a master sends its replica is not held to the replica's
+/// `client-query-buffer-limit`, as in Redis.
+#[test]
+fn a_masters_stream_is_not_held_to_the_query_buffer_limit() {
+    let _turn = serial();
+    let master = Server::start("tokio");
+    let replica = Server::start_replica(&master);
+    let set = replica
+        .conn()
+        .cmd(&["CONFIG", "SET", "client-query-buffer-limit", "1mb"]);
+    assert!(set.ok(), "{set:?}");
+    let mut m = master.conn();
+    assert!(m.cmd(&["SET", "big", &"v".repeat(4 * MB)]).ok());
+    assert_eq!(m.cmd(&["WAIT", "1", "10000"]), V::Int(1));
+    assert_eq!(
+        replica.conn().cmd(&["STRLEN", "big"]),
+        V::Int(4 * MB as i64)
+    );
+    assert_eq!(
+        replica.info_field("client_query_buffer_limit_disconnections"),
+        "0"
+    );
 }

@@ -339,58 +339,7 @@ fn rdb_read_compressed_at_most(r: &mut impl Read, n: u64, max_len: u64) -> io::R
         return Err(super::invalid("a compressed string of a bad length"));
     }
     let data = super::read_vec(r, compressed as usize)?;
-    lzf_decompress(&data, original as usize)
-}
-
-/// `data`, LZF-compressed as Redis compresses a string (liblzf's format: a
-/// run of up to 32 literal bytes, or a copy of 3 to 264 bytes from up to
-/// 8 KiB back), decompressed to exactly `original` bytes, into memory that
-/// is asked for (not assumed): an error, not an abort, if it cannot be had.
-fn lzf_decompress(data: &[u8], original: usize) -> io::Result<Vec<u8>> {
-    let bad = || super::invalid("a compressed string that does not decompress");
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(original).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "no memory for a compressed string",
-        )
-    })?;
-    let mut at = 0;
-    while at < data.len() {
-        let ctrl = usize::from(data[at]);
-        at += 1;
-        if ctrl < 32 {
-            let run = ctrl + 1;
-            let literal = data.get(at..at + run).ok_or_else(bad)?;
-            if out.len() + run > original {
-                return Err(bad());
-            }
-            out.extend_from_slice(literal);
-            at += run;
-            continue;
-        }
-        let mut len = ctrl >> 5;
-        if len == 7 {
-            len += usize::from(*data.get(at).ok_or_else(bad)?);
-            at += 1;
-        }
-        let back = ((ctrl & 0x1f) << 8) + usize::from(*data.get(at).ok_or_else(bad)?) + 1;
-        at += 1;
-        let len = len + 2;
-        if back > out.len() || out.len() + len > original {
-            return Err(bad());
-        }
-        // Byte by byte: a copy may overlap what it makes.
-        let from = out.len() - back;
-        for i in 0..len {
-            let byte = out[from + i];
-            out.push(byte);
-        }
-    }
-    if out.len() != original {
-        return Err(bad());
-    }
-    Ok(out)
+    crate::snapshot::lzf::decompress(&data, original as usize)
 }
 
 /// An RDB length, and whether it is a special encoding's number instead.

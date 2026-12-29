@@ -152,8 +152,12 @@ pub const QUERY_BUFFER_PEAK_SAMPLE_INTERVAL: std::time::Duration =
 /// Redis releases or trims an idle private query buffer after this interval.
 #[cfg(test)]
 pub const QUERY_BUFFER_IDLE_RESIZE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
-/// The most one request may come to (Redis's `client-query-buffer-limit`).
-const REQUEST_MAX: usize = 1024 * 1024 * 1024;
+/// The most one request may come to in all, its arguments that have arrived
+/// included, unless `client-query-buffer-limit` is higher.
+pub const REQUEST_MAX: usize = 1024 * 1024 * 1024;
+/// The lowest `client-query-buffer-limit` can be set to: below it, the
+/// setting is not looked up.
+pub const QUERY_BUFFER_LIMIT_MIN: usize = 1024 * 1024;
 /// What a client that has not authenticated may send, as in Redis: a request
 /// of at most this many arguments...
 const UNAUTHENTICATED_ARGS_MAX: i64 = 10;
@@ -184,35 +188,188 @@ fn parse_integer(bytes: &[u8]) -> Option<i64> {
     Some(if negative { -n } else { n })
 }
 
+/// The number in the header line `from` begins with, and how long that line is
+/// with its end, if it is `sigil` and one to three digits, as nearly every
+/// header is. Any other line, and one near the end of what has arrived, is
+/// for the search that reads them all.
+#[inline(always)]
+fn short_header(from: &[u8], sigil: u8) -> Option<(usize, usize)> {
+    short_header_in(u64::from_le_bytes(*from.first_chunk()?), sigil)
+}
+
+/// [`short_header`] of a line whose first 8 bytes are `word`.
+#[inline(always)]
+fn short_header_in(word: u64, sigil: u8) -> Option<(usize, usize)> {
+    let at = |i: u32| (word >> (8 * i)) as u8;
+    let digit = |i: u32| usize::from(at(i).wrapping_sub(b'0'));
+    let first = digit(1);
+    if at(0) != sigil || first > 9 {
+        return None;
+    }
+    if at(2) == b'\r' {
+        return Some((first, 4));
+    }
+    let second = digit(2);
+    if second > 9 {
+        return None;
+    }
+    if at(3) == b'\r' {
+        return Some((first * 10 + second, 5));
+    }
+    let third = digit(3);
+    if third > 9 || at(4) != b'\r' {
+        return None;
+    }
+    Some((first * 100 + second * 10 + third, 6))
+}
+
+/// A `$` header line as it was read last: the same line again, as the lengths
+/// in a pipeline mostly are, is told by one comparison.
+struct Seen {
+    word: u64,
+    mask: u64,
+    len: usize,
+    line: usize,
+}
+
+impl Seen {
+    const NOTHING: Seen = Seen {
+        word: 1,
+        mask: 0,
+        len: 0,
+        line: 0,
+    };
+
+    /// Read the line whose first 8 bytes are `word`: whether it is a short one.
+    #[inline(always)]
+    fn read(&mut self, word: u64) -> bool {
+        if word & self.mask == self.word {
+            return true;
+        }
+        let Some((len, line)) = short_header_in(word, b'$') else {
+            return false;
+        };
+        let mask = u64::MAX >> (64 - 8 * line);
+        *self = Seen {
+            word: word & mask,
+            mask,
+            len,
+            line,
+        };
+        true
+    }
+}
+
+/// Call `ask` with the key (the first argument after the command's name) of
+/// each request in `requests` after the first, which is about to run, up to
+/// `most` requests in all. Returns how many bytes those take. It ends at the
+/// first that has a header that is not short, or has less than 32 bytes
+/// after it begins: the last of a pipeline is not worth a look of its own.
+#[inline(always)]
+pub fn next_keys(requests: &[u8], most: usize, mut ask: impl FnMut(&[u8])) -> usize {
+    /// The longest beginning of a request, up to its key's header, that is
+    /// known again: with a name of up to 14 letters.
+    const START: usize = 24;
+    let word = |at: usize| {
+        let word = requests.get(at..at + 8)?;
+        Some(u64::from_le_bytes(word.try_into().unwrap()))
+    };
+    // How the last request begins, up to its key's header: how long that is
+    // (8 at least), its first and its last 8 bytes, and how many arguments
+    // the request has. The requests of a pipeline are mostly of one command.
+    let (mut start, mut first, mut last, mut arguments) = (8, 0, 0, 0);
+    let (mut key, mut other) = (Seen::NOTHING, Seen::NOTHING);
+    let mut at = 0;
+    'requests: for request in 0..most {
+        let Some(head) = requests
+            .get(at..)
+            .and_then(|rest| rest.first_chunk::<{ START + 8 }>())
+        else {
+            break;
+        };
+        // SAFETY: asked only for 0 and for up to `start`, which is `START` at
+        // most: 8 bytes from there are in `head`.
+        let of = |at: usize| unsafe {
+            debug_assert!(at <= START);
+            u64::from_le_bytes(head.as_ptr().add(at).cast::<[u8; 8]>().read())
+        };
+        if of(0) != first || of(start - 8) != last {
+            let Some((count, line)) = short_header_in(of(0), b'*') else {
+                break;
+            };
+            let Some((name, name_line)) = short_header_in(of(line), b'$') else {
+                break;
+            };
+            let end = line + name_line + name + 2;
+            if count == 0 || end > START {
+                break;
+            }
+            // `*1\r\n$1\r\nx\r\n`, the shortest, is 11 bytes.
+            (start, first, last, arguments) = (end, of(0), of(end - 8), count);
+        }
+        let mut next = at + start;
+        if arguments > 1 {
+            if !key.read(of(start)) {
+                break;
+            }
+            let from = next + key.line;
+            next = from + key.len + 2;
+            if request > 0 {
+                let Some(key) = requests.get(from..next - 2) else {
+                    break;
+                };
+                ask(key);
+            }
+            for _ in 2..arguments {
+                if !word(next).is_some_and(|word| other.read(word)) {
+                    break 'requests;
+                }
+                next += other.line + other.len + 2;
+            }
+        }
+        at = next;
+    }
+    at
+}
+
 fn parse_multibulk<'a>(
     buf: &'a [u8],
     progress: Option<&mut Progress>,
 ) -> Result<Option<Request<'a>>, ProtocolError> {
     let mut progress = progress;
-    let Some(cr) = memchr::memchr(b'\r', buf) else {
-        if buf.len() > LINE_MAX {
-            return Err("too big mbulk count string".into());
+    let (count, mut idx) = if let Some((count, line)) = short_header(buf, b'*') {
+        (count as i64, line)
+    } else {
+        let Some(cr) = memchr::memchr(b'\r', buf) else {
+            if buf.len() > LINE_MAX {
+                return Err("too big mbulk count string".into());
+            }
+            if let Some(progress) = progress.as_deref_mut() {
+                progress.waiting_for(0, 0);
+            }
+            return Ok(None);
+        };
+        if cr + 1 >= buf.len() {
+            if let Some(progress) = progress.as_deref_mut() {
+                progress.waiting_for(0, 0);
+            }
+            return Ok(None);
         }
-        if let Some(progress) = progress.as_deref_mut() {
-            progress.waiting_for(0, 0);
-        }
-        return Ok(None);
+        let count = parse_integer(&buf[1..cr])
+            .filter(|count| *count <= i32::MAX as i64)
+            .ok_or("invalid multibulk length")?;
+        (count, cr + 2)
     };
-    if cr + 1 >= buf.len() {
-        if let Some(progress) = progress.as_deref_mut() {
-            progress.waiting_for(0, 0);
-        }
-        return Ok(None);
-    }
-    let count = parse_integer(&buf[1..cr])
-        .filter(|count| *count <= i32::MAX as i64)
-        .ok_or("invalid multibulk length")?;
-    let mut idx = cr + 2;
     // `*0` and `*-1` are requests for nothing.
     if count <= 0 {
         return Ok(Some((idx, Vec::new())));
     }
-    let mut parts: Vec<&[u8]> = Vec::with_capacity((count as usize).min(64));
+    // A size known when this is compiled takes a third of the instructions.
+    let mut parts: Vec<&[u8]> = if count <= 4 {
+        Vec::with_capacity(4)
+    } else {
+        Vec::with_capacity((count as usize).min(64))
+    };
     for argument in 0..count {
         let argument_start = idx;
         if idx >= buf.len() {
@@ -220,6 +377,14 @@ fn parse_multibulk<'a>(
                 progress.waiting_for(argument_start, count - argument);
             }
             return Ok(None);
+        }
+        if let Some((len, line)) = short_header(&buf[idx..], b'$')
+            && idx + line + len + 2 <= buf.len()
+        {
+            idx += line;
+            parts.push(&buf[idx..idx + len]);
+            idx += len + 2;
+            continue;
         }
         let Some(cr) = memchr::memchr(b'\r', &buf[idx..]) else {
             if buf.len() - idx > LINE_MAX {
@@ -264,6 +429,27 @@ fn parse_multibulk<'a>(
         idx += len + 2;
     }
     Ok(Some((idx, parts)))
+}
+
+/// The first `n` arguments of the request `buf` begins with, if they have
+/// arrived, whether or not the rest has.
+pub fn first_arguments(buf: &[u8], n: usize) -> Option<Vec<&[u8]>> {
+    let (mut at, count) = read_line(buf.strip_prefix(b"*")?, 0)?;
+    if parse_number(count)? < n {
+        return None;
+    }
+    at += 1;
+    let mut arguments = Vec::with_capacity(n);
+    for _ in 0..n {
+        if buf.get(at) != Some(&b'$') {
+            return None;
+        }
+        let (start, len) = read_line(buf, at + 1)?;
+        let end = start.checked_add(parse_number(len)?)?;
+        arguments.push(buf.get(start..end)?);
+        at = end.checked_add(2)?;
+    }
+    Some(arguments)
 }
 
 /// The next request in `buf`, if all of it has arrived.
@@ -500,11 +686,6 @@ impl Progress {
     ) -> Result<Option<Request<'a>>, ProtocolError> {
         if self.waiting || !authenticated {
             if !self.whole(&buf[at..], authenticated)? {
-                if buf.len() - at > REQUEST_MAX {
-                    crate::stats::QUERY_BUFFER_LIMIT_DISCONNECTIONS
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Err("query buffer limit exceeded".into());
-                }
                 self.waiting = true;
                 self.private_query_buffer = true;
                 return Ok(None);
@@ -546,6 +727,34 @@ impl Progress {
         request
     }
 
+    /// What the request that is still arriving, which `request` begins with,
+    /// needs held unread before it can go on, and what it holds in all;
+    /// `None` when none is.
+    ///
+    /// The first is what `client-query-buffer-limit` binds, as in Redis: the
+    /// argument still arriving, by the length it declares. The arguments
+    /// that have arrived whole are not counted, so a request of many can
+    /// come to more than the limit. An argument past the least the limit can
+    /// be is longer than a read, so a turn always ends inside it, and how
+    /// its bytes are split between reads decides nothing.
+    ///
+    /// Asked by the connection loops at the end of a turn that leaves a
+    /// request partly held.
+    pub fn held(&self, request: &[u8]) -> Option<(usize, usize)> {
+        if !self.waiting {
+            return None;
+        }
+        let argument = request.get(self.at..).unwrap_or_default();
+        let declared = match argument.first() {
+            Some(b'$') => memchr::memchr(b'\r', argument)
+                .and_then(|cr| parse_integer(&argument[1..cr]))
+                .and_then(|len| usize::try_from(len).ok())
+                .map(|len| len.saturating_add(2)),
+            _ => None,
+        };
+        Some((declared.unwrap_or(argument.len()), request.len()))
+    }
+
     fn waiting_for(&mut self, at: usize, left: i64) {
         self.waiting = true;
         self.private_query_buffer = true;
@@ -580,6 +789,14 @@ impl Progress {
 
     pub fn take_reserve_hint(&mut self) -> usize {
         std::mem::take(&mut self.reserve_hint)
+    }
+
+    /// The large argument that is arriving has been cut out of the request
+    /// (`big_argument`): it goes on as one with an empty argument there, for
+    /// which no room is asked.
+    pub fn argument_cut_out(&mut self) {
+        self.reserve_hint = 0;
+        self.minimum_capacity = 0;
     }
 
     /// Capacity Redis protects from peak-based shrinking while a bulk is in
@@ -827,6 +1044,109 @@ mod inline_line_ending_tests {
             }
         }
         out
+    }
+
+    /// The headers of one to three digits are read apart from the others: a
+    /// request cut anywhere is still arriving, and lengths on both sides of
+    /// the line are read alike.
+    #[test]
+    fn short_and_long_headers_are_read_alike() {
+        for len in [0, 1, 9, 10, 99, 100, 999, 1000, 12_345] {
+            let argument = vec![b'x'; len];
+            let mut request = format!("*2\r\n$4\r\nECHO\r\n${len}\r\n").into_bytes();
+            request.extend_from_slice(&argument);
+            request.extend_from_slice(b"\r\n");
+            for cut in 0..request.len() {
+                assert_eq!(parse_request(&request[..cut]), Ok(None), "{len} at {cut}");
+            }
+            let whole = Ok(Some((request.len(), vec![&b"ECHO"[..], &argument])));
+            assert_eq!(parse_request(&request), whole);
+            request.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
+            assert_eq!(parse_request(&request), whole);
+        }
+        for wrong in [
+            "*2x\r\n$1\r\na\r\n",
+            "*1\r\n$1x\r\na\r\n",
+            "*1\r\n$-1\r\na\r\n",
+        ] {
+            assert!(parse_request(wrong.as_bytes()).is_err(), "{wrong:?}");
+        }
+        // Zeros before a number, and as many digits as it likes.
+        assert_eq!(
+            parse_request(b"*01\r\n$0004\r\nPING\r\n"),
+            Ok(Some((18, vec![&b"PING"[..]])))
+        );
+    }
+
+    #[test]
+    fn next_keys_are_those_of_the_requests_after_the_first() {
+        let request = |arguments: &[&str]| {
+            let mut request = format!("*{}\r\n", arguments.len());
+            for argument in arguments {
+                request += &format!("${}\r\n{argument}\r\n", argument.len());
+            }
+            request
+        };
+        let get = |key: &str| request(&["GET", key]);
+        let keys = |requests: &str, most| {
+            let mut keys = Vec::new();
+            let bytes = next_keys(requests.as_bytes(), most, |k| {
+                keys.push(String::from_utf8(k.to_vec()).unwrap());
+            });
+            (bytes, keys)
+        };
+        // Its end is not looked at closely: a last request that has room.
+        let end = request(&["SET", "last", &"v".repeat(40)]);
+        let three = get("abc") + &get("defg") + &get("hi") + &end;
+        let whole = ["defg", "hi", "last"].map(String::from).to_vec();
+        assert_eq!(keys(&three, 16), (three.len(), whole.clone()));
+        let two = get("abc").len() + get("defg").len();
+        assert_eq!(keys(&three, 2), (two, vec!["defg".to_string()]));
+        // No key, a request of another shape, and nothing.
+        let pings = request(&["PING"]).repeat(9);
+        assert_eq!(keys(&pings, 16).1, Vec::<String>::new());
+        assert!((1..=pings.len()).contains(&keys(&pings, 16).0));
+        assert_eq!(keys(&"PING\r\n".repeat(9), 16), (0, vec![]));
+        assert_eq!(keys("", 16), (0, vec![]));
+        // Cut anywhere, only keys that have arrived whole.
+        for cut in 0..three.len() {
+            let (_, found) = keys(&three[..cut], 16);
+            assert!(whole.starts_with(&found), "{found:?} at {cut}");
+        }
+        // Commands of several kinds, names of several lengths, each kind
+        // twice in a row: what is known of one request is used for the next.
+        let mut mixed = get("first");
+        let mut wanted = Vec::new();
+        let names = [
+            "GET",
+            "SET",
+            "MGET",
+            "HSET",
+            "PING",
+            "ZRANGEBYSCORE",
+            "INCR",
+            "SET",
+            "X",
+        ];
+        for (i, name) in names.iter().flat_map(|name| [name, name]).enumerate() {
+            let key = format!("key{}", "x".repeat(i * 9));
+            let arguments = match *name {
+                "PING" => vec![*name],
+                "GET" | "INCR" => vec![*name, &key],
+                "SET" => vec![*name, &key, "a value"],
+                _ => vec![*name, &key, "a", "1234567890", ""],
+            };
+            mixed += &request(&arguments);
+            wanted.extend(arguments.get(1).map(|key| key.to_string()));
+        }
+        mixed += &end;
+        wanted.push("last".to_string());
+        assert_eq!(keys(&mixed, 64), (mixed.len(), wanted));
+        // A name past what is known again, and a length past what is there.
+        let long = get("abc") + &request(&["A.NAME.OF.MANY.LETTERS", "key"]) + &end;
+        assert_eq!(keys(&long, 16), (get("abc").len(), vec![]));
+        let past = get("abc") + "*2\r\n$3\r\nGET\r\n$999\r\n" + &"x".repeat(500);
+        assert_eq!(keys(&past, 16).1, Vec::<String>::new());
     }
 
     #[test]

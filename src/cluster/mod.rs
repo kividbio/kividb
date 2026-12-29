@@ -22,6 +22,7 @@ pub mod bus;
 pub(crate) mod came_at;
 pub mod ddl;
 pub(crate) mod followed_imports;
+pub(crate) mod lanes;
 pub(crate) mod migrate_conns;
 pub mod migration;
 pub mod node;
@@ -30,6 +31,7 @@ pub mod persist;
 pub mod routing;
 pub mod search;
 pub mod slot;
+mod start_check;
 
 pub use node::{
     ClientIps, ClusterNode, NODE_ID_ZERO, NodeFlags, NodeId, generate_node_id, is_ipv6_peer,
@@ -48,6 +50,104 @@ use ahash::AHashMap;
 use parking_lot::RwLock;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// The slot table: the owner of each slot, behind its lock, and how many times
+/// it has been locked to be changed, so that what is worked out from the whole
+/// table can be kept until then. And what a search across the cluster asks of
+/// it (`search`): the slots that moved between this node and another lately.
+pub struct SlotTable {
+    owners: RwLock<Box<[Option<NodeId>; CLUSTER_SLOTS]>>,
+    changes: AtomicU64,
+    /// See [`Self::gains`].
+    gains: AtomicU64,
+    /// See [`Self::moved`]. Taken last, and nothing is taken while it is held.
+    moved: parking_lot::Mutex<Vec<(std::time::Instant, migration::Ranges)>>,
+}
+
+/// For how long [`SlotTable::moved`] tells of a move: longer than the parts of
+/// a search are read apart and the two nodes take to both know (`search`).
+const MOVED_KEPT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Slots that moved, as ranges, each lot with how long ago.
+pub(crate) type Moved = Vec<(std::time::Duration, migration::Ranges)>;
+
+impl SlotTable {
+    fn new(owners: Box<[Option<NodeId>; CLUSTER_SLOTS]>) -> Self {
+        Self {
+            owners: RwLock::new(owners),
+            changes: AtomicU64::new(0),
+            gains: AtomicU64::new(0),
+            moved: Default::default(),
+        }
+    }
+
+    /// This node, or the master it replicates, has become the owner of slots; or
+    /// that master has given some up, and this node is about to follow their
+    /// new owner: for a moment it serves none of them, and then all again.
+    /// Said with the table locked, as [`Self::note_moved`] is.
+    fn note_gain(&self) {
+        self.gains.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many times [`Self::note_gain`] was said: between two reads that find
+    /// the same count, no slot this node served went and came back.
+    /// An import that begins, or `SETSLOT IMPORTING`, changes no owner and
+    /// is not counted.
+    pub(crate) fn gains(&self) -> u64 {
+        self.gains.load(Ordering::SeqCst)
+    }
+
+    /// `slots` have moved from this node (or the master it replicates) to
+    /// another, or the other way. Not said of slots given up or first
+    /// assigned here (`DELSLOTS`, `FLUSHSLOTS`, `ADDSLOTS`): no other node
+    /// is about to hear that it has them, or has them no more.
+    fn note_moved(&self, slots: Vec<u16>) {
+        if slots.is_empty() {
+            return;
+        }
+        let ranges = migration::slot_runs(slots);
+        let mut moved = self.moved.lock();
+        moved.retain(|(at, _)| at.elapsed() < MOVED_KEPT);
+        moved.push((std::time::Instant::now(), ranges));
+    }
+
+    /// What [`Self::note_moved`] was told of in the last [`MOVED_KEPT`].
+    pub(crate) fn moved(&self) -> Moved {
+        let mut moved = self.moved.lock();
+        if moved.is_empty() {
+            return Vec::new();
+        }
+        moved.retain(|(at, _)| at.elapsed() < MOVED_KEPT);
+        moved
+            .iter()
+            .map(|(at, ranges)| (at.elapsed(), ranges.clone()))
+            .collect()
+    }
+
+    #[inline(always)]
+    pub fn read(&self) -> parking_lot::RwLockReadGuard<'_, Box<[Option<NodeId>; CLUSTER_SLOTS]>> {
+        self.owners.read()
+    }
+
+    #[cfg(test)]
+    fn try_read(
+        &self,
+    ) -> Option<parking_lot::RwLockReadGuard<'_, Box<[Option<NodeId>; CLUSTER_SLOTS]>>> {
+        self.owners.try_read()
+    }
+
+    #[inline]
+    pub fn write(&self) -> parking_lot::RwLockWriteGuard<'_, Box<[Option<NodeId>; CLUSTER_SLOTS]>> {
+        let owners = self.owners.write();
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        owners
+    }
+
+    /// Counted once the table is locked, before it is changed: a reader that
+    /// finds the count it saw with the table read finds the same table.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst)
+    }
+}
 
 /// State a replica maintains while running for election.
 #[derive(Debug, Clone)]
@@ -389,7 +489,7 @@ pub struct ClusterState {
     /// This node's id. Behind a lock only so `CLUSTER RESET HARD` can replace
     /// it; read through [`Self::myself`].
     myself: RwLock<NodeId>,
-    pub slots: RwLock<Box<[Option<NodeId>; CLUSTER_SLOTS]>>,
+    pub slots: SlotTable,
     pub nodes: RwLock<AHashMap<NodeId, ClusterNode>>,
     pub current_epoch: AtomicU64,
     pub config_path: Option<PathBuf>,
@@ -457,6 +557,11 @@ pub struct ClusterState {
     /// old master once promoted, until what they brought is deleted (#741).
     /// See `followed_imports`.
     pub(crate) followed_imports: followed_imports::FollowedImports,
+    /// Held by [`Self::send_own_claims_to_replicas`] from its read of this
+    /// node's config epoch to the hand-off of its claim to the hub: see
+    /// there. Taken with no other lock held; `nodes` and `slots` are taken
+    /// while it is held.
+    own_claims_sending: parking_lot::Mutex<()>,
     /// Slots assigned with `SETSLOT NODE` or removed with `DELSLOTS` here,
     /// and when: for
     /// [`BY_HAND_GRACE`] a peer's claim does not change them (see
@@ -485,6 +590,9 @@ pub struct ClusterState {
     serving: AtomicBool,
     /// See [`LostDataset`].
     lost: LostDataset,
+    /// This node started as the owner of slots, and serves none of them
+    /// until it knows that they are still its own. See `start_check`.
+    start_check: start_check::StartCheck,
     /// Writes this master holds until it has made sure it still owns its
     /// slots. See [`Self::hold_writes_until_confirmed`].
     held_writes: parking_lot::Mutex<Option<HeldWrites>>,
@@ -509,6 +617,11 @@ pub struct ClusterState {
     /// FAIL, until it has made sure it still owns them
     /// ([`Self::note_marked_failed`]).
     marked_failed: AtomicBool,
+    /// This node follows its master holding what a master of that shard had,
+    /// as far as it goes: it started as its replica with a dataset known to be
+    /// all it had, or was the shard's master until a replica took over. See
+    /// [`Self::search_refusal`].
+    follows_with_its_data: AtomicBool,
     /// `cluster-require-full-coverage`.
     require_full_coverage: AtomicBool,
     /// `cluster-announce-ip`, `-port` and `-bus-port`, as configured at
@@ -563,6 +676,16 @@ pub struct ClusterState {
     /// The connections a search is sent on to the other masters, kept open
     /// between searches. See `search::Pool`.
     pub(crate) search_pool: search::Pool,
+    /// The threads that ask the other masters for their parts of a search,
+    /// and those that send them the changes of index definitions (`ddl`).
+    pub(crate) search_lanes: lanes::Lanes,
+    pub(crate) ddl_lanes: lanes::Lanes,
+    /// What this node serves, as last read off the slot table for a search.
+    /// Taken with no other lock held, and only to copy it.
+    pub(crate) served_last: search::ServedLast,
+    /// Until when a search is not run again for slots on the move. Taken
+    /// alone. See `search::MAX_RERUNS`.
+    pub(crate) search_no_rerun_until: parking_lot::Mutex<Option<std::time::Instant>>,
     /// The peers that said, in their own last PING or PONG, that they decide
     /// a vote on the candidate's claims whatever the kind of failover and
     /// answer a refusal with an `UPDATE` (`NodeFlags::VOTE_CLAIMS`). Only
@@ -618,10 +741,12 @@ impl ClusterState {
         let starts_as_replica = nodes
             .get(&myself)
             .is_some_and(|n| n.flags.contains(NodeFlags::REPLICA));
+        let starts_with_slots =
+            enabled && !starts_as_replica && nodes.len() > 1 && slots.contains(&Some(myself));
         let state = Self {
             enabled,
             myself: RwLock::new(myself),
-            slots: RwLock::new(slots),
+            slots: SlotTable::new(slots),
             nodes: RwLock::new(nodes),
             current_epoch: AtomicU64::new(current_epoch),
             config_path,
@@ -646,6 +771,7 @@ impl ClusterState {
             slot_deletions: Default::default(),
             orphans: Default::default(),
             followed_imports: Default::default(),
+            own_claims_sending: parking_lot::Mutex::new(()),
             by_hand: parking_lot::Mutex::new(AHashMap::new()),
             forgotten: RwLock::new(AHashMap::new()),
             last_vote_for: parking_lot::Mutex::new(AHashMap::new()),
@@ -654,6 +780,7 @@ impl ClusterState {
             state_ok: AtomicBool::new(false),
             serving: AtomicBool::new(false),
             lost: LostDataset::default(),
+            start_check: start_check::StartCheck::new(starts_with_slots),
             held_writes: parking_lot::Mutex::new(None),
             handoff_holds: parking_lot::Mutex::new(0),
             handovers: AtomicU64::new(0),
@@ -661,6 +788,7 @@ impl ClusterState {
             failovers_begun: AtomicU64::new(0),
             last_failover_began: parking_lot::Mutex::new(None),
             marked_failed: AtomicBool::new(false),
+            follows_with_its_data: AtomicBool::new(false),
             require_full_coverage: AtomicBool::new(true),
             announce: parking_lot::Mutex::new(Announce::default()),
             replica_validity_factor: AtomicU64::new(10),
@@ -680,6 +808,10 @@ impl ClusterState {
             links: parking_lot::Mutex::new(AHashMap::new()),
             ping_links: parking_lot::Mutex::new(AHashMap::new()),
             search_pool: search::Pool::default(),
+            search_lanes: Default::default(),
+            ddl_lanes: lanes::Lanes::in_order(),
+            served_last: Default::default(),
+            search_no_rerun_until: Default::default(),
             vote_claims_peers: RwLock::new(ahash::AHashSet::new()),
             took_over_from: parking_lot::Mutex::new(None),
             yielded_to: parking_lot::Mutex::new(ahash::AHashSet::new()),
@@ -731,6 +863,7 @@ impl ClusterState {
                 announced_client_port: 0,
                 client_ips: Default::default(),
                 shard_id: generate_node_id(),
+                said_replica_at: None,
             },
         );
         Self::build(
@@ -852,6 +985,7 @@ impl ClusterState {
             v6: config.cluster_announce_client_ipv6.clone(),
         });
         state.search_pool.size_for(config.resolve_threads());
+        state.search_lanes.size_for(config.resolve_threads());
         if !config.cluster_bus_secret.is_empty() {
             let _ = state
                 .bus_secret
@@ -1552,7 +1686,9 @@ impl ClusterState {
 
     /// Whether keyed commands may be served right now: the cluster is up,
     /// or `cluster-require-full-coverage` is off; and this node is not a
-    /// master fenced for a lost dataset ([`LostDataset`]).
+    /// master fenced for a lost dataset ([`LostDataset`]), nor one that has
+    /// just started and does not know yet that its slots are its own
+    /// ([`Self::checking_its_slots`]).
     #[inline]
     pub fn is_serving(&self) -> bool {
         !self.enabled || self.serving.load(Ordering::Relaxed)
@@ -1605,6 +1741,15 @@ impl ClusterState {
         self.slots.read().contains(&Some(id))
     }
 
+    /// Whether a master at this address owns a slot, as this node knows it.
+    pub fn owns_slots_at(&self, ip: &str, port: u16) -> bool {
+        let nodes = self.nodes.read();
+        nodes
+            .values()
+            .filter(|n| n.ip == ip && n.client_port == port)
+            .any(|n| self.owns_any_slot(n.id))
+    }
+
     /// Recompute whether this node should be serving.
     ///
     /// The cluster is down, from this node's point of view, when a slot has no
@@ -1649,7 +1794,9 @@ impl ClusterState {
                 ok = false;
             }
         }
-        let fenced = self.fence_holds() || self.marked_failed.load(Ordering::Relaxed);
+        let fenced = self.fence_holds()
+            || self.marked_failed.load(Ordering::Relaxed)
+            || self.checking_its_slots();
         let ok = ok && !fenced;
         // Said in the log as Redis says it: tests and operators wait for
         // the line (#430).
@@ -1682,6 +1829,8 @@ impl ClusterState {
             return;
         }
         *self.untrusted_start.lock() = (!trusted).then_some(keys);
+        self.follows_with_its_data
+            .store(trusted && self.my_master_id().is_some(), Ordering::Relaxed);
         if trusted {
             return;
         }
@@ -1783,6 +1932,56 @@ impl ClusterState {
     /// Whether this node is fenced for a lost dataset ([`LostDataset`]).
     pub fn lost_dataset(&self) -> bool {
         self.lost.fenced.load(Ordering::Relaxed)
+    }
+
+    /// Why a search is not answered from this node's keys, nor by this node
+    /// for the cluster, if it is not: they may be a part of the documents of
+    /// its slots only, and would pass for all of them.
+    ///
+    /// * This master does not know whether it still owns its slots: it came
+    ///   back without its dataset ([`LostDataset`]), was marked FAIL
+    ///   ([`Self::note_marked_failed`]), or has just started
+    ///   ([`Self::checking_its_slots`]). It answers its keys the same way
+    ///   (`routing::RouteDecision::ClusterDown`), and for as long.
+    /// * This replica does not hold a copy of its master's dataset, whole up to
+    ///   some moment: it is new, or came back without its own, or the copy is
+    ///   being replaced, or its indexes are not filled from it yet.
+    pub fn search_refusal(&self) -> Option<&'static str> {
+        if !self.enabled
+            || (self.holds_its_shards_data()
+                && !self.filling_its_indexes()
+                && !self.checking_its_slots())
+        {
+            None
+        } else if self.my_master_id().is_some() {
+            Some("CLUSTERDOWN This replica does not hold its master's data yet")
+        } else {
+            Some("CLUSTERDOWN The cluster is down")
+        }
+    }
+
+    /// Whether this replica fills its indexes from the dataset of a full sync:
+    /// it goes on doing so if the link to its master ends meanwhile.
+    fn filling_its_indexes(&self) -> bool {
+        self.my_master_id().is_some()
+            && self.hooks.get().is_some_and(|hooks| {
+                let repl_state = &hooks.replica_starter.repl_state;
+                repl_state.rebuilding_indexes.load(Ordering::SeqCst) > 0
+            })
+    }
+
+    /// See [`Self::search_refusal`].
+    fn holds_its_shards_data(&self) -> bool {
+        let Some(master) = self.my_master_id() else {
+            return !self.lost_dataset() && !self.marked_failed.load(Ordering::Relaxed);
+        };
+        let Some(hooks) = self.hooks.get() else {
+            return true;
+        };
+        let repl_state = &hooks.replica_starter.repl_state;
+        !repl_state.dataset_replacing.load(Ordering::SeqCst)
+            && (self.follows_with_its_data.load(Ordering::Relaxed)
+                || repl_state.holds_dataset_of(node_id_str(&master)))
     }
 
     /// The replica at `ip`, `port` (keyed as its answer is, see
@@ -2158,10 +2357,12 @@ impl ClusterState {
         let epoch = self.current_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         node.config_epoch = epoch;
         drop(nodes);
-        // No slot changes hands. Its replicas are told its slots at the new
-        // epoch in the stream (only them: no other node hears of the epoch
-        // before its heartbeats carry it), so that they hold the slots the
-        // heartbeats claim at it.
+        // Its own `came_at` is left as it is: the voters heard its slots at
+        // an earlier epoch (SET-CONFIG-EPOCH sets it, as they first hear the
+        // slots at the new one). No slot changes hands. Its replicas are
+        // told its slots at the new epoch in the stream (only them: no other
+        // node hears of the epoch before its heartbeats carry it), so that
+        // they hold the slots the heartbeats claim at it.
         self.send_own_claims_to_replicas();
         (true, epoch)
     }
@@ -2194,6 +2395,12 @@ impl ClusterState {
         }
         let took_over_from_sender = *self.took_over_from.lock() == Some(sender);
         if sender < me && !took_over_from_sender {
+            return false;
+        }
+        // Nor while this node, just started, does not know whether a replica
+        // took its slots over: at a newer epoch its claims would take them
+        // back. The collision is seen again at the next heartbeat.
+        if self.checking_its_slots() {
             return false;
         }
         let colliding =
@@ -2421,6 +2628,23 @@ impl ClusterState {
         }
         drop(migrations);
         self.slot_deletions.came_here(list.iter().copied());
+        self.slots.note_gain();
+        drop(slots);
+        // The config epoch can move between its read above and the slots'
+        // entry in the table (an epoch collision), and the move's own claim
+        // to the replicas (`resolve_epoch_collision`) then lists none of
+        // them: they are told the slots at the epoch this node's heartbeats
+        // claim them at. `nodes` is read once `slots` is let go, as `nodes`
+        // is taken first elsewhere.
+        let now = self
+            .nodes
+            .read()
+            .get(&me)
+            .map(|n| n.config_epoch)
+            .unwrap_or(0);
+        if now != my_epoch {
+            self.send_own_claims_to_replicas();
+        }
         Ok(list.len())
     }
 
@@ -2483,6 +2707,25 @@ impl ClusterState {
         if new_epoch > cur {
             self.current_epoch.store(new_epoch, Ordering::Relaxed);
         }
+        drop(nodes);
+        // Slots this node claimed at config epoch 0 (`redis-cli --cluster
+        // create` sends ADDSLOTS, then SET-CONFIG-EPOCH, then MEET) are
+        // claimed at the new epoch from here on, and the other nodes first
+        // hear them at it: they note that the slots came at it (`came_at`).
+        // This node notes the same, and, as `CLUSTER BUMPEPOCH`, tells its
+        // replicas its slots at it in the stream. The hub keeps that claim
+        // and sends it ahead of every full sync's dataset, so that a replica
+        // claims the slots, standing for election, at the epoch the voters
+        // have them at.
+        // `slots` is held across the note, as in `claim_slots` and for a
+        // peer's claim: a slot a peer's claim moves meanwhile keeps its own.
+        let id = self.myself();
+        {
+            let slots = self.slots.read();
+            let mine = (0..CLUSTER_SLOTS as u16).filter(|&slot| slots[slot as usize] == Some(id));
+            self.came_at.set(mine, new_epoch);
+        }
+        self.send_own_claims_to_replicas();
         Ok(())
     }
 
@@ -2673,6 +2916,12 @@ impl ClusterState {
         let mut gains: Vec<(u16, u64)> = Vec::new();
         // Slots this node itself was serving and has just lost.
         let mut lost: Vec<u16> = Vec::new();
+        // Whether this node holds what its shard does: asked before the slots
+        // go, as the fence of a [`LostDataset`] falls with them.
+        let held = self.holds_its_shards_data();
+        // Slots this node's shard gained from another master or gave to one.
+        let mut moved: Vec<u16> = Vec::new();
+        let left;
         // Some of them to a replica of this node at this node's own epoch.
         let mut yielded = false;
         {
@@ -2740,6 +2989,11 @@ impl ClusterState {
                         if owner_id == my_shard_master {
                             gains.push((slot, claim.epoch));
                         }
+                        if slots[i] == Some(my_shard_master)
+                            || (owner_id == my_shard_master && slots[i].is_some())
+                        {
+                            moved.push(slot);
+                        }
                         slots[i] = Some(owner_id);
                         self.came_at.set([slot], claim.epoch);
                         changed = true;
@@ -2751,7 +3005,12 @@ impl ClusterState {
             // are written down before every save, `persist::save_then`).
             if !gains.is_empty() {
                 self.followed_imports.note_gains(owner_id, &gains);
+                self.slots.note_gain();
+            } else if shard_lost_slots {
+                self.slots.note_gain();
             }
+            left = moved.len();
+            self.slots.note_moved(moved);
         }
         if shard_lost_slots || !lost.is_empty() {
             // A write routed here before this, and not yet in the write gate,
@@ -2767,6 +3026,11 @@ impl ClusterState {
         }
         if !changed {
             return;
+        }
+        if shard_lost_slots {
+            // Tests: held here, before this node follows the new owner. Not for
+            // long: a caller may hold `forgotten`, which the cluster's tick takes.
+            crate::aof::failpoint("slots-claimed");
         }
         if yielded {
             self.yielded_to.lock().insert(owner_id);
@@ -2789,7 +3053,19 @@ impl ClusterState {
 
         if shard_lost_slots && !self.owns_any_slot(my_shard_master) {
             // Left with nothing, this node becomes a replica of the claimant,
-            // and the resync replaces its dataset.
+            // and the resync replaces its dataset. Until then it has what the
+            // claimant has if that is a replica that took over the whole of
+            // it, and nothing else: not if its slots were moved to a master
+            // that had others.
+            let whole = self
+                .slots
+                .read()
+                .iter()
+                .filter(|owner| **owner == Some(owner_id))
+                .count()
+                == left;
+            self.follows_with_its_data
+                .store(held && whole, Ordering::Relaxed);
             self.follow_new_master(owner_id);
         } else if !lost.is_empty() {
             // Still a master, of fewer slots: the keys of the ones that went
@@ -2882,8 +3158,14 @@ impl ClusterState {
                     return;
                 }
                 if !repl_state.is_already_following(&ip, port) {
-                    log_info!("Cluster: Replication target is now {ip}:{port} — re-pointing");
-                    hooks.replica_starter.start(ip, port);
+                    // Looked at again under `dataset_commit`: `CLUSTER
+                    // REPLICATE` holds it from its change of the cluster view
+                    // to the session it starts.
+                    let commit = repl_state.dataset_commit.lock();
+                    if !repl_state.is_already_following(&ip, port) {
+                        log_info!("Cluster: Replication target is now {ip}:{port} — re-pointing");
+                        hooks.replica_starter.start_holding(commit, ip, port);
+                    }
                 }
             }
             None => {
@@ -2892,7 +3174,15 @@ impl ClusterState {
                     .read()
                     .get(&me)
                     .is_some_and(|n| n.flags.contains(NodeFlags::MASTER));
-                if i_am_master && repl_state.is_slave() && !self.promoting.load(Ordering::SeqCst) {
+                // Not while a promotion waits for its own thread (a
+                // `CLUSTER RESET` inside `EXEC` during a full sync or a
+                // save): that thread completes it, and the bus is not held
+                // waiting for the same locks.
+                if i_am_master
+                    && repl_state.is_slave()
+                    && !self.promoting.load(Ordering::SeqCst)
+                    && !repl_state.promotion_deferred()
+                {
                     log_info!("Cluster: Cluster view says master — leaving replica mode");
                     repl_state.become_master();
                 }
@@ -3227,6 +3517,7 @@ impl ClusterState {
             me.flags |= NodeFlags::REPLICA;
             me.master_id = Some(master_id);
         }
+        self.follows_with_its_data.store(false, Ordering::Relaxed);
         // Into its master's shard, as Redis's `clusterSetMaster` puts it.
         {
             let mut nodes = self.nodes.write();
@@ -3470,6 +3761,8 @@ impl ClusterState {
                 self.current_epoch
                     .fetch_max(request_epoch, Ordering::SeqCst);
                 voted_for.insert(master_id, std::time::Instant::now());
+                self.start_check
+                    .note_vote(master_id, candidate, request_epoch);
                 return true;
             }
         }
@@ -3896,6 +4189,32 @@ impl ClusterState {
             return Ok(Vec::new());
         }
         let commit = repl_state.map(|rs| rs.dataset_commit.lock());
+        self.promote_self_holding(
+            failed_master_id,
+            election_epoch,
+            repl_state,
+            commit.as_ref(),
+            accept_partial,
+        )
+    }
+
+    /// [`Self::promote_self`] with `repl_state`'s `dataset_commit` already
+    /// held by the caller (`_commit`; none without `repl_state`), who lets
+    /// go of it: `CLUSTER FAILOVER TAKEOVER` inside `EXEC`, which takes it
+    /// only if it is free within a moment and holds it until the
+    /// replication layer is a master too
+    /// (`ReplState::promotion_locks_in_write`).
+    pub fn promote_self_holding(
+        &self,
+        failed_master_id: NodeId,
+        election_epoch: u64,
+        repl_state: Option<&crate::replication::ReplState>,
+        _commit: Option<&parking_lot::MutexGuard<'_, ()>>,
+        accept_partial: bool,
+    ) -> Result<Vec<u16>, String> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
         if let Some(rs) = repl_state {
             Self::fit_to_take_over(rs, accept_partial)?;
         }
@@ -3929,6 +4248,8 @@ impl ClusterState {
                 claimed.push(slot);
             }
             self.slot_deletions.came_here(claimed.iter().copied());
+            self.slots.note_gain();
+            self.slots.note_moved(claimed.clone());
         }
 
         // Phase 2: update our own node entry.
@@ -3955,7 +4276,7 @@ impl ClusterState {
         followed_imports::forget_not_held(self);
         // From here on the replication client takes no full sync: the
         // cluster view has this node a master (`ReplState::cluster_promoting`).
-        drop(commit);
+        // `dataset_commit` is let go of by the caller.
 
         // Phase 3: persist, by the caller: see `save_promotion`. The election
         // is won and the cluster has agreed to it: the promotion holds,
@@ -4378,6 +4699,8 @@ impl ClusterState {
                 }
                 self.log_left_not_held(old_master, &left);
                 self.slot_deletions.came_here(claimed.iter().copied());
+                self.slots.note_gain();
+                self.slots.note_moved(claimed.clone());
             }
             if let Some(node) = nodes.get_mut(&me) {
                 node.flags.remove(NodeFlags::REPLICA);
@@ -4645,7 +4968,14 @@ impl ClusterState {
             let mut owners = self.slots.write();
             let previous = owners[slot as usize];
             owners[slot as usize] = Some(new_owner);
-            if new_owner == self.myself() {
+            let me = self.myself();
+            if previous.is_some_and(|previous| {
+                previous != new_owner && (previous == me || new_owner == me)
+            }) {
+                self.slots.note_moved(vec![slot]);
+            }
+            if new_owner == me {
+                self.slots.note_gain();
                 self.slot_deletions.came_here([slot]);
                 self.came_at
                     .set([slot], epochs.get(&new_owner).copied().unwrap_or(0));
@@ -4718,6 +5048,11 @@ impl ClusterState {
             if not_while_handing_over && let Err(why) = self.epoch_may_change() {
                 return Err(std::io::Error::other(HandingOver(why)));
             }
+            if not_while_handing_over && self.checking_its_slots() {
+                return Err(std::io::Error::other(HandingOver(
+                    CHECKING_ITS_SLOTS.into(),
+                )));
+            }
             let mut nodes = self.nodes.write();
             // Masters only: a replica says its master's epoch.
             if let Some(other) = nodes
@@ -4758,6 +5093,8 @@ impl ClusterState {
                 migrations.remove(&slot);
             }
             self.slot_deletions.came_here(slots.iter().copied());
+            self.slots.note_gain();
+            self.slots.note_moved(slots.clone());
         });
         steps.push(("save", t.elapsed().as_millis()));
         if saved.is_ok() {
@@ -4773,10 +5110,25 @@ impl ClusterState {
     /// Tell this node's replicas its own slots at its config epoch, now
     /// (`TAKEN`, [`Self::send_claims_to_replicas`]): after it took a new
     /// config epoch without taking slots (`CLUSTER BUMPEPOCH`, an epoch
-    /// collision), and once it starts as a master, so that its replicas hold
+    /// collision, `CLUSTER SET-CONFIG-EPOCH` after `CLUSTER ADDSLOTS`), and
+    /// once it starts as a master, so that its replicas hold
     /// every slot it lists at the epoch its heartbeats claim, and the hub
     /// keeps a claim to send ahead of every full sync's dataset.
+    ///
+    /// One call at a time, from its read of the epoch to the claim's
+    /// hand-off to the hub (`own_claims_sending`). Two epoch moves close
+    /// together (two collisions handled on two bus connections at once)
+    /// each call this; the config epoch only grows, so the claims reach the
+    /// hub in the order their epochs were read, and the last one the hub
+    /// keeps is at the epoch the heartbeats claim. Without the lock, the
+    /// call that read the older epoch can hand its claim over last: the hub
+    /// would then send every replica that syncs in full the slots at the
+    /// older epoch, such a replica would claim them at it standing for
+    /// election, and the masters that first heard the slots at the newer
+    /// epoch would refuse their votes (`came_at`) until the master's epoch
+    /// moves again.
     pub(crate) fn send_own_claims_to_replicas(&self) {
+        let _sending = self.own_claims_sending.lock();
         let me = self.myself();
         let epoch = {
             let nodes = self.nodes.read();
@@ -4889,6 +5241,7 @@ impl ClusterState {
                 }
                 migrations.remove(&slot);
             }
+            self.slots.note_moved(handed.clone());
         }
         // A write routed here before this, and held up before the write gate
         // until the handoff lets writes go, is routed again there (#331).
@@ -5086,6 +5439,9 @@ impl ClusterState {
                 "this node does not know yet whether a replica of it has taken its slots over"
                     .into(),
             );
+        }
+        if self.checking_its_slots() {
+            return Err(CHECKING_ITS_SLOTS.into());
         }
         still()?;
         self.handovers.fetch_add(1, Ordering::SeqCst);
@@ -5395,6 +5751,7 @@ impl ClusterState {
         // here on finds the ban. Let go of before `release_held_writes`,
         // which takes `handoff_holds`, a lock that comes before `forgotten`.
         drop(forgotten);
+        self.start_check.end();
         self.release_held_writes("the node was reset");
         let _ = self.save_to_disk();
     }
@@ -5438,6 +5795,10 @@ impl ClusterState {
         new_id
     }
 }
+
+/// Why a master that has just started hands no slots over and takes none.
+const CHECKING_ITS_SLOTS: &str =
+    "this node has just started, and does not know yet whether its slots are still its own";
 
 /// Why [`ClusterState::take_over_slots_at`] did not take the slots: another
 /// node's config epoch came up to the one reserved for the takeover.
@@ -5974,6 +6335,22 @@ mod tests {
         );
     }
 
+    /// SET-CONFIG-EPOCH after ADDSLOTS, the order of `redis-cli --cluster
+    /// create`: the node's slots came to it at the new epoch, the one the
+    /// other nodes first hear them at; other slots are left as they are.
+    #[test]
+    fn set_config_epoch_after_addslots_notes_the_slots_at_the_new_epoch() {
+        let lone = ClusterState::new_enabled(None, 15000);
+        lone.claim_slots(&[0, 1, 7]).unwrap();
+        assert_eq!(lone.came_at.get(0), (0, came_at::Class::Heard));
+        lone.set_my_config_epoch(4).unwrap();
+        for slot in [0, 1, 7] {
+            assert_eq!(lone.came_at.get(slot), (4, came_at::Class::Heard));
+        }
+        assert_eq!(lone.came_at.get(2), (0, came_at::Class::Heard));
+        assert_eq!(lone.my_slot_claims()[0].epoch, 4);
+    }
+
     /// A failover of this master and the handover of an atomic slot
     /// migration away from it exclude each other (#516).
     #[test]
@@ -6441,11 +6818,13 @@ mod tests {
         add_replica(&cs, me);
         cs.check_dataset_at_start(true, 0);
         assert!(cs.is_serving() && !cs.lost_dataset());
+        assert_eq!(cs.search_refusal(), None);
 
         cs.check_dataset_at_start(false, 0);
         fenced_a_while_ago(&cs);
         assert!(cs.lost_dataset());
         assert!(!cs.is_serving());
+        assert_eq!(cs.search_refusal(), Some("CLUSTERDOWN The cluster is down"));
         assert_eq!(cs.cluster_state_str(), "fail");
         // Periodic look: both replicas are live, so it holds.
         cs.check_lost_dataset_fence();
@@ -6460,6 +6839,15 @@ mod tests {
         assert!(cs.replica_has_nothing("10.0.0.3", 7001));
         assert!(cs.is_serving() && !cs.lost_dataset());
         assert_eq!(cs.cluster_state_str(), "ok");
+        assert_eq!(cs.search_refusal(), None);
+
+        // Marked FAIL: neither its keys nor searches, until it has made sure.
+        let reporter = *cs.nodes.read().keys().find(|id| **id != me).unwrap();
+        cs.note_marked_failed(reporter);
+        assert!(!cs.is_serving() && cs.search_refusal().is_some());
+        cs.release_held_writes("the test");
+        assert!(cs.is_serving());
+        assert_eq!(cs.search_refusal(), None);
     }
 
     /// With no replica that could take over, there is nothing to wait for.

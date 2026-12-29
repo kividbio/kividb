@@ -40,7 +40,7 @@
 #   KIVIDB_BIN | KIVIDB_IMAGE    the server: a binary, or an image run with
 #                                host networking (Linux)
 #   SENTINEL_BIN | REDIS_IMAGE   Redis Sentinel: a redis-sentinel binary, or
-#                                a Redis image (default redis:8.10.3, by
+#                                a Redis image (default redis:8.12.2, by
 #                                digest)
 #   NODE_KIND                    kividb (default), or redis to run the same
 #                                checks on redis-server nodes (KIVIDB_BIN is
@@ -59,7 +59,7 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NODE_KIND=${NODE_KIND:-kividb}
-REDIS_IMAGE=${REDIS_IMAGE:-redis:8.10.3@sha256:1f88291b4c57bdf249f02eb085a8669889b2d2954e91d4de5118a5da6b78dd53}
+REDIS_IMAGE=${REDIS_IMAGE:-redis:8.12.2@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030}
 CLIENTS=${CLIENTS:-redis-py ioredis lettuce}
 WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK"

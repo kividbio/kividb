@@ -58,7 +58,9 @@
 //! once, on its own heap (`hand_back_here`), and not again until the server
 //! has been busy once more ([`quiet_after_busy`]); only if RSS is then far
 //! enough above what is allocated, past the gap the last hand-back left
-//! ([`gap_worth_trimming`], as for a trim), and by no more than
+//! ([`gap_worth_trimming`], as for a trim; the gap is taken a look after
+//! the hand-back, and only if the server stayed quiet over that look:
+//! [`floor_after_hand_back`]), and by no more than
 //! [`MAX_HAND_BACK`] ([`hand_back_worth`]): a worker returning pages is held
 //! about 0.1 ms for each MiB. An io_uring worker does
 //! it from a task of its own. A Tokio worker does it from one of as many
@@ -205,6 +207,22 @@ pub fn hand_back_worth(rss: usize, allocated: usize, floor: usize) -> bool {
     gap_worth_trimming(rss, allocated, floor) && drift <= MAX_HAND_BACK
 }
 
+/// The builds with mimalloc: the gap the last hand-back left, at the look
+/// after it, `floor` being what it was held to be until now: RSS less what
+/// is allocated, when the server stayed under [`BUSY_OPS`] over that look
+/// (`rate`). Over a busy look `floor` stays: the gap then holds what that
+/// look's commands and connections freed, which the next hand-back is
+/// for, and a floor that counted it would keep those pages from going
+/// back.
+#[cfg_attr(not(all(target_os = "linux", feature = "mimalloc")), allow(dead_code))]
+pub fn floor_after_hand_back(floor: usize, rate: u64, rss: usize, allocated: usize) -> usize {
+    if rate >= BUSY_OPS {
+        floor
+    } else {
+        rss.saturating_sub(allocated)
+    }
+}
+
 /// `CONFIG SET allocator-give-back`, and the setting at startup.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
@@ -335,7 +353,7 @@ fn run() {
         last = now;
         if refloor {
             refloor = false;
-            floor = rss().saturating_sub(crate::memory_use::allocated());
+            floor = floor_after_hand_back(floor, rate, rss(), crate::memory_use::allocated());
         }
         if !quiet_after_busy(&mut quiet, rate, crate::lazyfree::pending_objects()) || !enabled() {
             continue;
@@ -510,7 +528,8 @@ pub fn skipped_busy() -> u64 {
 mod tests {
     use super::{
         BUSY_OPS, IDLE_OPS, MAX_HAND_BACK, MIN_DRIFT, MIN_FALL, QUIET_LOOKS, Quiet,
-        gap_worth_trimming, hand_back_worth, idle, quiet_after_busy, worth_trimming,
+        floor_after_hand_back, gap_worth_trimming, hand_back_worth, idle, quiet_after_busy,
+        worth_trimming,
     };
 
     #[test]
@@ -586,6 +605,31 @@ mod tests {
         }
         assert!(quiet_after_busy(&mut state, 0, 0));
         assert!(!quiet_after_busy(&mut state, 0, 0));
+    }
+
+    /// A burst that arrives in the look after a hand-back: what it frees
+    /// is not part of the gap that hand-back left, and goes back two
+    /// quiet seconds after the burst.
+    #[test]
+    fn a_busy_look_after_a_hand_back_leaves_the_floor_as_it_was() {
+        let mib = 1usize << 20;
+        // Quiet over the look: the gap that is left is the floor.
+        assert_eq!(floor_after_hand_back(0, 0, 110 * mib, 80 * mib), 30 * mib);
+        assert_eq!(
+            floor_after_hand_back(40 * mib, BUSY_OPS - 1, 110 * mib, 80 * mib),
+            30 * mib
+        );
+        // 500 connections came and went over the look, and left 130 MiB
+        // of free pages: the floor stays, and the hand-back after the
+        // burst is worth it.
+        let floor = floor_after_hand_back(0, BUSY_OPS, 240 * mib, 110 * mib);
+        assert_eq!(floor, 0);
+        assert!(hand_back_worth(240 * mib, 110 * mib, floor));
+        let floor = floor_after_hand_back(8 * mib, 120_000, 240 * mib, 110 * mib);
+        assert_eq!(floor, 8 * mib);
+        assert!(hand_back_worth(240 * mib, 110 * mib, floor));
+        // Taken over that look it would have held the pages back.
+        assert!(!hand_back_worth(240 * mib, 110 * mib, 130 * mib));
     }
 
     #[test]

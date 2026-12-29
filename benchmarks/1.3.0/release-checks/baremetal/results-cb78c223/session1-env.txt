@@ -1,0 +1,6 @@
+Server and load generator: AWS c7gn.metal (64 vCPU Graviton3), us-east-1f, cluster placement group, Ubuntu 22.04 arm64, kernel 6.8.0-1069-aws, 125 GB RAM.
+Server engine confined to cores 0-31 with taskset. memtier_benchmark 2.5.2, 60 threads; 300 connections at pipeline 16, 1200 at pipeline 1; 10M keys x 100 B; 30 s per scenario; persistence off; io_uring.
+Session 2026-12-15 12:20-12:47 UTC. Order: 122 r1, 1.3.0 r1, 1.3.0-default r1, 1.3.0-default r2-3, 1.3.0 r2-3, 122 r2-3, 122 r4, 1.3.0 r4, 1.3.0-default r4.
+Labels in csv files: kividb130 = 1.3.0 --threads 32; kividb130d = 1.3.0 default workers (30); kividb122 = 1.2.2 --threads 32.
+1.3.0: kividb-linux-aarch64.tar.gz (run 49469402519, dist-linux-arm64-default) sha256 e5347e6165919b09dc9ac8fecc59de7760b5d6650677ed8135682e8245f7d88a; reports "kividb 1.3.0 (default build: no Lua, no TLS)".
+1.2.2: release asset sha256 03ad857dae7ea37fc220f699be862b4a292ad31b5b6391ee29df538fdf023fdd (matches release SHA256SUMS).

@@ -41,6 +41,14 @@ pub fn port_is_free(port: u16) -> bool {
         .is_ok()
 }
 
+/// How far [`free_port`] and [`free_cluster_port`] are along the sequence they
+/// both pick from. One count for both: two tests of a process, picking at the
+/// same moment, are given different ports whichever of the two each calls.
+fn next_step() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A port nothing is listening on, and not one the system hands out to
 /// outgoing connections (10000-29999 is below the ephemeral range). A client
 /// that starts dialling before its server is listening can otherwise be given,
@@ -48,9 +56,8 @@ pub fn port_is_free(port: u16) -> bool {
 /// and reads back what it writes. The start of the sequence is the process id,
 /// so that test processes running side by side start apart.
 pub fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
     loop {
-        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let step = next_step();
         let from = (std::process::id() as u16).wrapping_mul(31);
         let port = 10_000 + from.wrapping_add(step) % 20_000;
         if port_is_free(port) {
@@ -195,9 +202,8 @@ pub fn start_verified(spawn: impl FnMut(u16) -> Child) -> (Child, u16) {
 /// ephemeral range (Linux hands out 32768 and up), where any outgoing
 /// connection of any process may hold it when the node binds it.
 pub fn free_cluster_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
     loop {
-        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let step = next_step();
         let from = (std::process::id() as u16).wrapping_mul(31);
         let port = 10_000 + from.wrapping_add(step) % 10_000;
         if port_is_free(port) && port_is_free(port + 10_000) {

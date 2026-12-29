@@ -202,7 +202,7 @@ fn create(ctx: &mut Ctx, key: &[u8], width: u64, depth: u64) -> Vec<u8> {
     let shard = store::get_shard(&ctx.store[*ctx.selected_db], key);
     let mut map = write_lock!(shard);
     TOUCHED.set(true);
-    if map.get(key).is_some() {
+    if map.contains_key(key) {
         return resp_error(EXISTS);
     }
     map.insert(
@@ -217,7 +217,7 @@ fn create(ctx: &mut Ctx, key: &[u8], width: u64, depth: u64) -> Vec<u8> {
 fn key_exists(ctx: &Ctx, key: &[u8]) -> bool {
     crate::commands::helpers::lazy_expire_key(ctx.store, *ctx.selected_db, key);
     let shard = store::get_shard(&ctx.store[*ctx.selected_db], key);
-    let found = read_lock!(shard).get(key).is_some();
+    let found = read_lock!(shard).contains_key(key);
     if found {
         TOUCHED.set(true);
     }

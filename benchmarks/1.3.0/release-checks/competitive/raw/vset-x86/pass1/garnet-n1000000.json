@@ -1,0 +1,166 @@
+{
+ "label": "garnet",
+ "server": {
+  "redis_version": "7.4.3",
+  "os": "Unix 6.8.0.1073",
+  "arch_bits": 64
+ },
+ "config": {
+  "host": "172.31.74.221",
+  "port": 6379,
+  "label": "garnet",
+  "key": "vsbench",
+  "n": 1000000,
+  "dim": 100,
+  "nq": 1000,
+  "seed": 42,
+  "format": "fp32",
+  "vadd_opts": "Q8 XDISTANCE_METRIC COSINE",
+  "load_clients": 8,
+  "batch": 500,
+  "clients": "1,16,100",
+  "ef": "default,200,400",
+  "procs": 16,
+  "duration": 10.0,
+  "warmup": 2.0,
+  "skip_load": false,
+  "keep": false,
+  "hdf5": "/home/ubuntu/data/glove-100-angular.hdf5"
+ },
+ "client_host": {
+  "machine": "x86_64",
+  "cpus": 32,
+  "python": "3.10.12",
+  "redis_py": "5.2.1",
+  "numpy": "2.2.6"
+ },
+ "started": "2026-12-16T19:51:26Z",
+ "load": {
+  "seconds": 79.20934862100012,
+  "vectors_per_sec": 12624.77242155831,
+  "errors": 0,
+  "vcard": 1000000,
+  "used_memory_delta": 0,
+  "bytes_per_vector": 0.0
+ },
+ "vinfo": {
+  "quant-type": "q8",
+  "distance-metric": "cosine",
+  "input-vector-dimensions": 100,
+  "reduced-dimensions": 0,
+  "build-exploration-factor": 200,
+  "num-links": 16,
+  "size": 1000000,
+  "import-state": "not-importing"
+ },
+ "vsim": [
+  {
+   "clients": 1,
+   "ef": null,
+   "queries": 7501,
+   "seconds": 9.995799789000102,
+   "ops_per_sec": 750.4151902136425,
+   "p50_ms": 1.3136649999978545,
+   "p99_ms": 1.714829000093232,
+   "mean_ms": 1.3152140290629821,
+   "recall_at_10": 0.6861,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 16,
+   "ef": null,
+   "queries": 121262,
+   "seconds": 9.954987344999836,
+   "ops_per_sec": 12181.030050320169,
+   "p50_ms": 1.2656439998863789,
+   "p99_ms": 2.0908137999867904,
+   "mean_ms": 1.294867401964366,
+   "recall_at_10": 0.6861,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 100,
+   "ef": null,
+   "queries": 513394,
+   "seconds": 9.953758736000054,
+   "ops_per_sec": 51577.90274172436,
+   "p50_ms": 1.8603640000947053,
+   "p99_ms": 3.438795100059907,
+   "mean_ms": 1.9274259418673132,
+   "recall_at_10": 0.6861,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 1,
+   "ef": 200,
+   "queries": 5279,
+   "seconds": 9.995859578000136,
+   "ops_per_sec": 528.1186634132534,
+   "p50_ms": 1.8656029999419843,
+   "p99_ms": 2.4112142601416053,
+   "mean_ms": 1.8751495747307654,
+   "recall_at_10": 0.7585,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 16,
+   "ef": 200,
+   "queries": 99664,
+   "seconds": 9.953459273000135,
+   "ops_per_sec": 10013.001235695983,
+   "p50_ms": 1.5515934999257297,
+   "p99_ms": 2.3418702800563542,
+   "mean_ms": 1.578667346534759,
+   "recall_at_10": 0.7585,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 100,
+   "ef": 200,
+   "queries": 317387,
+   "seconds": 9.95597348299998,
+   "ops_per_sec": 31879.052364085193,
+   "p50_ms": 3.042924000055791,
+   "p99_ms": 5.86860713994156,
+   "mean_ms": 3.1222663151203056,
+   "recall_at_10": 0.7585,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 1,
+   "ef": 400,
+   "queries": 4024,
+   "seconds": 9.996557516999928,
+   "ops_per_sec": 402.5385732195181,
+   "p50_ms": 2.4615770000764314,
+   "p99_ms": 3.1273224598885463,
+   "mean_ms": 2.465737253232867,
+   "recall_at_10": 0.8195,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 16,
+   "ef": 400,
+   "queries": 69827,
+   "seconds": 9.95348826899999,
+   "ops_per_sec": 7015.329511913455,
+   "p50_ms": 2.2397470002033515,
+   "p99_ms": 3.1168427199691005,
+   "mean_ms": 2.2612456217220465,
+   "recall_at_10": 0.8195,
+   "distinct_queries": 1000
+  },
+  {
+   "clients": 100,
+   "ef": 400,
+   "queries": 178302,
+   "seconds": 9.957117732999905,
+   "ops_per_sec": 17906.989229329996,
+   "p50_ms": 5.439187999968453,
+   "p99_ms": 8.703046869864005,
+   "mean_ms": 5.565651820865516,
+   "recall_at_10": 0.8195,
+   "distinct_queries": 1000
+  }
+ ]
+}

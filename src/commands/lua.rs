@@ -14,11 +14,40 @@ use mlua::prelude::*;
 use mlua::{HookTriggers, VmState};
 use parking_lot::{Mutex as ParkingMutex, RwLock};
 use sha1::{Digest, Sha1};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+/// LuaJIT's BitOp library (`bit.*`), on Lua 5.4's bitwise operators. The
+/// chunk returns the library.
+const BIT_LIBRARY: &str = r#"
+local bit = {}
+bit.tobit  = function(n) return n & 0xFFFFFFFF end
+bit.band   = function(a, ...) local r = a for _, v in ipairs({...}) do r = r & v end return r & 0xFFFFFFFF end
+bit.bor    = function(a, ...) local r = a for _, v in ipairs({...}) do r = r | v end return r & 0xFFFFFFFF end
+bit.bxor   = function(a, ...) local r = a for _, v in ipairs({...}) do r = r ~ v end return r & 0xFFFFFFFF end
+bit.bnot   = function(a) return (~a) & 0xFFFFFFFF end
+bit.lshift = function(a, n) return (a << n) & 0xFFFFFFFF end
+bit.rshift = function(a, n) return (a >> n) & 0xFFFFFFFF end
+bit.arshift= function(a, n) return (a >> n) end
+bit.rol    = function(a, n) n = n & 31; return ((a << n) | (a >> (32 - n))) & 0xFFFFFFFF end
+bit.ror    = function(a, n) n = n & 31; return ((a >> n) | (a << (32 - n))) & 0xFFFFFFFF end
+bit.bswap  = function(a)
+    return ((a & 0xFF) << 24) | (((a >> 8) & 0xFF) << 16) | (((a >> 16) & 0xFF) << 8) | ((a >> 24) & 0xFF)
+end
+bit.tohex = function(n, width)
+    n = n & 0xFFFFFFFF
+    width = width or 8
+    if width < 0 then width = -width end
+    -- LuaJIT widens INT_MIN negation; clamp so string.format never sees a bogus width.
+    if width > 8 then width = 8 end
+    if width < 1 then width = 8 end
+    return string.format("%0" .. width .. "X", n)
+end
+return bit
+"#;
 
 /// Redis's `struct` library (Roberto Ierusalimschy's lua_struct):
 /// `struct.pack`, `struct.unpack`, `struct.size`, on Lua 5.4's `string.pack`,
@@ -280,6 +309,60 @@ pub(crate) fn cached_script_declares_writes(sha: &[u8]) -> bool {
 }
 
 /// The same, of the cached script with this SHA1.
+/// Whether a script command, queued in a transaction, is one Redis refuses
+/// with memory over the limit (its `denyoom`, from the script's flags): a
+/// script with a first line that says neither `allow-oom` nor `no-writes`,
+/// a function registered with neither. One not known (no such script
+/// cached, no such function) is not: it is held to its flags when it runs.
+pub(crate) fn script_denies_oom(name: &str, cmd: &[&[u8]]) -> bool {
+    let Some(&first) = cmd.get(1) else {
+        return false;
+    };
+    match name {
+        "EVAL" => source_denies_oom(first),
+        "EVALSHA" => {
+            let sha = String::from_utf8_lossy(first).to_ascii_lowercase();
+            script_store()
+                .read()
+                .get(&sha)
+                .is_some_and(|source| source_denies_oom(source.as_bytes()))
+        }
+        "FCALL" => function_denies_oom(first),
+        _ => false,
+    }
+}
+
+fn source_denies_oom(source: &[u8]) -> bool {
+    let Ok(source) = std::str::from_utf8(source) else {
+        return false;
+    };
+    source.starts_with("#!")
+        && preprocess_eval_script(source)
+            .is_ok_and(|(_, flags)| !flags.allow_oom && !flags.no_writes)
+}
+
+fn function_denies_oom(name: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(name) else {
+        return false;
+    };
+    let Ok(canon_name) = resolve_registered_function_name(name) else {
+        return false;
+    };
+    let Some(library) = fn_name_to_library().read().get(&canon_name).cloned() else {
+        return false;
+    };
+    let store = function_store().read();
+    store
+        .get(&library)
+        .and_then(|library| library.registered.iter().find(|f| f.name == canon_name))
+        .is_some_and(|function| {
+            !function
+                .flags
+                .iter()
+                .any(|flag| flag == "allow-oom" || flag == "no-writes")
+        })
+}
+
 pub(crate) fn cached_script_declares_no_writes(sha: &[u8]) -> bool {
     let sha = String::from_utf8_lossy(sha).to_ascii_lowercase();
     script_store()
@@ -423,8 +506,18 @@ thread_local! {
 }
 /// Nested `try_with_lua` / nested eval on the same OS thread.
 static LUA_HOLD_DEPTH: AtomicUsize = AtomicUsize::new(0);
-/// True while at least one thread holds `LUA_VM` (outermost acquisition).
-static LUA_SCRIPT_BUSY_OTHERS: AtomicBool = AtomicBool::new(false);
+/// Whether other clients wait for a script, or are told `BUSY`: [`VM_HELD`]
+/// while a thread holds `LUA_VM` (outermost acquisition), and
+/// [`BESIDE_OVER_LIMIT`] for each script running beside others that has run
+/// for longer than `lua-time-limit`. One word, so that the look every
+/// command takes at it (`lua_server_busy_for_command`) is one load.
+static SCRIPT_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// [`SCRIPT_BUSY`]: a thread holds `LUA_VM`.
+const VM_HELD: usize = 1;
+/// [`SCRIPT_BUSY`]: added by a script running beside others once it has run
+/// for longer than `lua-time-limit` (`beside_script_over_its_time_limit`),
+/// and taken away when it ends.
+const BESIDE_OVER_LIMIT: usize = 2;
 /// Unix ms at which the script now holding the VM took it.
 static LUA_SCRIPT_STARTED_MS: AtomicU64 = AtomicU64::new(0);
 /// Whether the script now holding the VM has written. `SCRIPT KILL` comes
@@ -448,24 +541,23 @@ pub(crate) fn functions_vm_bytes() -> u64 {
     FUNCTIONS_VM_BYTES.load(Ordering::Relaxed)
 }
 
-/// Whether the script that holds the VM has been running for longer than
-/// `lua-time-limit`: the point at which waiting for it stops and `BUSY`
+/// Whether a script has been running for longer than `lua-time-limit`: the
+/// script that holds the shared VM, or one running beside others on its
+/// thread's own, found so by its hook or here, by its start
+/// ([`BESIDE_STARTED`]). The point at which waiting for it stops and `BUSY`
 /// begins. Never, with the limit set to 0.
 pub(crate) fn running_script_is_over_its_time_limit() -> bool {
     let limit = LUA_TIME_LIMIT_MS.load(Ordering::Relaxed);
+    let busy = SCRIPT_BUSY.load(Ordering::Acquire);
     let over = limit > 0
-        && LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire)
-        && crate::replication::unix_ms()
-            .saturating_sub(LUA_SCRIPT_STARTED_MS.load(Ordering::Relaxed))
-            > limit;
+        && (busy >= BESIDE_OVER_LIMIT
+            || (busy & VM_HELD != 0
+                && crate::replication::unix_ms()
+                    .saturating_sub(LUA_SCRIPT_STARTED_MS.load(Ordering::Relaxed))
+                    > limit)
+            || beside_found_over(limit));
     if over {
-        log_throttled!(
-            10,
-            crate::loglevel::WARN,
-            "A script has run for more than lua-time-limit ({limit} ms): other clients now get \
-             BUSY. SCRIPT KILL (or FUNCTION KILL) stops it if it has not written yet; otherwise \
-             only SHUTDOWN NOSAVE does"
-        );
+        say_over_its_time_limit(limit);
     }
     over
 }
@@ -475,10 +567,182 @@ pub(crate) fn running_script_is_over_its_time_limit() -> bool {
 const VM_WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(10);
 /// Max script runtime in ms (0 = no limit). Default matches Redis.
 static LUA_TIME_LIMIT_MS: AtomicU64 = AtomicU64::new(5000);
+/// `SCRIPT KILL` (or `FUNCTION KILL`) of the script that holds the shared VM.
 static LUA_SCRIPT_KILL_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// After the first SCRIPT KILL hook fires, we escalate to `every_line` (Redis `script_lua.c`) so
-/// `pcall` cannot swallow the kill error and spin forever on an outer `while` loop.
-static LUA_KILL_HOOK_ESCALATED: AtomicBool = AtomicBool::new(false);
+/// `SCRIPT KILL`s of the scripts running beside others, ever: each such
+/// script is killed by one that comes after it started
+/// ([`BESIDE_KILL_FROM`]), however the others end meanwhile.
+static BESIDE_KILLS: AtomicU64 = AtomicU64::new(0);
+/// Scripts running beside others that have written, for `SCRIPT KILL`.
+static TAG_SCRIPTS_WROTE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// For the script running beside others on this thread: [`BESIDE_KILLS`]
+    /// as it started. `None` on a thread that runs no such script.
+    static BESIDE_KILL_FROM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The script running beside others on this thread, which has no entry
+    /// of [`BESIDE_STARTED`], has run for longer than `lua-time-limit`, and
+    /// is counted in [`SCRIPT_BUSY`].
+    static BESIDE_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The script running beside others on this thread has written, and is
+    /// counted in [`TAG_SCRIPTS_WROTE`].
+    static BESIDE_WROTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// After the first SCRIPT KILL hook fires, we escalate to `every_line` (Redis `script_lua.c`) so
+    /// `pcall` cannot swallow the kill error and spin forever on an outer `while` loop. Of the VM
+    /// this thread runs its script in: the shared one, or its own.
+    static KILL_HOOK_ESCALATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the script running on this thread is to be killed: by a `SCRIPT
+/// KILL` since it started, for one running beside others; by the request
+/// to the script holding the shared VM otherwise.
+fn kill_requested() -> bool {
+    match BESIDE_KILL_FROM.with(std::cell::Cell::get) {
+        Some(from) => BESIDE_KILLS.load(Ordering::SeqCst) != from,
+        None => LUA_SCRIPT_KILL_REQUESTED.load(Ordering::SeqCst),
+    }
+}
+
+/// When each script running beside others started: one entry for each
+/// thread that runs them ([`MY_BESIDE_SLOT`]), in ms since
+/// [`BESIDE_EPOCH`] plus one, 0 while it runs none, and [`OVER_MARK`] added
+/// once the script is counted in [`SCRIPT_BUSY`]. A script is found past
+/// `lua-time-limit` by its hook, and by whoever waits for scripts
+/// ([`running_script_is_over_its_time_limit`]): one waiting in a long
+/// `redis.call` runs no Lua, and its hook does not run.
+const BESIDE_SLOTS: usize = 1024;
+static BESIDE_STARTED: [AtomicU64; BESIDE_SLOTS] = [const { AtomicU64::new(0) }; BESIDE_SLOTS];
+/// Which entries of [`BESIDE_STARTED`] a thread has.
+static BESIDE_SLOT_TAKEN: [AtomicBool; BESIDE_SLOTS] =
+    [const { AtomicBool::new(false) }; BESIDE_SLOTS];
+/// One past the highest entry ever given: the entries a look reads.
+static BESIDE_SLOTS_SEEN: AtomicUsize = AtomicUsize::new(0);
+const OVER_MARK: u64 = 1 << 63;
+/// A thread with no entry (more threads than [`BESIDE_SLOTS`] run such
+/// scripts at once): only its hook finds its script past the limit
+/// ([`BESIDE_OVER`]).
+const NO_SLOT: usize = usize::MAX;
+static BESIDE_EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
+/// A thread's entry of [`BESIDE_STARTED`], given back when the thread ends.
+struct BesideSlot(usize);
+
+impl Drop for BesideSlot {
+    fn drop(&mut self) {
+        if self.0 != NO_SLOT {
+            BESIDE_STARTED[self.0].store(0, Ordering::SeqCst);
+            BESIDE_SLOT_TAKEN[self.0].store(false, Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static MY_BESIDE_SLOT: BesideSlot = BesideSlot(take_beside_slot());
+}
+
+fn take_beside_slot() -> usize {
+    for (at, taken) in BESIDE_SLOT_TAKEN.iter().enumerate() {
+        if taken
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            BESIDE_SLOTS_SEEN.fetch_max(at + 1, Ordering::SeqCst);
+            return at;
+        }
+    }
+    NO_SLOT
+}
+
+fn beside_ms(at: std::time::Instant) -> u64 {
+    at.saturating_duration_since(*BESIDE_EPOCH).as_millis() as u64
+}
+
+/// Whether the script in entry `slot` of [`BESIDE_STARTED`] has run for
+/// longer than `limit` ms at `now_ms`: counted in [`SCRIPT_BUSY`] the first
+/// time, once, by whoever finds it, until it ends.
+fn beside_entry_over(slot: usize, now_ms: u64, limit: u64) -> bool {
+    let entry = &BESIDE_STARTED[slot];
+    let started = entry.load(Ordering::Acquire);
+    if started == 0 {
+        return false;
+    }
+    if started & OVER_MARK != 0 {
+        return true;
+    }
+    if now_ms.saturating_sub(started - 1) <= limit {
+        return false;
+    }
+    match entry.compare_exchange(
+        started,
+        started | OVER_MARK,
+        Ordering::SeqCst,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {
+            SCRIPT_BUSY.fetch_add(BESIDE_OVER_LIMIT, Ordering::SeqCst);
+            true
+        }
+        // Ended meanwhile (0, or another script's start), or found by
+        // another.
+        Err(now) => now & OVER_MARK != 0,
+    }
+}
+
+/// Whether any script running beside others has run longer than `limit`
+/// ms: counted as such if so ([`beside_entry_over`]).
+fn beside_found_over(limit: u64) -> bool {
+    if TAG_SCRIPTS_RUNNING.load(Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let now = beside_ms(std::time::Instant::now());
+    (0..BESIDE_SLOTS_SEEN.load(Ordering::SeqCst)).any(|slot| beside_entry_over(slot, now, limit))
+}
+
+/// For the script running beside others on this thread, from its hook:
+/// whether it has run for longer than `lua-time-limit`. The first time it
+/// has, it is counted in [`SCRIPT_BUSY`] until it ends, and every other
+/// client's command is answered `BUSY` meanwhile, as for a script that runs
+/// alone ([`running_script_is_over_its_time_limit`]).
+fn beside_script_over_its_time_limit(now: std::time::Instant) -> bool {
+    let limit = LUA_TIME_LIMIT_MS.load(Ordering::Relaxed);
+    if limit == 0 {
+        return false;
+    }
+    let slot = MY_BESIDE_SLOT.with(|s| s.0);
+    let over = if slot != NO_SLOT {
+        beside_entry_over(slot, beside_ms(now), limit)
+    } else {
+        if BESIDE_OVER.with(std::cell::Cell::get) {
+            return true;
+        }
+        let over = VM_RUN_STARTED
+            .with(std::cell::Cell::get)
+            .is_some_and(|started| {
+                now.duration_since(started) > std::time::Duration::from_millis(limit)
+            });
+        if over {
+            BESIDE_OVER.with(|o| o.set(true));
+            SCRIPT_BUSY.fetch_add(BESIDE_OVER_LIMIT, Ordering::SeqCst);
+        }
+        over
+    };
+    if over {
+        say_over_its_time_limit(limit);
+    }
+    over
+}
+
+/// The log line of a script past `lua-time-limit`, at most every 10 s.
+fn say_over_its_time_limit(limit: u64) {
+    log_throttled!(
+        10,
+        crate::loglevel::WARN,
+        "A script has run for more than lua-time-limit ({limit} ms): other clients now get \
+         BUSY. SCRIPT KILL (or FUNCTION KILL) stops it if it has not written yet; otherwise \
+         only SHUTDOWN NOSAVE does"
+    );
+}
 
 thread_local! {
     /// Populated during `FUNCTION LOAD` via `redis.register_function`.
@@ -645,6 +909,43 @@ fn register_function(lua: &Lua, args: LuaMultiValue) -> LuaResult<()> {
     Ok(())
 }
 
+/// What `new_lua_vm` keeps of the VM's read-only tables, with the VM (its app
+/// data).
+struct ReadOnly {
+    /// A script's environment: the read-only face of the globals.
+    env: LuaTable,
+    /// Lua's `protect(table)`: the read-only face of a table of the server's.
+    /// `protect(table, face)` tells it of a face the server made.
+    protect: LuaFunction,
+}
+
+impl ReadOnly {
+    fn of(lua: &Lua) -> LuaResult<mlua::AppDataRef<'_, ReadOnly>> {
+        lua.app_data_ref::<ReadOnly>()
+            .ok_or_else(|| LuaError::RuntimeError("the VM has no read-only tables".into()))
+    }
+}
+
+/// What `cjson`'s settings functions set, kept with the VM (its app data),
+/// where no script reads or writes it but through them.
+struct CjsonSettings {
+    /// The metatable decoded arrays are given while `tag_arrays` is on: it
+    /// says `__is_cjson_array`, so that an empty one is encoded as an array.
+    /// A script is given a read-only face of it (see `new_lua_vm`).
+    array_mt: LuaTable,
+    tag_arrays: Cell<bool>,
+    encode_max_depth: Cell<i64>,
+    decode_max_depth: Cell<i64>,
+    encode_invalid_numbers: Cell<bool>,
+}
+
+impl CjsonSettings {
+    fn of(lua: &Lua) -> LuaResult<mlua::AppDataRef<'_, CjsonSettings>> {
+        lua.app_data_ref::<CjsonSettings>()
+            .ok_or_else(|| LuaError::RuntimeError("the VM has no cjson settings".into()))
+    }
+}
+
 /// The tables a library's code runs with: its environment, that table's
 /// metatable, and what the metatable points at while the library loads.
 ///
@@ -706,7 +1007,14 @@ fn function_environment(lua: &Lua) -> LuaResult<(LuaTable, LuaTable, LuaTable)> 
     }
     api.raw_set("register_function", lua.create_function(register_function)?)?;
     guarded(&api)?;
+    // What a library is given is a face of this table, as a script's
+    // `redis` is one (see `new_lua_vm`): a library cannot change what
+    // the next one loaded finds.
+    let protect = ReadOnly::of(lua)?.protect.clone();
+    let api: LuaTable = protect.call(api)?;
     let loading = lua.create_table()?;
+    // `server` is the same table as `redis`, as in Valkey.
+    loading.raw_set("server", api.clone())?;
     loading.raw_set("redis", api)?;
     guarded(&loading)?;
 
@@ -715,6 +1023,9 @@ fn function_environment(lua: &Lua) -> LuaResult<(LuaTable, LuaTable, LuaTable)> 
     meta.raw_set("__newindex", read_only)?;
     let env = lua.create_table()?;
     env.set_metatable(Some(meta.clone()));
+    // `_ENV` names this table in a function: `rawset` and `setmetatable`
+    // refuse it, and `getmetatable` gives nothing for it.
+    protect.call::<()>((lua.globals(), env.clone()))?;
 
     lua.set_named_registry_value(ENV, env.clone())?;
     lua.set_named_registry_value(META, meta.clone())?;
@@ -771,13 +1082,16 @@ fn lua_error_message(error: &LuaError) -> String {
 /// Redis steps 50 KB, but a step of Lua 5.4's is of a debt in allocation,
 /// not 5.1's: 50 KB left 16.3 MB, [`GC_STEP_KB`] leaves 14.4 MB.
 fn gc_after_load(lua: &Lua) {
-    static LOADS: AtomicU32 = AtomicU32::new(0);
-    if LOADS.fetch_add(1, Ordering::Relaxed) + 1 >= GC_LOADS {
-        LOADS.store(0, Ordering::Relaxed);
+    if LOADS_SINCE_GC_STEP.fetch_add(1, Ordering::Relaxed) + 1 >= GC_LOADS {
+        LOADS_SINCE_GC_STEP.store(0, Ordering::Relaxed);
         let _ = lua.gc_step_kbytes(GC_STEP_KB);
     }
 }
 
+/// Loads since the collector was last stepped (see [`gc_after_load`]). Counted
+/// from 0 again for a new functions VM: what a VM holds after a run of loads
+/// does not depend on how many the VM before it had seen.
+static LOADS_SINCE_GC_STEP: AtomicU32 = AtomicU32::new(0);
 const GC_LOADS: u32 = 50;
 const GC_STEP_KB: i32 = 1000;
 
@@ -916,9 +1230,11 @@ fn arguments_worth_releasing<A: AsRef<[u8]>>(keys: &[A], argv: &[A]) -> bool {
 
 impl Drop for ClearScriptEval<'_> {
     fn drop(&mut self) {
+        REFUSES_WRITES.with(|refuses| refuses.set(false));
         SCRIPT_EVAL.with(|c| {
             *c.borrow_mut() = None;
         });
+        put_collector_back(self.lua);
         if !self.release_arguments {
             return;
         }
@@ -1154,7 +1470,7 @@ where
         impl Drop for NestedDepth {
             fn drop(&mut self) {
                 LUA_HOLD_DEPTH.fetch_sub(1, Ordering::SeqCst);
-                // Do not touch [`LUA_SCRIPT_BUSY_OTHERS`] here — only the outermost guard in this
+                // Do not touch [`SCRIPT_BUSY`] here — only the outermost guard in this
                 // thread drops it when the Lua VM is truly released (Redis CMD_ALLOW_BUSY relies on
                 // other connections still seeing `-BUSY` while nested `redis.call` unwinds).
             }
@@ -1184,19 +1500,21 @@ where
     if prev == 0 {
         LUA_SCRIPT_STARTED_MS.store(crate::replication::unix_ms(), Ordering::Relaxed);
         LUA_HOLDER_WROTE.store(false, Ordering::SeqCst);
-        LUA_SCRIPT_BUSY_OTHERS.store(true, Ordering::SeqCst);
+        SCRIPT_BUSY.fetch_or(VM_HELD, Ordering::SeqCst);
     }
     struct OuterDepth;
     impl Drop for OuterDepth {
         fn drop(&mut self) {
             let p = LUA_HOLD_DEPTH.fetch_sub(1, Ordering::SeqCst);
             if p == 1 {
-                LUA_SCRIPT_BUSY_OTHERS.store(false, Ordering::SeqCst);
+                SCRIPT_BUSY.fetch_and(!VM_HELD, Ordering::SeqCst);
             }
         }
     }
     let _outer_depth = OuterDepth;
 
+    // A `SCRIPT FLUSH` that found the VM busy left it to be let go of here.
+    drop(take_flushed_eval_vm(&mut guard));
     let lua = guard.of(vm).get_or_insert_with(new_lua_vm);
     let nn = std::ptr::NonNull::from(&mut *lua);
     EXEC_LUA.with(|c| {
@@ -1219,7 +1537,40 @@ where
     LAST_VM_RUN_US.with(|c| c.set(started.elapsed().as_micros() as u64));
     vm.bytes()
         .store(lua.used_memory() as u64, Ordering::Relaxed);
+    // Flushed while this script ran: the VM goes now that it has ended, and
+    // the next script is given a new one.
+    drop(_clear_exec);
+    let flushed = take_flushed_eval_vm(&mut guard);
+    drop(_outer_depth);
+    drop(guard);
+    drop(flushed);
     Ok(out)
+}
+
+/// `SCRIPT FLUSH`'s part in the VMs: the `EVAL` VM is taken out, for the
+/// caller to drop. With a script holding the lock it cannot be: each thread's
+/// own VM is then made again when next wanted all the same, and the shared
+/// one is let go of when that script ends ([`EVAL_VM_FLUSHED`]).
+fn flush_eval_vm() -> Vec<Lua> {
+    lua_vms_renew_for_admin(&[Vm::Eval]).unwrap_or_else(|LuaVmBusy| {
+        Vm::Eval.generation().fetch_add(1, Ordering::Release);
+        EVAL_VM_FLUSHED.store(true, Ordering::Release);
+        Vec::new()
+    })
+}
+
+/// Set by a `SCRIPT FLUSH` that could not take the `EVAL` VM out because a
+/// script held the lock: whoever holds the lock next lets go of it.
+static EVAL_VM_FLUSHED: AtomicBool = AtomicBool::new(false);
+
+/// The `EVAL` VM, taken out if a flush is owed (see [`EVAL_VM_FLUSHED`]), for
+/// the caller to drop.
+fn take_flushed_eval_vm(vms: &mut Vms) -> Option<Lua> {
+    if !EVAL_VM_FLUSHED.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    EVAL_VM_BYTES.store(0, Ordering::Relaxed);
+    vms.eval.take()
 }
 
 /// Scripts running on a VM of their thread's own (`with_this_threads_vm`):
@@ -1228,18 +1579,39 @@ static TAG_SCRIPTS_RUNNING: AtomicUsize = AtomicUsize::new(0);
 
 /// Run `f` on this thread's own VM, made the first time it is wanted.
 ///
-/// To a script it is the same VM as any other: a script cannot leave
-/// anything behind in one (globals are protected), and what it compiles to
-/// is kept by each VM for itself.
+/// To a script it is the same VM as any other: the globals and the library
+/// tables are read-only to it (see `new_lua_vm`), so it cannot change what
+/// the next script on this thread finds, and what it compiles to is kept by
+/// each VM for itself. What a script sets through a library's functions stays
+/// with the VM for the scripts after it, as in Redis, and here that VM is one
+/// thread's: `cjson`'s settings (`encode_max_depth`, `decode_max_depth`,
+/// `encode_invalid_numbers`, `decode_array_with_array_mt`) and the state of
+/// `math.random`. What it changes of the collector (`collectgarbage`) is put
+/// back when it ends ([`put_collector_back`]).
 fn with_this_threads_vm<F, R>(vm: Vm, f: F) -> R
 where
     F: FnOnce(&Lua) -> R,
 {
+    // Read before it is counted: a `SCRIPT KILL` that counts it comes after.
+    BESIDE_KILL_FROM.with(|from| from.set(Some(BESIDE_KILLS.load(Ordering::SeqCst))));
     TAG_SCRIPTS_RUNNING.fetch_add(1, Ordering::SeqCst);
     struct Running;
     impl Drop for Running {
         fn drop(&mut self) {
+            if BESIDE_WROTE.with(|w| w.replace(false)) {
+                TAG_SCRIPTS_WROTE.fetch_sub(1, Ordering::SeqCst);
+            }
+            let slot = MY_BESIDE_SLOT.with(|s| s.0);
+            let counted = if slot != NO_SLOT {
+                BESIDE_STARTED[slot].swap(0, Ordering::SeqCst) & OVER_MARK != 0
+            } else {
+                BESIDE_OVER.with(|o| o.replace(false))
+            };
+            if counted {
+                SCRIPT_BUSY.fetch_sub(BESIDE_OVER_LIMIT, Ordering::SeqCst);
+            }
             TAG_SCRIPTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+            BESIDE_KILL_FROM.with(|from| from.set(None));
         }
     }
     let _running = Running;
@@ -1273,6 +1645,12 @@ where
         let _clear_exec = ClearExecLua;
 
         let started = std::time::Instant::now();
+        // For whoever waits for scripts to find it past its time limit
+        // without its hook.
+        let slot = MY_BESIDE_SLOT.with(|s| s.0);
+        if slot != NO_SLOT {
+            BESIDE_STARTED[slot].store(beside_ms(started) + 1, Ordering::SeqCst);
+        }
         VM_RUN_STARTED.with(|c| c.set(Some(started)));
         let out = f(lua);
         VM_RUN_STARTED.with(|c| c.set(None));
@@ -1344,6 +1722,45 @@ pub(crate) fn lua_time_limit_ms_set(ms: u64) {
     LUA_TIME_LIMIT_MS.store(ms, Ordering::Relaxed);
 }
 
+/// Whether the running script's writes are refused for memory: it started
+/// with memory over the limit and has had none let through yet.
+#[inline]
+pub(crate) fn script_refuses_writes() -> bool {
+    REFUSES_WRITES.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The running script's writes are refused for memory: memory was over
+    /// the limit, room made, when it started (`eviction::oom_at_start`), and
+    /// no write of it has been let through yet (Redis's `SCRIPT_WRITE_DIRTY`
+    /// unset). Set as the script starts, cleared at its first write let
+    /// through and when it ends.
+    static REFUSES_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The running script's write was let through (see
+/// [`script_refuses_writes`]).
+#[inline]
+pub(crate) fn script_mark_write_dirty() {
+    REFUSES_WRITES.with(|refuses| refuses.set(false));
+}
+
+/// The refusal of a script that may write, started with memory over the
+/// limit (`eviction::oom_at_start`). As Redis answers it: with the plain
+/// OOM error where the script is the command, refused before it runs; with
+/// the flag named inside a transaction, where it is not.
+fn refused_for_memory() -> String {
+    crate::eviction::refused_in_script(
+        crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    if !crate::lazyfree::in_exec() {
+        "OOM command not allowed when used memory > 'maxmemory'.".into()
+    } else {
+        "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'"
+            .into()
+    }
+}
+
 /// Called after a successful mutating command executed from `redis.call`.
 pub(crate) fn script_note_successful_write() {
     SCRIPT_EVAL.with(|c| {
@@ -1351,9 +1768,16 @@ pub(crate) fn script_note_successful_write() {
             se.wrote = true;
         }
     });
-    // The script holding the shared VM: for `SCRIPT KILL`, from elsewhere.
+    // For `SCRIPT KILL`, from elsewhere: the script holding the shared VM,
+    // or one running beside others on its thread's own.
     if EXEC_LUA.with(|c| c.borrow().is_some()) {
-        LUA_HOLDER_WROTE.store(true, Ordering::SeqCst);
+        if BESIDE_KILL_FROM.with(std::cell::Cell::get).is_some() {
+            if !BESIDE_WROTE.with(|w| w.replace(true)) {
+                TAG_SCRIPTS_WROTE.fetch_add(1, Ordering::SeqCst);
+            }
+        } else {
+            LUA_HOLDER_WROTE.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1378,20 +1802,30 @@ pub(crate) fn lua_command_runs_long_sync_vm(cmd: &[&[u8]]) -> bool {
     name.eq_ignore_ascii_case(b"FUNCTION") && cmd.len() >= 2 && cmd[1].eq_ignore_ascii_case(b"LOAD")
 }
 
-/// Called before every command. While another client's script is running,
-/// this waits for it to finish — a script is one step, as far as everybody
-/// else is concerned — and returns false. It returns true, meaning "reply
-/// `-BUSY`", only if that script has been running for longer than
-/// `lua-time-limit`.
+/// Called before every command. While another client's script holds the
+/// shared VM, this waits for it to finish — a script is one step, as far as
+/// everybody else is concerned — and returns false. It returns true,
+/// meaning "reply `-BUSY`", once a script has been running for longer than
+/// `lua-time-limit`: that one, or one running beside others (which nothing
+/// waits for here: a command waits for it only if it needs its keys, or the
+/// gate alone).
 ///
-/// With no script running — nearly always — it is one atomic load.
+/// With no script running past its limit or holding the shared VM —
+/// nearly always — it is one atomic load.
 pub(crate) fn lua_server_busy_for_command(cmd: &[&[u8]]) -> bool {
     // Pair with SeqCst stores in `try_with_lua`: Relaxed loads could miss the busy transition on weak memory models.
-    if !LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire) {
+    if SCRIPT_BUSY.load(Ordering::Acquire) == 0 {
         return false;
     }
     // The script's own `redis.call`s, on the thread that is running it.
     if SCRIPT_EVAL.with(|c| c.borrow().is_some()) || EXEC_LUA.with(|c| c.borrow().is_some()) {
+        return false;
+    }
+    // A command on a thread that holds the command gate already is part of
+    // what holds it: a transaction's, or a turn of the master's stream on a
+    // replica, which applies its writes beside the read-only scripts of the
+    // replica's clients that run beside others, whatever their time.
+    if !crate::command_gate::closes_here() {
         return false;
     }
     if lua_command_allowed_while_busy(cmd) {
@@ -1400,11 +1834,11 @@ pub(crate) fn lua_server_busy_for_command(cmd: &[&[u8]]) -> bool {
     // The VM's lock is released exactly when the script ends, so waiting for
     // it — and letting go of it at once — is waiting for the script.
     loop {
-        if !LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire) {
-            return false;
-        }
         if running_script_is_over_its_time_limit() {
             return true;
+        }
+        if SCRIPT_BUSY.load(Ordering::Acquire) & VM_HELD == 0 {
+            return false;
         }
         if LUA_VM.try_lock_for(VM_WAIT_SLICE).is_some() {
             return false;
@@ -1448,6 +1882,9 @@ const BUSY_WITH_FUNCTION: &str =
     "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
 /// `SCRIPT KILL` or `FUNCTION KILL` with nothing running.
 const NOT_BUSY: &str = "NOTBUSY No scripts in execution right now.";
+/// `SCRIPT KILL` of a script that has written.
+const UNKILLABLE: &str =
+    "UNKILLABLE Sorry the script already executed write commands against the dataset.";
 
 /// The `BUSY` reply to a command refused while a script runs: it names the
 /// command that stops what is running, `FUNCTION KILL` for a function and
@@ -1490,12 +1927,16 @@ fn script_compiles(source: &str) -> Result<(), String> {
 fn kill_running(function: bool) -> Vec<u8> {
     // Scripts running under a tag's lock, each on its thread's VM, are all
     // told: there is no saying which of them the caller means. Those that
-    // have written carry on, as ever.
+    // have written carry on, as ever; if every one has, nothing is killed,
+    // and the answer says so, as for a script that runs alone.
     if !function
         && LUA_HOLD_DEPTH.load(Ordering::SeqCst) == 0
         && TAG_SCRIPTS_RUNNING.load(Ordering::SeqCst) > 0
     {
-        LUA_SCRIPT_KILL_REQUESTED.store(true, Ordering::SeqCst);
+        if TAG_SCRIPTS_RUNNING.load(Ordering::SeqCst) <= TAG_SCRIPTS_WROTE.load(Ordering::SeqCst) {
+            return resp_error(UNKILLABLE);
+        }
+        BESIDE_KILLS.fetch_add(1, Ordering::SeqCst);
         return resp_simple("OK");
     }
     if LUA_HOLD_DEPTH.load(Ordering::SeqCst) == 0 {
@@ -1513,9 +1954,7 @@ fn dispatch_lua_script_kill() -> Vec<u8> {
         return resp_error(NOT_BUSY);
     }
     if LUA_HOLDER_WROTE.load(Ordering::SeqCst) {
-        return resp_error(
-            "UNKILLABLE Sorry the script already executed write commands against the dataset.",
-        );
+        return resp_error(UNKILLABLE);
     }
     LUA_SCRIPT_KILL_REQUESTED.store(true, Ordering::SeqCst);
     resp_simple("OK")
@@ -2067,6 +2506,11 @@ fn new_lua_vm() -> Lua {
     redis_table.set("call", placeholder.clone()).unwrap();
     redis_table.set("pcall", placeholder).unwrap();
 
+    // Valkey's scripts say `server` for what Redis's say `redis`: the same
+    // table under both names, so that what is installed in one later
+    // (`call`, `pcall`, `sha1hex`, ...) is in the other. The name and
+    // version constants are Redis's: this is not Valkey.
+    lua.globals().set("server", redis_table.clone()).unwrap();
     lua.globals().set("redis", redis_table).unwrap();
 
     lua.globals().set("io", LuaNil).unwrap();
@@ -2221,6 +2665,16 @@ fn new_lua_vm() -> Lua {
     lua.set_named_registry_value("__kividb_redis_inner", redis_table.clone())
         .expect("redis inner registry");
 
+    let array_mt = lua.create_table().unwrap();
+    array_mt.raw_set("__is_cjson_array", true).unwrap();
+    lua.set_app_data(CjsonSettings {
+        array_mt: array_mt.clone(),
+        tag_arrays: Cell::new(false),
+        encode_max_depth: Cell::new(1000),
+        decode_max_depth: Cell::new(1000),
+        encode_invalid_numbers: Cell::new(false),
+    });
+
     let cjson = lua.create_table().unwrap();
     let encode_fn = lua
         .create_function(|lua, val: LuaValue| {
@@ -2234,23 +2688,12 @@ fn new_lua_vm() -> Lua {
         .create_function(|lua, s: String| {
             let val: serde_json::Value =
                 serde_json::from_str(&s).map_err(|e| LuaError::RuntimeError(e.to_string()))?;
-            let max_depth: i64 = match lua.globals().get::<LuaValue>("__cjson_decode_max_depth") {
-                Ok(LuaValue::Integer(n)) => n,
-                _ => 1000,
+            let (max_depth, array_mt) = {
+                let settings = CjsonSettings::of(lua)?;
+                let array_mt = settings.tag_arrays.get().then(|| settings.array_mt.clone());
+                (settings.decode_max_depth.get(), array_mt)
             };
             json_depth_check(&val, 0, max_depth).map_err(LuaError::RuntimeError)?;
-            let mode = matches!(
-                lua.globals().get::<LuaValue>("__cjson_array_mt_mode"),
-                Ok(LuaValue::Boolean(true))
-            );
-            let array_mt: Option<LuaTable> = if mode {
-                match lua.globals().get::<LuaValue>("__cjson_array_mt") {
-                    Ok(LuaValue::Table(t)) => Some(t),
-                    _ => None,
-                }
-            } else {
-                None
-            };
             json_to_lua(lua, &val, array_mt.as_ref())
         })
         .unwrap();
@@ -2332,7 +2775,7 @@ fn new_lua_vm() -> Lua {
     // that makes the encoder treat them as arrays even when empty.
     let arr_mt_fn = lua
         .create_function(|lua, enabled: bool| {
-            lua.globals().raw_set("__cjson_array_mt_mode", enabled)?;
+            CjsonSettings::of(lua)?.tag_arrays.set(enabled);
             Ok(())
         })
         .unwrap();
@@ -2344,7 +2787,7 @@ fn new_lua_vm() -> Lua {
 
     let enc_depth_fn = lua
         .create_function(|lua, n: i64| {
-            lua.globals().raw_set("__cjson_encode_max_depth", n)?;
+            CjsonSettings::of(lua)?.encode_max_depth.set(n);
             Ok(())
         })
         .unwrap();
@@ -2352,7 +2795,7 @@ fn new_lua_vm() -> Lua {
 
     let dec_depth_fn = lua
         .create_function(|lua, n: i64| {
-            lua.globals().raw_set("__cjson_decode_max_depth", n)?;
+            CjsonSettings::of(lua)?.decode_max_depth.set(n);
             Ok(())
         })
         .unwrap();
@@ -2360,69 +2803,42 @@ fn new_lua_vm() -> Lua {
 
     let enc_invalid_fn = lua
         .create_function(|lua, enabled: bool| {
-            lua.globals()
-                .raw_set("__cjson_encode_invalid_numbers", enabled)?;
+            CjsonSettings::of(lua)?.encode_invalid_numbers.set(enabled);
             Ok(())
         })
         .unwrap();
     cjson.set("encode_invalid_numbers", enc_invalid_fn).unwrap();
 
+    // The two that a job queue calls for every job, made faster.
+    super::lua_codec::install(&lua, &cjson, &cmsgpack).unwrap();
+
     lua.globals().set("cjson", cjson).unwrap();
     lua.globals().set("cmsgpack", cmsgpack).unwrap();
 
-    // LuaJIT BitOp library (bit.*): emulated using Lua 5.4's built-in bitwise operators.
-    lua.load(
-        r#"
-bit = {}
-bit.tobit  = function(n) return n & 0xFFFFFFFF end
-bit.band   = function(a, ...) local r = a for _, v in ipairs({...}) do r = r & v end return r & 0xFFFFFFFF end
-bit.bor    = function(a, ...) local r = a for _, v in ipairs({...}) do r = r | v end return r & 0xFFFFFFFF end
-bit.bxor   = function(a, ...) local r = a for _, v in ipairs({...}) do r = r ~ v end return r & 0xFFFFFFFF end
-bit.bnot   = function(a) return (~a) & 0xFFFFFFFF end
-bit.lshift = function(a, n) return (a << n) & 0xFFFFFFFF end
-bit.rshift = function(a, n) return (a >> n) & 0xFFFFFFFF end
-bit.arshift= function(a, n) return (a >> n) end
-bit.rol    = function(a, n) n = n & 31; return ((a << n) | (a >> (32 - n))) & 0xFFFFFFFF end
-bit.ror    = function(a, n) n = n & 31; return ((a >> n) | (a << (32 - n))) & 0xFFFFFFFF end
-bit.bswap  = function(a)
-    return ((a & 0xFF) << 24) | (((a >> 8) & 0xFF) << 16) | (((a >> 16) & 0xFF) << 8) | ((a >> 24) & 0xFF)
-end
-bit.tohex = function(n, width)
-    n = n & 0xFFFFFFFF
-    width = width or 8
-    if width < 0 then width = -width end
-    -- LuaJIT widens INT_MIN negation; clamp so string.format never sees a bogus width.
-    if width > 8 then width = 8 end
-    if width < 1 then width = 8 end
-    return string.format("%0" .. width .. "X", n)
-end
-
-"#,
-    )
-    .exec()
-    .unwrap();
-
-    // Redis's `struct` library: see [`STRUCT_LIBRARY`]. Compiled into a VM
-    // the first time a script there reaches for it: every VM made it up
-    // front, and the functions VM held a third of a megabyte more.
-    let stub = lua.create_table().unwrap();
-    let meta = lua.create_table().unwrap();
-    meta.set(
-        "__index",
-        lua.create_function(|lua, (stub, key): (LuaTable, LuaValue)| {
-            let library: LuaTable = lua.load(STRUCT_LIBRARY).set_name("=struct").eval()?;
-            for pair in library.pairs::<LuaValue, LuaValue>() {
-                let (name, value) = pair?;
-                stub.raw_set(name, value)?;
-            }
-            stub.set_metatable(None);
-            stub.raw_get::<LuaValue>(key)
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    stub.set_metatable(Some(meta));
-    lua.globals().set("struct", stub).unwrap();
+    // Redis's `struct` library and LuaJIT's `bit`: see [`STRUCT_LIBRARY`] and
+    // [`BIT_LIBRARY`]. Each is compiled into a VM the first time a script
+    // there reaches for it: every VM made `struct` up front, and the
+    // functions VM held a third of a megabyte more.
+    for (name, source) in [("struct", STRUCT_LIBRARY), ("bit", BIT_LIBRARY)] {
+        let stub = lua.create_table().unwrap();
+        let meta = lua.create_table().unwrap();
+        meta.set(
+            "__index",
+            lua.create_function(move |lua, (stub, key): (LuaTable, LuaValue)| {
+                let library: LuaTable = lua.load(source).set_name(format!("={name}")).eval()?;
+                for pair in library.pairs::<LuaValue, LuaValue>() {
+                    let (name, value) = pair?;
+                    stub.raw_set(name, value)?;
+                }
+                stub.set_metatable(None);
+                stub.raw_get::<LuaValue>(key)
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        stub.set_metatable(Some(meta));
+        lua.globals().set(name, stub).unwrap();
+    }
 
     // Lua 5.1 compat: `unpack` was a global; in 5.2+ it moved to `table.unpack`.
     // Redis's scripting environment re-exports it as a global, so scripts can use either form.
@@ -2460,34 +2876,41 @@ end
         globals
             .set("pcall", lua.create_c_function(script_pcall).unwrap())
             .unwrap();
+        // `collectgarbage` is Lua's, and what it changes of the collector is
+        // the script's own: see `put_collector_back`.
+        lua.exec_raw::<()>((), |state| {
+            mlua::ffi::lua_getglobal(state, c"collectgarbage".as_ptr());
+            if let Some(function) = mlua::ffi::lua_tocfunction(state, -1) {
+                let _ = LUA_COLLECTGARBAGE.set(function);
+            }
+            mlua::ffi::lua_settop(state, 0);
+        })
+        .unwrap();
+        globals
+            .set(
+                "collectgarbage",
+                lua.create_c_function(script_collectgarbage).unwrap(),
+            )
+            .unwrap();
     }
 
-    // Final setup: cjson globals, os sandbox, readonly proxies for API tables, pre-declared
-    // globals, and globals protection. Must run LAST.
+    // Final setup: os sandbox, pre-declared globals, and then everything a script can reach
+    // made read-only. Must run LAST.
     lua.load(
         r#"
 -- The function that makes the Lua 5.1 library functions (see lua_compat51.rs).
 local _compat51 = __kividb_compat51
 __kividb_compat51 = nil
 
--- cjson state globals and the array metatable.
-local _guard = {}
-_guard.__is_cjson_array = true
-_guard.__newindex = function(t, k, v)
-    error("Attempt to modify a readonly table")
-end
-_guard.__index = _guard
-local _mt = {}
-setmetatable(_mt, _guard)
-__cjson_array_mt             = _mt
-__cjson_array_mt_mode        = false
-__cjson_encode_max_depth     = 1000
-__cjson_decode_max_depth     = 1000
-__cjson_encode_invalid_numbers = false
+-- The metatable of cjson's decoded arrays (`CjsonSettings`).
+local _array_mt = ...
 
-local _G_ref = _G
+local READ_ONLY = "Attempt to modify a readonly table"
+local function refuse()
+    error(READ_ONLY, 2)
+end
+
 local _setmetatable = setmetatable
-local _real_getmetatable = getmetatable
 
 -- Sandbox: only `clock` is a real field so pairs(os) sees exactly one entry (Redis test).
 local _clock = os.clock
@@ -2519,162 +2942,252 @@ loadfile = nil
 dofile = nil
 debug = nil
 string.dump = nil
-do
-    local _load = load
-    load = function(chunk, name, mode, ...)
-        if select('#', ...) > 0 then
-            return _load(chunk, name, "t", ...)
-        end
-        return _load(chunk, name, "t")
-    end
-end
 
 -- Pre-declare KEYS and ARGV so set_global_keys_argv can raw-assign them after protection.
 KEYS = {}
 ARGV = {}
 
--- Capture API tables, then drop raw globals so `redis = …`, `_G = …`, etc. hit __newindex (Redis Tcl).
-local _redis_inner = redis
-local _cjson_inner = cjson
-local _cmsgpack_inner = cmsgpack
-local _bit_inner = bit
+-- From here on, what a script can reach of the VM is read-only, as in Redis 7
+-- and later. Lua 5.4 has no read-only tables, and an assignment to a key a
+-- table has runs no metamethod, so a script is never given a table of the
+-- server's: it is given a face of it, an empty table that reads through to
+-- the table behind (`__index`) and refuses every write (`__newindex`, which
+-- runs for a key the table lacks: for a face, every key). The globals are
+-- one such table too: a script's environment is the face of the globals.
+-- What could write past a metamethod (`rawset`, `setmetatable`) refuses a
+-- face, and `getmetatable` gives no metatable of the server's but as a
+-- face of it.
+local _G_ref = _G
+local _getmetatable, _rawset, _rawget, _next, _type, _load = getmetatable, rawset, rawget, next, type, load
+-- hidden[face] is the table behind a face. public[t], for a table of the
+-- server's, is its face; or the name of a library no script has named yet,
+-- whose face is made when one does (a VM whose scripts name none holds
+-- none: the size of a new VM is measured, see lua_compat51.rs); or false
+-- for a metatable, whose face is made when one is asked for.
+local hidden, public = {}, {}
+local view, library, VIEW
+-- A table that is two globals (`redis` and `server`) is known by one name,
+-- and `alias_of` gives that name for the other; `aliases` is the other way.
+local alias_of, aliases = {}, {}
 
-rawset(_G_ref, "redis", nil)
-rawset(_G_ref, "cjson", nil)
-rawset(_G_ref, "cmsgpack", nil)
-rawset(_G_ref, "bit", nil)
-rawset(_G_ref, "_G", nil)
-
--- Read-only proxies: Rust mutates the inner `redis` table via registry `__kividb_redis_inner`.
-local _redis_pub = {}
-_setmetatable(_redis_pub, {
-    __index = _redis_inner,
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
-
-local _cjson_pub = {}
-_setmetatable(_cjson_pub, {
-    __index = _cjson_inner,
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
-
-local _cmsgpack_pub = {}
-_setmetatable(_cmsgpack_pub, {
-    __index = _cmsgpack_inner,
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
-
-local _bit_pub = {}
-_setmetatable(_bit_pub, {
-    __index = _bit_inner,
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
-
-local _globals_mt
-
-local function env_index(t, k)
-    if k == "_G" then
-        return t
-    end
-    if k == "redis" then
-        return _redis_pub
-    end
-    if k == "cjson" then
-        return _cjson_pub
-    end
-    if k == "cmsgpack" then
-        return _cmsgpack_pub
-    end
-    if k == "bit" then
-        return _bit_pub
-    end
-    local v = rawget(t, k)
-    if v ~= nil then
+-- What a script is given for `v`, found where a table of the server's
+-- could be.
+local function shown(v)
+    local face = public[v]
+    if face == nil then
         return v
+    end
+    if face == false then
+        return view(v)
+    end
+    if _type(face) == "string" then
+        return library(face)
+    end
+    return face
+end
+
+-- [`shown`] for `v` found in the table behind `face`. All that a metatable
+-- of the server's holds is the server's: a table in one that is not known
+-- yet is given as a face of it too.
+local function shown_in(face, v)
+    if _type(v) == "table" and _getmetatable(face) == VIEW
+        and public[v] == nil and hidden[v] == nil then
+        return view(v)
+    end
+    return shown(v)
+end
+
+local function face_pairs(face)
+    local behind, k = hidden[face], nil
+    if behind == _G_ref then
+        -- The libraries not named yet are globals too.
+        local names = {}
+        for _, name in _next, public do
+            if _type(name) == "string" then
+                names[#names + 1] = name
+            end
+        end
+        for i = 1, #names do
+            library(names[i])
+        end
+    end
+    return function()
+        local v
+        k, v = _next(behind, k)
+        return k, shown_in(face, v)
+    end
+end
+
+-- The face of a metatable (see `shown_in`).
+function view(behind)
+    if VIEW == nil then
+        VIEW = {
+            __index = function(face, k)
+                return shown_in(face, hidden[face][k])
+            end,
+            __newindex = refuse,
+            __pairs = face_pairs,
+        }
+    end
+    local face = _setmetatable({}, VIEW)
+    hidden[face] = behind
+    public[behind] = face
+    return face
+end
+
+-- The face of a library: what it holds is functions and numbers, so the
+-- table itself is the `__index`, and a lookup costs no call. Given a face
+-- the server made itself (the functions' environment), it is told of it.
+local function protect(behind, face)
+    if face ~= nil then
+        hidden[face] = behind
+        return face
+    end
+    face = _setmetatable({}, { __index = behind, __newindex = refuse, __pairs = face_pairs })
+    hidden[face] = behind
+    public[behind] = face
+    for k, v in _next, behind do
+        if _type(v) == "table" and hidden[v] == nil then
+            local inner = shown(v)
+            _rawset(behind, k, inner ~= v and inner or protect(v))
+        end
+    end
+    return face
+end
+
+-- The face of the library `name`, made now if no script had named it; nil
+-- if there is no such library.
+function library(name)
+    if _type(name) ~= "string" then
+        return nil
+    end
+    name = alias_of[name] or name
+    for behind, known in _next, public do
+        if known == name then
+            local face = protect(behind)
+            _rawset(_G_ref, name, face)
+            local others = aliases[name]
+            if others ~= nil then
+                for i = 1, #others do
+                    _rawset(_G_ref, others[i], face)
+                end
+            end
+            return face
+        end
+    end
+    return nil
+end
+
+public[_array_mt] = false
+
+for k, v in _next, _G_ref do
+    if _type(v) == "table" and v ~= _G_ref and k ~= "KEYS" and k ~= "ARGV" then
+        local known = public[v]
+        if _type(known) == "string" then
+            alias_of[k] = known
+            local others = aliases[known]
+            if others == nil then
+                others = {}
+                aliases[known] = others
+            end
+            others[#others + 1] = k
+        else
+            public[v] = k
+        end
+    end
+end
+for _, name in _next, public do
+    _rawset(_G_ref, name, nil)
+end
+for name in _next, alias_of do
+    _rawset(_G_ref, name, nil)
+end
+
+-- The globals: a name they lack is a library not yet named, or `gcinfo`,
+-- which is made when first asked for, or an error.
+local function undeclared(t, k)
+    local face = library(k)
+    if face ~= nil then
+        return face
     end
     if k == "gcinfo" then
         return _compat51()
     end
     error("Script attempted to access nonexistent global variable '" .. k .. "'", 2)
 end
+_setmetatable(_G_ref, { __index = undeclared })
 
-local function env_newindex(t, k, v)
-    error("Attempt to modify a readonly table", 2)
-end
+-- A script's environment, and its `_G`.
+local _env = _setmetatable({}, { __index = _G_ref, __newindex = refuse, __pairs = face_pairs })
+hidden[_env] = _G_ref
+public[_G_ref] = _env
+_rawset(_G_ref, "_G", _env)
 
-_globals_mt = {
-    __newindex = env_newindex,
-    __index = env_index,
-}
-_setmetatable(_globals_mt, {
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
-
-function setmetatable(t, mt)
-    if t == _G_ref then
-        error("Attempt to modify a readonly table", 2)
+_rawset(_G_ref, "setmetatable", function(t, mt)
+    if hidden[t] ~= nil or public[t] ~= nil then
+        error(READ_ONLY, 0)
     end
     return _setmetatable(t, mt)
-end
+end)
 
-_setmetatable(_G_ref, _globals_mt)
+-- A face has no metatable that a script can see, as a library has none in
+-- Redis; but for the globals, whose metatable is read-only and has the
+-- function for an undeclared name as its `__index`, as there. The metatable of
+-- a value that is not a table (a string's) is the server's, and is given as
+-- a face of it: a script cannot have set one.
+local _env_meta
+_rawset(_G_ref, "getmetatable", function(t)
+    if hidden[t] ~= nil then
+        if t ~= _env then
+            return nil
+        end
+        if _env_meta == nil then
+            _env_meta = protect({ __index = undeclared, __newindex = refuse })
+        end
+        return _env_meta
+    end
+    local mt = _getmetatable(t)
+    if public[mt] == nil and _type(mt) == "table" and _type(t) ~= "table" then
+        public[mt] = false
+    end
+    return shown(mt)
+end)
 
--- Hide the real env metatable behind a readonly view so scripts cannot mutate __index/__newindex (Redis trick 2).
-local _mt_view = {}
-_setmetatable(_mt_view, {
-    __index = function(_, k)
-        return _globals_mt[k]
-    end,
-    __newindex = function()
-        error("Attempt to modify a readonly table", 2)
-    end,
-})
+_rawset(_G_ref, "rawset", function(t, k, v)
+    if hidden[t] ~= nil or public[t] ~= nil then
+        error(READ_ONLY, 0)
+    end
+    return _rawset(t, k, v)
+end)
 
--- Standard Lua metatables for string/number/etc. are mutable; Redis exposes them read-only so
--- `getmetatable('').__index = …` errors (tests/unit/scripting.tcl "basic types metatable").
-local _readonly_builtin_mt_cache = setmetatable({}, { __mode = "k" })
-local function readonly_builtin_metatable_view(mt)
-    local p = _readonly_builtin_mt_cache[mt]
-    if p ~= nil then
-        return p
+-- `rawget(_G, name)` asks whether a global is there without the error for
+-- one that is not: it is answered from the table behind.
+_rawset(_G_ref, "rawget", function(t, k)
+    local behind = hidden[t]
+    if behind == nil then
+        return _rawget(t, k)
     end
-    p = {}
-    _setmetatable(p, {
-        __index = mt,
-        __newindex = function()
-            error("Attempt to modify a readonly table", 2)
-        end,
-    })
-    _readonly_builtin_mt_cache[mt] = p
-    return p
-end
+    local v = _rawget(behind, k)
+    if v == nil and behind == _G_ref then
+        return library(k)
+    end
+    return shown_in(t, v)
+end)
 
-function getmetatable(t)
-    if t == _G_ref then
-        return _mt_view
+-- Source text only (see above), and in a script's environment unless it
+-- gives one: the default would be the globals themselves.
+_rawset(_G_ref, "load", function(chunk, name, mode, ...)
+    if select('#', ...) > 0 then
+        return _load(chunk, name, "t", ...)
     end
-    local mt = _real_getmetatable(t)
-    if mt == nil then
-        return nil
-    end
-    if type(mt) == "table" then
-        return readonly_builtin_metatable_view(mt)
-    end
-    return mt
-end
+    return _load(chunk, name, "t", _env)
+end)
+
+return _env, protect
 "#,
     )
-    .exec()
+    .call::<(LuaTable, LuaFunction)>(array_mt)
+    .map(|(env, protect)| lua.set_app_data(ReadOnly { env, protect }))
     .unwrap();
 
     let loadstring_nil_call = lua
@@ -2997,18 +3510,14 @@ fn resp_to_lua(lua: &Lua, buf: &[u8]) -> LuaResult<LuaValue> {
 /// Encode a Lua value to JSON. Returns a LuaError for invalid key types, NaN (when not
 /// enabled), or excessive nesting depth (depth is only counted for container tables).
 fn lua_to_json_value(lua: &Lua, val: &LuaValue, depth: i64) -> LuaResult<serde_json::Value> {
-    let allow_invalid_numbers = matches!(
-        lua.globals()
-            .get::<LuaValue>("__cjson_encode_invalid_numbers"),
-        Ok(LuaValue::Boolean(true))
-    );
-
     match val {
         LuaNil => Ok(serde_json::Value::Null),
         LuaValue::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
         LuaValue::Integer(n) => Ok(serde_json::Value::Number((*n).into())),
         LuaValue::Number(n) => {
-            if !allow_invalid_numbers && (n.is_nan() || n.is_infinite()) {
+            if (n.is_nan() || n.is_infinite())
+                && !CjsonSettings::of(lua)?.encode_invalid_numbers.get()
+            {
                 return Err(LuaError::RuntimeError(
                     "Cannot serialise number: NaN/Inf".into(),
                 ));
@@ -3030,18 +3539,15 @@ fn lua_to_json_value(lua: &Lua, val: &LuaValue, depth: i64) -> LuaResult<serde_j
         )),
         LuaValue::Table(t) => {
             // Only tables (containers) count toward the depth limit.
-            let max_depth: i64 = match lua.globals().get::<LuaValue>("__cjson_encode_max_depth") {
-                Ok(LuaValue::Integer(n)) => n,
-                _ => 1000,
-            };
+            let max_depth = CjsonSettings::of(lua)?.encode_max_depth.get();
             if depth >= max_depth {
                 return Err(LuaError::RuntimeError(
                     "Cannot serialise, excessive nesting".into(),
                 ));
             }
             // When decode_array_with_array_mt(true) is active, decoded arrays carry a
-            // metatable whose guard exposes __is_cjson_array=true via __index.
-            // Use get (lua_gettable, respects __index) not raw_get so we read through the guard.
+            // metatable that says __is_cjson_array. Read with `get`, not `raw_get`: a script
+            // that puts that metatable on a table of its own puts a face of it there.
             let is_array_tagged = t
                 .metatable()
                 .map(|mt| {
@@ -4099,63 +4605,8 @@ fn install_redis_eval_handlers(lua: &Lua) -> Result<(), String> {
     redis_table
         .set("pcall", fast_pcall)
         .map_err(|e| e.to_string())?;
-    install_global_lookup(lua)?;
     lua.set_app_data(RedisHandlersInstalled);
     Ok(())
-}
-
-/// What a global missing from `_G` is, made a table (#901). The globals'
-/// `__index` is `env_index`, a Lua function, so every `redis.call(...)`
-/// began with a call of it to find `redis`. In its place goes a table that
-/// holds what `env_index` gives for `_G`, `redis`, `cjson`, `cmsgpack` and
-/// `bit`, and whose own `__index` hands any other name to `env_index` (by a
-/// tail call: its error names the script's line, as before).
-/// `getmetatable(_G).__index` still gives `env_index`: the table is not
-/// reachable from a script, which could otherwise change it with `rawset`.
-///
-/// Done once a VM, when it runs its first script, and not when it is made:
-/// what a new VM allocates moves what the functions VM holds after a run of
-/// `FUNCTION LOAD`s (`test_function_loads_are_collected`). Nothing a script
-/// sent has run in the VM before this.
-const GLOBAL_LOOKUP: &str = r#"
-local G, globals_mt, view_mt = ...
-local env_index = rawget(globals_mt, "__index")
-local lookup = { _G = G }
-for _, name in ipairs({ "redis", "cjson", "cmsgpack", "bit" }) do
-    lookup[name] = env_index(G, name)
-end
-setmetatable(lookup, {
-    __index = function(_, k)
-        return env_index(G, k)
-    end,
-    __newindex = rawget(globals_mt, "__newindex"),
-})
-rawset(globals_mt, "__index", lookup)
-rawset(view_mt, "__index", function(_, k)
-    if k == "__index" then
-        return env_index
-    end
-    return globals_mt[k]
-end)
-"#;
-
-fn install_global_lookup(lua: &Lua) -> Result<(), String> {
-    let globals = lua.globals();
-    let Some(globals_mt) = globals.metatable() else {
-        return Ok(());
-    };
-    // The view of the globals' metatable that `getmetatable(_G)` gives.
-    let getmetatable: LuaFunction = globals.raw_get("getmetatable").map_err(|e| e.to_string())?;
-    let view: LuaTable = getmetatable
-        .call(globals.clone())
-        .map_err(|e| e.to_string())?;
-    let Some(view_mt) = view.metatable() else {
-        return Ok(());
-    };
-    lua.load(GLOBAL_LOOKUP)
-        .set_name("=kividb_globals")
-        .call::<()>((globals, globals_mt, view_mt))
-        .map_err(|e| e.to_string())
 }
 
 fn set_global_keys_argv<A: AsRef<[u8]>>(lua: &Lua, keys: &[A], argv: &[A]) -> Result<(), String> {
@@ -4169,19 +4620,24 @@ fn set_global_keys_argv<A: AsRef<[u8]>>(lua: &Lua, keys: &[A], argv: &[A]) -> Re
     unsafe {
         lua.exec_raw::<()>((), |state| {
             use mlua::ffi;
-            ffi::lua_checkstack(state, 6);
+            ffi::lua_checkstack(state, 8);
             ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, ffi::LUA_RIDX_GLOBALS);
+            let globals = ffi::lua_gettop(state);
+            // The two names are looked up once, and copied where wanted.
+            ffi::lua_pushstring(state, c"KEYS".as_ptr());
+            ffi::lua_pushstring(state, c"ARGV".as_ptr());
+            let (keys_name, argv_name) = (globals + 1, globals + 2);
             // KEYS and ARGV are unset before the next call's are built: what
             // runs while they are (a collection can) does not see the last
             // call's. Both keys are in the table already, so this allocates
             // nothing.
-            for name in [c"KEYS", c"ARGV"] {
-                ffi::lua_pushstring(state, name.as_ptr());
+            for name in [keys_name, argv_name] {
+                ffi::lua_pushvalue(state, name);
                 ffi::lua_pushnil(state);
-                ffi::lua_rawset(state, -3);
+                ffi::lua_rawset(state, globals);
             }
-            for (name, items) in [(c"KEYS", keys), (c"ARGV", argv)] {
-                ffi::lua_pushstring(state, name.as_ptr());
+            for (name, items) in [(keys_name, keys), (argv_name, argv)] {
+                ffi::lua_pushvalue(state, name);
                 ffi::lua_createtable(state, items.len() as std::ffi::c_int, 0);
                 for (at, item) in items.iter().enumerate() {
                     let item = item.as_ref();
@@ -4189,9 +4645,9 @@ fn set_global_keys_argv<A: AsRef<[u8]>>(lua: &Lua, keys: &[A], argv: &[A]) -> Re
                     ffi::lua_rawseti(state, -2, (at + 1) as ffi::lua_Integer);
                 }
                 // Raw: past the `__newindex` that protects the globals.
-                ffi::lua_rawset(state, -3);
+                ffi::lua_rawset(state, globals);
             }
-            ffi::lua_pop(state, 1);
+            ffi::lua_settop(state, globals - 1);
         })
     }
     .map_err(|e| e.to_string())?;
@@ -4222,9 +4678,14 @@ fn eval(ctx: &mut Ctx, use_sha: bool, read_only: bool) -> Vec<u8> {
             Ok(s) => s,
             Err(_) => return resp_error("ERR invalid SHA1"),
         };
-        // As clients send it, nearly always: lower case already.
+        // As clients send it, nearly always: lower case already. All of it
+        // is looked at, with no end at the first capital: that is done many
+        // bytes at a time.
         let lowered;
-        let sha = if sha.bytes().any(|b| b.is_ascii_uppercase()) {
+        let sha = if sha
+            .bytes()
+            .fold(false, |any, b| any | b.is_ascii_uppercase())
+        {
             lowered = sha.to_lowercase();
             lowered.as_str()
         } else {
@@ -4481,6 +4942,75 @@ fn marked_error<'s>(s: &'s str, mark: &str) -> Option<(&'s str, &'s str, &'s str
         (Some(source), Some(line), Some(message)) => Some((source, line, message)),
         _ => Some(("@user_script", "1", rest)),
     }
+}
+
+/// `collectgarbage`: Lua's own, noting that the script changed the collector
+/// when the option does.
+unsafe extern "C-unwind" fn script_collectgarbage(
+    state: *mut mlua::ffi::lua_State,
+) -> std::ffi::c_int {
+    use mlua::ffi;
+    // SAFETY: Lua calls this with a valid state; the string is read before
+    // anything can move it, and nothing here needs dropping should Lua's
+    // function raise an error.
+    unsafe {
+        if ffi::lua_type(state, 1) == ffi::LUA_TSTRING {
+            let option = std::ffi::CStr::from_ptr(ffi::lua_tostring(state, 1));
+            let change = match option.to_bytes() {
+                b"count" | b"collect" | b"step" | b"isrunning" => 0,
+                b"generational" => COLLECTOR_SET | COLLECTOR_GENERATIONAL,
+                _ => COLLECTOR_SET,
+            };
+            if change != 0 {
+                COLLECTOR_CHANGED.with(|c| c.set(c.get() | change));
+            }
+        }
+        match LUA_COLLECTGARBAGE.get() {
+            Some(function) => function(state),
+            None => 0,
+        }
+    }
+}
+
+/// Lua's own `collectgarbage`, which [`script_collectgarbage`] calls.
+static LUA_COLLECTGARBAGE: OnceLock<mlua::ffi::lua_CFunction> = OnceLock::new();
+
+/// A script changed the collector of its VM ...
+const COLLECTOR_SET: u8 = 1;
+/// ... and set its generational mode, which has parameters of its own.
+const COLLECTOR_GENERATIONAL: u8 = 2;
+
+thread_local! {
+    /// What the script this thread runs has changed of its VM's collector.
+    static COLLECTOR_CHANGED: Cell<u8> = const { Cell::new(0) };
+}
+
+/// The collector as a new VM has it, if the script that ends changed it:
+/// running, incremental, with Lua's own parameters (lgc.h). A script that
+/// did not costs a look at a flag.
+fn put_collector_back(lua: &Lua) {
+    const PAUSE: std::ffi::c_int = 200;
+    const STEP_MULTIPLIER: std::ffi::c_int = 100;
+    const STEP_SIZE: std::ffi::c_int = 13;
+    const MINOR_MULTIPLIER: std::ffi::c_int = 20;
+    const MAJOR_MULTIPLIER: std::ffi::c_int = 100;
+    let changed = COLLECTOR_CHANGED.with(Cell::get);
+    if changed == 0 {
+        return;
+    }
+    COLLECTOR_CHANGED.with(|c| c.set(0));
+    // SAFETY: `lua_gc` with the arguments each option takes; the closure
+    // leaves the stack empty.
+    let _ = unsafe {
+        lua.exec_raw::<()>((), |state| {
+            use mlua::ffi;
+            if changed & COLLECTOR_GENERATIONAL != 0 {
+                ffi::lua_gc(state, ffi::LUA_GCGEN, MINOR_MULTIPLIER, MAJOR_MULTIPLIER);
+            }
+            ffi::lua_gc(state, ffi::LUA_GCINC, PAUSE, STEP_MULTIPLIER, STEP_SIZE);
+            ffi::lua_gc(state, ffi::LUA_GCRESTART, 0);
+        })
+    };
 }
 
 /// `error` in scripts: Lua's own (`luaB_error`), but a table it raises is
@@ -5071,11 +5601,15 @@ fn clean_lua_error(e: &LuaError) -> String {
 struct LuaHookGuard<'a>(&'a Lua);
 impl Drop for LuaHookGuard<'_> {
     fn drop(&mut self) {
-        LUA_SCRIPT_KILL_REQUESTED.store(false, Ordering::SeqCst);
+        // A kill of scripts beside others is no request to clear: each
+        // compares the kills since it started (`kill_requested`).
+        if BESIDE_KILL_FROM.with(std::cell::Cell::get).is_none() {
+            LUA_SCRIPT_KILL_REQUESTED.store(false, Ordering::SeqCst);
+        }
         // The hook stays for the next script, which wants the same one —
         // unless a kill replaced it with the one that fires on every line:
         // that one goes, and the next script installs the ordinary one.
-        if LUA_KILL_HOOK_ESCALATED.swap(false, Ordering::SeqCst) {
+        if KILL_HOOK_ESCALATED.with(|e| e.replace(false)) {
             self.0.remove_hook();
             self.0.remove_app_data::<KillHookInstalled>();
         }
@@ -5086,7 +5620,7 @@ impl Drop for LuaHookGuard<'_> {
 struct KillHookInstalled;
 
 fn script_kill_hook_reply_if_requested() -> mlua::Result<VmState> {
-    if LUA_SCRIPT_KILL_REQUESTED.load(Ordering::SeqCst) {
+    if kill_requested() {
         let may_kill = SCRIPT_EVAL.with(|c| c.borrow().as_ref().map(|s| !s.wrote).unwrap_or(true));
         if may_kill {
             return Err(LuaError::RuntimeError("Script killed by user".into()));
@@ -5105,13 +5639,13 @@ fn install_eval_timeout_hook(lua: &Lua) -> Result<(), String> {
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(2000),
         move |lua_vm, _dbg| {
-            if LUA_SCRIPT_KILL_REQUESTED.load(Ordering::SeqCst) {
+            if kill_requested() {
                 let may_kill =
                     SCRIPT_EVAL.with(|c| c.borrow().as_ref().map(|s| !s.wrote).unwrap_or(true));
                 if may_kill {
                     // Redis `luaMaskCountHook`: reinstall so user code cannot catch with pcall and
                     // respin — clear kill only when eval unwinds (`LuaHookGuard::drop`).
-                    if !LUA_KILL_HOOK_ESCALATED.swap(true, Ordering::SeqCst) {
+                    if !KILL_HOOK_ESCALATED.with(|e| e.replace(true)) {
                         lua_vm.set_hook(HookTriggers::new().every_line(), move |_lua2, _dbg2| {
                             script_kill_hook_reply_if_requested()
                         });
@@ -5120,11 +5654,24 @@ fn install_eval_timeout_hook(lua: &Lua) -> Result<(), String> {
                 }
             }
             keep_the_runtime_listening();
-            // As Redis's `scriptInterrupt` refreshing its cached time:
-            // past the threshold `TIME` moves, so a script waiting for it
-            // can end (#676).
-            if running_script_is_over_its_time_limit() {
+            // This script past its time limit: the one holding the shared
+            // VM, or this thread's beside others.
+            let over = if BESIDE_KILL_FROM.with(std::cell::Cell::get).is_some() {
+                beside_script_over_its_time_limit(std::time::Instant::now())
+            } else {
+                running_script_is_over_its_time_limit()
+            };
+            if over {
+                // As Redis's `scriptInterrupt` refreshing its cached time:
+                // past the threshold `TIME` moves, so a script waiting for
+                // it can end (#676).
                 crate::script_clock::let_time_move();
+                // And the scripts queued to run alone are answered `BUSY`,
+                // as every other client's command is now, rather than left
+                // waiting for the turn this script, or another, holds.
+                crate::lua_vm_blocking::answer_queued_scripts_busy();
+                // So are the scripts queued for a key's or a tag's turn.
+                crate::tag_locks::answer_turn_queues_busy();
             }
             // Redis: exceeding lua-time-limit makes the server BUSY for other clients; the script
             // keeps running until SCRIPT KILL (read-only) — do not abort here on time alone.
@@ -5204,17 +5751,17 @@ fn eval_script(
     let effective_ro = read_only || sb.no_writes;
     let allow_oom = sb.allow_oom || sb.no_writes;
 
-    // Redis `script.c`: shebang (non-compat) scripts must set allow-oom or no-writes to run under maxmemory.
-    if had_shebang && !allow_oom && crate::commands::handler::check_memory_limit() {
-        return Err(
-            "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'"
-                .into(),
-        );
+    // Redis `script.c`: shebang (non-compat) scripts must set allow-oom or
+    // no-writes to run with memory over the limit when they start.
+    let oom_at_start = crate::eviction::oom_at_start(ctx);
+    if had_shebang && !allow_oom && oom_at_start {
+        return Err(refused_for_memory());
     }
 
     let _script_clock_guard = crate::script_clock::freeze();
 
     let slot = first_key_slot(ctx, keys.first().copied());
+    REFUSES_WRITES.with(|refuses| refuses.set(oom_at_start));
     SCRIPT_EVAL.with(|c| {
         *c.borrow_mut() = Some(ScriptEval {
             ctx_addr: ctx_ptr as usize,
@@ -5300,14 +5847,29 @@ fn compiled_script(lua: &Lua, source: &Arc<str>, body: &str) -> LuaResult<LuaFun
     //
     // `=user_script` avoids mlua's default `[string "path/to/rust.rs:LINE"]` chunk labels.
     // Those contain `[...]` which Tcl's Redis test client parses as nested commands and crashes.
+    //
+    // Its environment is the read-only face of the globals, not the globals
+    // (see `new_lua_vm`): what a script assigns to a global is refused.
+    let env = ReadOnly::of(lua)?.env.clone();
     let function = match lua
         .load(format!("return {body}"))
         .set_name("=user_script")
+        .set_environment(env.clone())
         .into_function()
     {
         Ok(function) => function,
-        Err(_) => lua.load(body).set_name("=user_script").into_function()?,
+        Err(_) => lua
+            .load(body)
+            .set_name("=user_script")
+            .set_environment(env)
+            .into_function()?,
     };
+    // The function's environment is its own, kept from run to run, and a
+    // script that names it can put another in its place (`_ENV = {...}`):
+    // such a script is compiled for each run.
+    if body.contains("_ENV") {
+        return Ok(function);
+    }
     if lua.app_data_ref::<CompiledScripts>().is_none() {
         lua.set_app_data(CompiledScripts::default());
     }
@@ -5334,6 +5896,7 @@ fn eval_function_call(
     let _script_clock_guard = crate::script_clock::freeze();
 
     let slot = first_key_slot(ctx, keys.first().map(|k| k.as_slice()));
+    REFUSES_WRITES.with(|refuses| refuses.set(run.oom_at_start));
     SCRIPT_EVAL.with(|c| {
         *c.borrow_mut() = Some(ScriptEval {
             ctx_addr: ctx_ptr as usize,
@@ -5455,11 +6018,10 @@ fn fcall_inner(
         return Err("ERR Can not execute a script with write flag using *_ro command.".into());
     }
     let allow_oom = has("allow-oom") || no_writes;
-    if !allow_oom && crate::commands::handler::check_memory_limit() {
-        return Err(
-            "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'"
-                .into(),
-        );
+    // What memory was as it started (see `eval_script`).
+    let oom_at_start = crate::eviction::oom_at_start(unsafe { &*ctx_ptr });
+    if !allow_oom && oom_at_start {
+        return Err(refused_for_memory());
     }
 
     eval_function_call(
@@ -5471,6 +6033,7 @@ fn fcall_inner(
         FunctionRun {
             read_only: read_only || no_writes,
             allow_oom,
+            oom_at_start,
             no_writes,
             allow_cross_slot: has("allow-cross-slot-keys"),
         },
@@ -5481,6 +6044,9 @@ fn fcall_inner(
 struct FunctionRun {
     read_only: bool,
     allow_oom: bool,
+    /// Memory was over the limit when it was called
+    /// (`eviction::oom_at_start`).
+    oom_at_start: bool,
     no_writes: bool,
     allow_cross_slot: bool,
 }
@@ -5844,6 +6410,9 @@ fn lua_vms_renew_for_admin_and<R>(
         vm.bytes().store(0, Ordering::Relaxed);
         vm.generation().fetch_add(1, Ordering::Release);
         old.extend(guard.of(vm).take());
+        if vm == Vm::Functions {
+            LOADS_SINCE_GC_STEP.store(0, Ordering::Relaxed);
+        }
     }
     let done = then();
     drop(guard);
@@ -5859,7 +6428,7 @@ fn function_stats(ctx: &Ctx) -> Vec<u8> {
 
     // The function that is running, if one is, and for how long it has been.
     let running = match RUNNING_FUNCTION.lock().clone() {
-        Some((name, command)) if LUA_SCRIPT_BUSY_OTHERS.load(Ordering::Acquire) => {
+        Some((name, command)) if SCRIPT_BUSY.load(Ordering::Acquire) & VM_HELD != 0 => {
             let duration = crate::replication::unix_ms()
                 .saturating_sub(LUA_SCRIPT_STARTED_MS.load(Ordering::Relaxed));
             Some((name, command, duration as i64))
@@ -6253,7 +6822,13 @@ fn function_restore(ctx: &mut Ctx) -> Vec<u8> {
         FunctionRestorePolicy::Append
     };
 
-    match restore_function_payload(cmd[2], policy, "DUMP payload version or checksum are wrong") {
+    let longest = crate::commands::generics::longest_compressed(
+        crate::commands::helpers::applying_stream(ctx),
+    );
+    let restored = crate::snapshot::lzf::at_most(longest, || {
+        restore_function_payload(cmd[2], policy, "DUMP payload version or checksum are wrong")
+    });
+    match restored {
         Ok(()) => resp_simple("OK"),
         Err(e) => resp_error(&e),
     }
@@ -6401,7 +6976,7 @@ fn script_cmd(ctx: &mut Ctx) -> Vec<u8> {
         "FLUSH" => {
             // `SCRIPT FLUSH [ASYNC|SYNC]`: the scripts go, and so does the VM
             // that compiled them, as Redis resets its scripting VM. (A script
-            // running now keeps it, and it goes next time.) `ASYNC` frees
+            // running now keeps it until it ends: see `EVAL_VM_FLUSHED`.) `ASYNC` frees
             // them in the background when there are more than 64, as Redis
             // does (`freeLuaScriptsAsync`), counting the scripts.
             let async_free = match ctx.cmd.get(2) {
@@ -6412,7 +6987,7 @@ fn script_cmd(ctx: &mut Ctx) -> Vec<u8> {
             };
             let scripts = std::mem::take(&mut *script_store().write());
             *EVAL_SCRIPTS.lock() = EvalScripts::default();
-            let vm = lua_vms_renew_for_admin(&[Vm::Eval]).unwrap_or_default();
+            let vm = flush_eval_vm();
             if async_free && scripts.len() > 64 {
                 let n = scripts.len() as u64;
                 crate::lazyfree::free_later((vm, scripts), n);
@@ -6465,6 +7040,19 @@ fn script_cmd(ctx: &mut Ctx) -> Vec<u8> {
             String::from_utf8_lossy(ctx.cmd[1])
         )),
     }
+}
+
+/// For the tests of [`super::lua_codec`]: a VM as scripts have it, and in it
+/// the `cjson.encode` and `cmsgpack.unpack` that know every case.
+#[cfg(test)]
+pub(super) fn codec_test_vm() -> (Lua, LuaFunction, LuaFunction) {
+    let lua = new_lua_vm();
+    let every = |name: &str| lua.named_registry_value(name).unwrap();
+    let (encode, unpack) = (
+        every("__kividb_every_cjson_encode"),
+        every("__kividb_every_cmsgpack_unpack"),
+    );
+    (lua, encode, unpack)
 }
 
 #[cfg(test)]
@@ -6800,5 +7388,26 @@ mod reply_writer_tests {
         }
         // A good part of them is written the new way.
         assert!(fast > 100, "{fast}");
+    }
+}
+
+#[cfg(test)]
+mod script_flush_tests {
+    use super::{Vm, flush_eval_vm, try_with_lua};
+
+    /// A `SCRIPT FLUSH` that finds a script holding the VM cannot take it
+    /// out then: it goes when that script ends, and the next script is
+    /// given a new one.
+    #[test]
+    fn a_flush_while_a_script_runs_renews_the_vm_when_it_ends() {
+        struct Mark;
+        try_with_lua(Vm::Eval, |lua| {
+            lua.set_app_data(Mark);
+            assert!(flush_eval_vm().is_empty());
+            assert!(lua.app_data_ref::<Mark>().is_some());
+        })
+        .unwrap();
+        let kept = try_with_lua(Vm::Eval, |lua| lua.app_data_ref::<Mark>().is_some()).unwrap();
+        assert!(!kept, "the VM flushed while a script ran is still there");
     }
 }

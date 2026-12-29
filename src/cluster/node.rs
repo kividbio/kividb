@@ -43,6 +43,17 @@ bitflags! {
         /// table's flags, gossip or nodes.conf: see
         /// `ClusterState::note_vote_claims`.
         const VOTE_CLAIMS = 1 << 7;
+        /// On the wire only, like it (`start_check`). In a PING: the sender
+        /// has just started as the owner of the slots it claims, and asks
+        /// whether they are still its own (`asks-slots`). In the PONG to it,
+        /// one of three: they are (`slots-yours`), another node owns some
+        /// (`slots-not-yours`), or that may change (`slots-in-doubt`). In
+        /// the gossip of that PONG: this node owns some (`owns-asked`).
+        const ASKS_SLOTS      = 1 << 8;
+        const SLOTS_YOURS     = 1 << 9;
+        const SLOTS_NOT_YOURS = 1 << 10;
+        const SLOTS_IN_DOUBT  = 1 << 11;
+        const OWNS_ASKED      = 1 << 12;
     }
 }
 
@@ -105,6 +116,13 @@ pub struct ClusterNode {
     /// its id across a failover (#563). The node says its own in its
     /// heartbeats; `ClusterState::take_shard_id` takes it in.
     pub shard_id: NodeId,
+    /// The highest config epoch at which the node itself said, in its own
+    /// PING or PONG, that it is a replica; `None` until it has. A replica
+    /// that takes its master's slots over does so at an epoch above every
+    /// one it has seen, its own included, so its word that it is a master
+    /// at this epoch or below is from before it became a replica, and came
+    /// late (see `bus::listener::apply_heartbeat`). Kept in memory only.
+    pub said_replica_at: Option<u64>,
 }
 
 impl ClusterNode {
@@ -125,6 +143,7 @@ impl ClusterNode {
             announced_client_port: 0,
             client_ips: ClientIps::default(),
             shard_id: generate_node_id(),
+            said_replica_at: None,
         }
     }
 

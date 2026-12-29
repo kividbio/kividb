@@ -97,8 +97,8 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let shard = store::get_shard(db, key);
     let map = read_lock!(shard);
 
-    let value = match map.get(key) {
-        Some(v) => v,
+    let value = match map.look(key) {
+        Some((v, _)) => v,
         None => return Some(resp_null_bulk()),
     };
 
@@ -120,6 +120,13 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
         // A long string an APPEND grew counts the room it keeps for the
         // next appends too: memory it holds.
         ValueRef::String(b) => size_class(16 + key.len() + 2 + b.len() + 2) + b.spare(),
+
+        // Its record takes disk, not memory: a string's key is counted as
+        // above, with what finds the record for a value.
+        ValueRef::OnDisk(disk) if disk.at().kind == crate::store::Kind::String => {
+            size_class(16 + key.len() + 4)
+        }
+        ValueRef::OnDisk(_) => entry(),
 
         // Chunks of packed elements are counted as allocated, room to spare
         // included.
@@ -272,6 +279,29 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
             entry()
                 + layout::arc_of::<RwLock<HashInner>>()
                 + layout::hash_fields(&inner.fields, samples)
+                + layout::std_hash_map::<Box<[u8]>, crate::types::FieldDeadline>(
+                    inner.expiries.capacity(),
+                )
+                + names
+                + watched
+        }
+        // A set with member TTLs: its members as a plain set's, and as for a
+        // hash's fields, a second copy of the name of each member with a
+        // deadline, and one entry on the list `field_expiry` watches.
+        ValueRef::SetEx(arc) => {
+            let inner = arc.read();
+            let expiring = inner.expiries.len();
+            let names = layout::sampled(expiring, samples, || {
+                inner.expiries.keys().map(|name| name.len())
+            });
+            let watched = if expiring == 0 {
+                0
+            } else {
+                crate::field_expiry::watch_entry_size(key)
+            };
+            entry()
+                + layout::arc_of::<RwLock<crate::types::SetInner>>()
+                + inner.members.allocation_size()
                 + layout::std_hash_map::<Box<[u8]>, crate::types::FieldDeadline>(
                     inner.expiries.capacity(),
                 )

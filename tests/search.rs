@@ -1178,6 +1178,159 @@ fn tags_and_numbers() {
     assert_eq!(values, ["Ab-1", "Cd-3", "Ef-4", "ab-2"]);
 }
 
+/// In a TAG clause an escaped or quoted character is a character of the tag:
+/// a prefix ends in a `*` as it is, a parameter begins with a `$` as it is,
+/// and spaces are trimmed as they are. Each reply is Redis 8.12.2's.
+#[test]
+fn a_tag_clause_takes_escaped_and_quoted_characters_as_they_are() {
+    let mut c = conn();
+    let docs = [
+        ("a", "US"),
+        ("b", "US-EAST"),
+        ("c", "US*"),
+        ("d", "$US"),
+        ("e", "BG"),
+        ("f", "*"),
+        ("g", r"a\b"),
+        ("h", "é*"),
+        ("i", "éa"),
+        ("j", "US|BG"),
+    ];
+    let clauses = [
+        (r"US*", "abcj"),
+        (r"US\*", "c"),
+        (r#""US*""#, "c"),
+        (r#""US\*""#, "c"),
+        (r#""US"*"#, "abcj"),
+        (r"US\**", "c"),
+        (r"\$US", "d"),
+        (r#""$US""#, "d"),
+        (r"\$U*", "d"),
+        (r"\*", "f"),
+        (r#""*""#, "f"),
+        (r#""a\b""#, "g"),
+        (r"a\\b", "g"),
+        (r"é*", "hi"),
+        (r"é\*", "h"),
+        (r" US ", "a"),
+        (r"US\ ", ""),
+        (r"\ US", ""),
+        (r"US\|BG", "j"),
+        (r#""US|BG""#, "j"),
+        (r"US\*|BG", "ce"),
+        (r#"BG|\$US|"US*"|\*"#, "cdef"),
+        // `$p` is `US`, and these are not it.
+        (r"\$p", ""),
+        (r#""$p""#, ""),
+        (r"$p", "a"),
+        (r"$star", "c"),
+        (r"$escaped", "c"),
+        (r"$dollar", "d"),
+        (r"$pipe", "j"),
+        (r"$backslash", "g"),
+        (r"$p|\*", "af"),
+    ];
+    let q = vector(&[0.0, 0.0]);
+    let params: [(&[u8], &[u8]); 7] = [
+        (b"q", &q),
+        (b"p", b"US"),
+        (b"star", b"US*"),
+        (b"escaped", br"US\*"),
+        (b"dollar", b"$US"),
+        (b"pipe", b"US|BG"),
+        (b"backslash", br"a\b"),
+    ];
+    for (on, index) in [("HASH", "esc-h"), ("JSON", "esc-j")] {
+        let json = on == "JSON";
+        let mut args = vec!["FT.CREATE", index, "ON", on, "PREFIX", "1"];
+        let prefix = format!("{index}:");
+        args.extend([prefix.as_str(), "SCHEMA"]);
+        for (path, name, rest) in [
+            ("$.tag", "tag", &["TAG"][..]),
+            ("$.body", "body", &["TEXT"]),
+            (
+                "$.v",
+                "v",
+                &[
+                    "VECTOR",
+                    "FLAT",
+                    "6",
+                    "TYPE",
+                    "FLOAT32",
+                    "DIM",
+                    "2",
+                    "DISTANCE_METRIC",
+                    "L2",
+                ],
+            ),
+        ] {
+            if json {
+                args.extend([path, "AS"]);
+            }
+            args.push(name);
+            args.extend(rest);
+        }
+        let reply = c.cmd(&args);
+        assert!(reply.ok(), "{reply:?}");
+        for (id, tag) in docs {
+            let key = format!("{prefix}{id}");
+            if json {
+                let tag = tag.replace('\\', r"\\");
+                let doc = format!(r#"{{"tag":"{tag}","body":"hello","v":[1,0]}}"#);
+                let reply = c.cmd(&["JSON.SET", &key, "$", &doc]);
+                assert!(reply.ok(), "{reply:?}");
+            } else {
+                hset_vector(
+                    &mut c,
+                    &key,
+                    &[("tag", tag), ("body", "hello")],
+                    "v",
+                    &[1.0, 0.0],
+                );
+            }
+        }
+        for (clause, want) in clauses {
+            let want: Vec<String> = want.chars().map(|id| format!("{prefix}{id}")).collect();
+            let tag = format!("@tag:{{{clause}}}");
+            for query in [
+                tag.clone(),
+                format!("hello {tag}"),
+                format!("({tag})=>[KNN 20 @v $q]"),
+            ] {
+                for dialect in ["2", "3", "4"] {
+                    let mut args: Vec<&[u8]> = vec![
+                        b"FT.SEARCH",
+                        index.as_bytes(),
+                        query.as_bytes(),
+                        b"NOCONTENT",
+                    ];
+                    args.extend([&b"LIMIT"[..], b"0", b"50", b"DIALECT", dialect.as_bytes()]);
+                    args.extend([&b"PARAMS"[..], b"14"]);
+                    args.extend(params.iter().flat_map(|(name, value)| [*name, *value]));
+                    let reply = c.raw(&args);
+                    assert!(matches!(reply, V::Arr(_)), "{query}: {reply:?}");
+                    assert_eq!(reply.id_set(), want, "{on} {query} dialect {dialect}");
+                }
+            }
+        }
+        // Dialect 1, which has no parameters, and the other commands that
+        // take a query.
+        for (clause, want) in [(r"US\*", "c"), (r"\$US", "d"), (r"\*", "f"), (r"US\ ", "")] {
+            let want: Vec<String> = want.chars().map(|id| format!("{prefix}{id}")).collect();
+            let query = format!("@tag:{{{clause}}}");
+            let reply = c.cmd(&["FT.SEARCH", index, &query, "NOCONTENT", "DIALECT", "1"]);
+            assert_eq!(reply.id_set(), want, "{on} {query} dialect 1");
+            let reply = c.cmd(&["FT.AGGREGATE", index, &query, "LOAD", "1", "@__key"]);
+            let mut keys: Vec<String> = rows(&reply)
+                .iter()
+                .map(|row| row[0].1.s().to_string())
+                .collect();
+            keys.sort();
+            assert_eq!(keys, want, "{on} FT.AGGREGATE {query}");
+        }
+    }
+}
+
 #[test]
 fn sorting_paging_and_what_is_returned() {
     let mut c = conn();
@@ -1541,6 +1694,679 @@ fn info_describes_the_schema() {
 }
 
 /// FT.AGGREGATE shows what it was asked for.
+/// The strings of `FT.AGGREGATE`'s `FILTER` and `APPLY` and of `FT.HYBRID`'s
+/// steps are read as Redis 8.12.2 reads them: in quotes of either kind, to the
+/// first of them that is not escaped, and what they hold is text.
+#[test]
+fn an_expression_reads_its_strings_as_text() {
+    let mut c = conn();
+    let docs = [
+        ("a", "US"),
+        ("b", "$US"),
+        ("c", "US*"),
+        ("d", "a\"b"),
+        ("e", r"a\b"),
+        ("f", "it's"),
+        ("g", "x y"),
+        ("h", "zz\" || \"1"),
+        ("i", "é日"),
+        ("j", r"a\"),
+    ];
+    let reply = c.cmd(&[
+        "FT.CREATE",
+        "strs",
+        "PREFIX",
+        "1",
+        "strs:",
+        "SCHEMA",
+        "t",
+        "TAG",
+        "SEPARATOR",
+        ";",
+        "body",
+        "TEXT",
+        "v",
+        "VECTOR",
+        "FLAT",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "L2",
+    ]);
+    assert!(reply.ok(), "{reply:?}");
+    for (id, tag) in docs {
+        let fields = [("t", tag), ("body", "hello")];
+        hset_vector(&mut c, &format!("strs:{id}"), &fields, "v", &[1.0, 0.0]);
+    }
+    let q = vector(&[0.0, 0.0]);
+    for (filter, want) in [
+        (r#"@t=="US""#, "a"),
+        ("@t=='US'", "a"),
+        ("@t=='$US'", "b"),
+        (r#"@t=="\$US""#, "b"),
+        ("@t=='US*'", "c"),
+        (r"@t=='US\*'", "c"),
+        (r#"@t=="a\"b""#, "d"),
+        (r#"@t=='a"b'"#, "d"),
+        (r#"@t=="a\\b""#, "e"),
+        (r#"@t=="a\b""#, "e"),
+        (r#"@t=="it's""#, "f"),
+        (r"@t=='it\'s'", "f"),
+        (r"@t=='x\ y'", "g"),
+        // What follows an escaped quote is the string's, not an expression.
+        (r#"@t=="zz\" || \"1""#, "h"),
+        (r"@t=='zz\' || \'1'", ""),
+        (r#"@t=="no\" || \"1""#, ""),
+        (r#"@t=="no\") || (\"1""#, ""),
+        ("@t=='é日'", "i"),
+        (r#"@t=="a\\""#, "j"),
+        (r#"@t=="a\""#, "j"),
+        (r#"@t=="US" || @t=='$US'"#, "ab"),
+        ("startswith(@t,'US')", "ac"),
+        (r"contains(@t,'\*')", "c"),
+        (r#"contains(@t,"\"")"#, "dh"),
+        (r"@t=='$p'", ""),
+    ] {
+        let want: Vec<String> = want.chars().map(|id| format!("strs:{id}")).collect();
+        let keys = |rows: &V| -> Vec<String> {
+            let mut keys: Vec<String> = rows
+                .arr()
+                .iter()
+                .map(|row| row.arr()[1].s().to_string())
+                .collect();
+            keys.sort();
+            keys
+        };
+        let reply = c.cmd(&[
+            "FT.AGGREGATE",
+            "strs",
+            "*",
+            "PARAMS",
+            "2",
+            "p",
+            "US",
+            "LOAD",
+            "2",
+            "@__key",
+            "@t",
+            "FILTER",
+            filter,
+            "DIALECT",
+            "2",
+        ]);
+        let V::Arr(items) = &reply else {
+            panic!("{filter}: {reply:?}")
+        };
+        assert_eq!(keys(&V::Arr(items[1..].to_vec())), want, "{filter}");
+        let mut args: Vec<&[u8]> = vec![b"FT.HYBRID", b"strs", b"SEARCH", b"hello", b"VSIM"];
+        args.extend([&b"@v"[..], b"$q", b"KNN", b"2", b"K", b"20", b"LOAD", b"2"]);
+        args.extend([&b"@__key"[..], b"@t", b"FILTER", filter.as_bytes()]);
+        args.extend([
+            &b"LIMIT"[..],
+            b"0",
+            b"50",
+            b"COMBINE",
+            b"RRF",
+            b"2",
+            b"WINDOW",
+            b"50",
+        ]);
+        args.extend([&b"PARAMS"[..], b"2", b"q", &q]);
+        let reply = c.raw(&args);
+        assert!(matches!(reply, V::Arr(_)), "{filter}: {reply:?}");
+        assert_eq!(keys(reply.get("results")), want, "FT.HYBRID {filter}");
+    }
+    let applied = |c: &mut Conn, expr: &str| {
+        let reply = c.cmd(&[
+            "FT.AGGREGATE",
+            "strs",
+            "@t:{US}",
+            "LOAD",
+            "1",
+            "@t",
+            "APPLY",
+            expr,
+            "AS",
+            "x",
+        ]);
+        reply.arr()[1].get("x").s().to_string()
+    };
+    for (expr, text) in [
+        (r#"'say "hi"'"#, r#"say "hi""#),
+        (r#"format("%s=\"%s\"",@t,'$x')"#, r#"US="$x""#),
+        (r#"upper("a\\b")"#, r"A\B"),
+        ("format('é%s',@t)", "éUS"),
+        ("'$p'", "$p"),
+        ("2^3", "8"),
+        ("case(@t=='US','yes','no')", "yes"),
+    ] {
+        assert_eq!(applied(&mut c, expr), text, "{expr}");
+    }
+}
+
+/// A `FILTER` or an `APPLY` that is not an expression from its first character
+/// to its last is an error, whatever the query finds, and so is one with no
+/// name after its `AS`.
+#[test]
+fn an_expression_that_does_not_read_whole_is_an_error() {
+    let mut c = conn();
+    let reply = c.cmd(&[
+        "FT.CREATE",
+        "whole",
+        "PREFIX",
+        "1",
+        "whole:",
+        "SCHEMA",
+        "t",
+        "TAG",
+    ]);
+    assert!(reply.ok(), "{reply:?}");
+    assert_eq!(c.cmd(&["HSET", "whole:1", "t", "US"]), V::Int(1));
+    for query in ["*", "@t:{none}"] {
+        for step in ["FILTER", "APPLY"] {
+            for (expr, error) in [
+                ("", "Syntax error at offset 0 near ''"),
+                (r#"@t=="US"#, r#"Syntax error at offset 4 near '"US'"#),
+                ("@t=='BG' 1", "Syntax error at offset 9 near '1'"),
+                ("@t==$p", "Syntax error at offset 4 near '$p'"),
+                ("@t=='BG' # 1", "Syntax error at offset 9 near '# 1'"),
+                ("(@t=='BG'", "Syntax error at offset 9 near ''"),
+                ("nosuch(@t)", "Unknown function name 'nosuch'"),
+                (
+                    "!upper()",
+                    "Function 'upper' expects 1 arguments, but got 0",
+                ),
+            ] {
+                for command in [
+                    &["FT.AGGREGATE", "whole", query][..],
+                    &["FT.PROFILE", "whole", "AGGREGATE", "QUERY", query],
+                ] {
+                    let mut args = command.to_vec();
+                    args.extend(["LOAD", "1", "@t", step, expr]);
+                    let reply = c.cmd(&args);
+                    assert_eq!(reply, V::Err(error.into()), "{args:?}");
+                }
+            }
+        }
+        let mut deep = "(".repeat(500);
+        deep.push('1');
+        for bad in [
+            &["FILTER"][..],
+            &["APPLY"],
+            &["APPLY", "1", "AS"],
+            &["FILTER", &deep],
+        ] {
+            let mut args = vec!["FT.AGGREGATE", "whole", query];
+            args.extend(bad);
+            assert!(matches!(c.cmd(&args), V::Err(_)), "{bad:?}");
+        }
+        let reply = c.raw(&[
+            b"FT.AGGREGATE",
+            b"whole",
+            query.as_bytes(),
+            b"FILTER",
+            b"@t!=\"\xff\"",
+        ]);
+        assert!(matches!(reply, V::Err(_)), "{reply:?}");
+    }
+}
+
+/// Two texts compare as texts and a number with numbers, as in Redis 8.12.2:
+/// a NUMERIC field, a number a step or a reducer computed, and a literal are
+/// numbers; any other field is a text, from a hash and from JSON.
+#[test]
+fn an_expression_compares_texts_as_texts() {
+    let mut c = conn();
+    for (on, index) in [("HASH", "cmp-h"), ("JSON", "cmp-j")] {
+        let prefix = format!("{index}:");
+        let mut args = vec![
+            "FT.CREATE",
+            index,
+            "ON",
+            on,
+            "PREFIX",
+            "1",
+            &prefix,
+            "SCHEMA",
+        ];
+        for (path, name, ty) in [
+            ("$.t", "t", "TAG"),
+            ("$.x", "x", "TEXT"),
+            ("$.n", "n", "NUMERIC"),
+        ] {
+            if on == "JSON" {
+                args.extend([path, "AS"]);
+            }
+            args.extend([name, ty]);
+        }
+        assert!(c.cmd(&args).ok());
+        for (id, t, n) in [("a", "100", "100"), ("b", "1e2", "9"), ("c", "US", "7")] {
+            let key = format!("{prefix}{id}");
+            let reply = if on == "JSON" {
+                let doc = format!(r#"{{"t":"{t}","x":"{t}","n":{n}}}"#);
+                c.cmd(&["JSON.SET", &key, "$", &doc])
+            } else {
+                c.cmd(&["HSET", &key, "t", t, "x", t, "n", n])
+            };
+            assert!(!matches!(reply, V::Err(_)), "{reply:?}");
+        }
+        for (filter, want) in [
+            (r#"@t == "100""#, "a"),
+            (r#"@t == "1e2""#, "b"),
+            (r#"@x == "1e2""#, "b"),
+            (r#"@t != "100""#, "bc"),
+            ("@t == 100", "ab"),
+            (r#"@t >= "V""#, ""),
+            (r#"@t >= "U""#, "c"),
+            (r#"@t < "9""#, "ab"),
+            (r#"@x <= "1e""#, "a"),
+            ("@t < 1000", "ab"),
+            ("@t >= 0", "ab"),
+            ("@n < 10", "bc"),
+            (r#"@n < "10""#, "bc"),
+            (r#"@n == "1e2""#, "a"),
+            ("@t == @x", "abc"),
+            ("@t == @n", "a"),
+        ] {
+            let reply = c.cmd(&[
+                "FT.AGGREGATE",
+                index,
+                "*",
+                "LOAD",
+                "4",
+                "@__key",
+                "@t",
+                "@x",
+                "@n",
+                "FILTER",
+                filter,
+            ]);
+            let mut keys: Vec<String> = reply.arr()[1..]
+                .iter()
+                .map(|row| row.get("__key").s().to_string())
+                .collect();
+            keys.sort();
+            let want: Vec<String> = want.chars().map(|id| format!("{prefix}{id}")).collect();
+            assert_eq!(keys, want, "{on} {filter}");
+        }
+    }
+    // After a GROUPBY, and from one APPLY to the next.
+    for (steps, want) in [
+        (
+            &["GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "q"][..],
+            "1",
+        ),
+        (
+            &[
+                "GROUPBY",
+                "0",
+                "REDUCE",
+                "COUNT_DISTINCT",
+                "1",
+                "@t",
+                "AS",
+                "q",
+            ],
+            "1",
+        ),
+        (
+            &["GROUPBY", "1", "@t", "REDUCE", "COUNT", "0", "AS", "q"],
+            "3",
+        ),
+    ] {
+        for filter in [r#"@q < "10""#, r#"@q == "1.0" || @q == "3.0""#] {
+            let mut args = vec!["FT.AGGREGATE", "cmp-h", "*"];
+            args.extend(steps);
+            args.extend(["FILTER", filter]);
+            let reply = c.cmd(&args);
+            assert_eq!((reply.arr().len() - 1).to_string(), want, "{args:?}");
+        }
+    }
+    for (first, second, want) in [
+        ("@n", r#"@q == "100.0""#, "1"),
+        ("@t", r#"@q == "100.0""#, "0"),
+        ("to_str(@n)", r#"@q < "9""#, "1"),
+        ("@n * 1", r#"@q < "9""#, "0"),
+    ] {
+        let reply = c.cmd(&[
+            "FT.AGGREGATE",
+            "cmp-h",
+            "@n:[100 100]",
+            "LOAD",
+            "2",
+            "@t",
+            "@n",
+            "APPLY",
+            first,
+            "AS",
+            "q",
+            "APPLY",
+            second,
+            "AS",
+            "z",
+        ]);
+        assert_eq!(reply.arr()[1].get("z").s(), want, "{first}, {second}");
+    }
+}
+
+/// A NUMERIC field and the scores are numbers in `FT.HYBRID`'s steps too, and
+/// written as numbers.
+#[test]
+fn a_numeric_field_is_a_number_in_hybrid_steps() {
+    let mut c = conn();
+    let reply = c.cmd(&[
+        "FT.CREATE",
+        "hyn",
+        "PREFIX",
+        "1",
+        "hyn:",
+        "SCHEMA",
+        "n",
+        "NUMERIC",
+        "t",
+        "TAG",
+        "body",
+        "TEXT",
+        "v",
+        "VECTOR",
+        "FLAT",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "L2",
+    ]);
+    assert!(reply.ok(), "{reply:?}");
+    let fields = [("n", "05.50"), ("t", "05.50"), ("body", "hello")];
+    hset_vector(&mut c, "hyn:1", &fields, "v", &[1.0, 0.0]);
+    let q = vector(&[0.0, 0.0]);
+    for (filter, found) in [
+        (r#"@n == "5.5""#, 1),
+        (r#"@n < "10""#, 1),
+        (r#"@t == "5.5""#, 0),
+        (r#"@t < "10""#, 1),
+        ("@__score < 1", 1),
+        (r#"@__score < "1""#, 1),
+    ] {
+        let mut args: Vec<&[u8]> = vec![b"FT.HYBRID", b"hyn", b"SEARCH", b"hello", b"VSIM"];
+        args.extend([&b"@v"[..], b"$q", b"LOAD", b"3", b"@n", b"@t", b"@__score"]);
+        args.extend([&b"FILTER"[..], filter.as_bytes(), b"PARAMS", b"2", b"q", &q]);
+        let reply = c.raw(&args);
+        let rows = reply.get("results").arr();
+        assert_eq!(rows.len(), found, "{filter}: {reply:?}");
+        if found > 0 {
+            assert_eq!(rows[0].get("n").s(), "5.5");
+            assert_eq!(rows[0].get("t").s(), "05.50");
+        }
+    }
+}
+
+/// `FT.AGGREGATE` takes the clauses and options it knows, and refuses any
+/// other word: the rest of an expression sent as several arguments, a clause
+/// misspelt.
+#[test]
+fn an_aggregation_refuses_words_it_does_not_know() {
+    let mut c = conn();
+    let reply = c.cmd(&[
+        "FT.CREATE",
+        "words",
+        "PREFIX",
+        "1",
+        "words:",
+        "SCHEMA",
+        "t",
+        "TAG",
+    ]);
+    assert!(reply.ok(), "{reply:?}");
+    assert_eq!(c.cmd(&["HSET", "words:1", "t", "US"]), V::Int(1));
+    let run = |c: &mut Conn, words: &[&str]| {
+        let mut args = vec!["FT.AGGREGATE", "words", "*"];
+        args.extend(words);
+        c.cmd(&args)
+    };
+    for (words, unknown, at) in [
+        (&["FILTER", "@t", "==", "US"][..], "==", 5),
+        (&["FILTER", "1", "AS", "q"], "AS", 5),
+        (&["FILTTER", "1"], "FILTTER", 3),
+        (&["LIMITT", "0", "1"], "LIMITT", 3),
+        (&["APPLY", "1", "x"], "x", 5),
+        (&["GROUPBY", "1", "@t", "AS", "q"], "AS", 6),
+        (&["LIMIT", "0", "1", "2"], "2", 6),
+        (&["SORTBY", "1", "@t", "DESC"], "DESC", 6),
+        (&["COUNT", "2"], "COUNT", 3),
+        (&[""], "", 3),
+    ] {
+        let want = format!("Unknown argument `{unknown}` at position {at} for <main>");
+        assert_eq!(run(&mut c, words), V::Err(want), "{words:?}");
+    }
+    for words in [&["INKEYS", "1", "words:1"][..], &["DIALECT"], &["SCORER"]] {
+        assert!(matches!(run(&mut c, words), V::Err(_)), "{words:?}");
+    }
+    // What Redis takes, and what its clients send.
+    for words in [
+        &[
+            "VERBATIM", "LOAD", "1", "@t", "TIMEOUT", "1000", "DIALECT", "2",
+        ][..],
+        &["LOAD", "*", "WITHCURSOR", "COUNT", "10", "MAXIDLE", "1000"],
+        &["WITHCURSOR", "MAXIDLE", "1000", "COUNT", "10"],
+        &[
+            "ADDSCORES",
+            "SCORER",
+            "TFIDF",
+            "PARAMS",
+            "2",
+            "a",
+            "b",
+            "DIALECT",
+            "2",
+        ],
+        &["WITHSCHEMA", "NOSTOPWORDS", "SLOP", "1", "INORDER"],
+        &[
+            "LANGUAGE", "english", "FORMAT", "STRING", "EXPANDER", "x", "PAYLOAD", "FILTER",
+        ],
+        &[
+            "SORTBY",
+            "2",
+            "@t",
+            "ASC",
+            "MAX",
+            "3",
+            "WITHCOUNT",
+            "LIMIT",
+            "0",
+            "1",
+        ],
+        &[
+            "GROUPBY", "1", "@t", "REDUCE", "COUNT", "0", "AS", "FILTER", "limit", "0", "1",
+        ],
+        &["APPLY", "1", "AS", "junk", "FILTER", "1", "FILTER", "@junk"],
+    ] {
+        let reply = run(&mut c, words);
+        assert!(!matches!(reply, V::Err(_)), "{words:?}: {reply:?}");
+    }
+}
+
+/// An expression costs what its parts cost, and a query whose expressions make
+/// texts without end is an error, not an answer cut short.
+#[test]
+fn expressions_are_bounded_in_time_and_in_what_they_make() {
+    let mut c = own_conn();
+    let reply = c.cmd(&[
+        "FT.CREATE",
+        "cost",
+        "PREFIX",
+        "1",
+        "cost:",
+        "SCHEMA",
+        "n",
+        "NUMERIC",
+    ]);
+    assert!(reply.ok(), "{reply:?}");
+    let big = "x".repeat(1 << 20);
+    c.cmd(&["HSET", "cost:1", "n", "1", "q", "x", "big", &big]);
+    let run = |c: &mut Conn, words: &[&str]| {
+        let mut args = vec!["FT.AGGREGATE", "cost", "*", "LOAD", "3", "@n", "@q", "@big"];
+        args.extend(words);
+        let started = Instant::now();
+        let reply = c.cmd(&args);
+        assert!(started.elapsed() < Duration::from_secs(20), "{args:?}");
+        reply
+    };
+    let deep = format!("{}@n{}", "exists(".repeat(60), ")".repeat(60));
+    let reply = run(&mut c, &["APPLY", &deep, "AS", "z"]);
+    assert_eq!(reply.arr()[1].get("z").s(), "1");
+    for double in ["@q+@q", "format('%s%s',@q,@q)"] {
+        let steps: Vec<&str> = std::iter::repeat_n(["APPLY", double, "AS", "q"], 60)
+            .flatten()
+            .collect();
+        let reply = run(&mut c, &steps);
+        assert!(
+            matches!(&reply, V::Err(e) if e.contains("are too large")),
+            "{double}: {}",
+            &format!("{reply:?}")[..100]
+        );
+    }
+    // The deadline holds within the one row there is.
+    let long = vec!["contains(upper(lower(@big)),'y')"; 70].join("||");
+    let mut steps = Vec::new();
+    for _ in 0..40 {
+        steps.extend(["APPLY", &long, "AS", "z"]);
+    }
+    steps.extend(["TIMEOUT", "50"]);
+    let started = Instant::now();
+    let reply = run(&mut c, &steps);
+    assert!(!matches!(reply, V::Err(_)), "{reply:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // An expression of far too many parts is refused as soon as that is seen.
+    let started = Instant::now();
+    let parts = "1+".repeat(10 << 20);
+    assert!(matches!(run(&mut c, &["FILTER", &parts]), V::Err(_)));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// A text that begins with a byte a row marks its numbers with is itself, in
+/// a comparison and from one step to the next.
+#[test]
+fn a_text_that_begins_with_a_control_byte_is_itself() {
+    let mut c = conn();
+    let reply = c.cmd(&[
+        "FT.CREATE",
+        "ctl",
+        "PREFIX",
+        "1",
+        "ctl:",
+        "SCHEMA",
+        "n",
+        "NUMERIC",
+    ]);
+    assert!(reply.ok(), "{reply:?}");
+    for (i, text) in ["\u{2}4059000000000000", "\u{3}\u{3}x", "\u{1}[1]"]
+        .iter()
+        .enumerate()
+    {
+        let n = i.to_string();
+        c.cmd(&["HSET", &format!("ctl:{i}"), "n", &n, "u", text]);
+        for apply in ["@u", "@u+''", "format('%s',@u)"] {
+            let reply = c.cmd(&[
+                "FT.AGGREGATE",
+                "ctl",
+                &format!("@n:[{n} {n}]"),
+                "LOAD",
+                "1",
+                "@u",
+                "APPLY",
+                apply,
+                "AS",
+                "q",
+                "APPLY",
+                "@q==@u",
+                "AS",
+                "same",
+            ]);
+            assert_eq!(reply.arr()[1].get("q").s(), *text, "{apply}");
+            assert_eq!(reply.arr()[1].get("same").s(), "1", "{apply}");
+        }
+    }
+}
+
+/// An index's `FILTER` reads its strings as `FT.AGGREGATE`'s does.
+#[test]
+fn an_index_filter_reads_its_strings_as_text() {
+    let mut c = own_conn();
+    for (at, (filter, tag)) in [
+        (r#"@t=="a\"b""#, "a\"b"),
+        ("@t=='$US'", "$US"),
+        (r#"@t=="a\\b""#, r"a\b"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (index, prefix) = (format!("fs{at}"), format!("fs{at}:"));
+        let reply = c.cmd(&[
+            "FT.CREATE",
+            &index,
+            "PREFIX",
+            "1",
+            &prefix,
+            "FILTER",
+            filter,
+            "SCHEMA",
+            "t",
+            "TAG",
+        ]);
+        assert!(reply.ok(), "{filter}: {reply:?}");
+        for (id, tag) in [("1", tag), ("2", "US"), ("3", "a")] {
+            c.cmd(&["HSET", &format!("{prefix}{id}"), "t", tag]);
+        }
+        let reply = c.cmd(&["FT.SEARCH", &index, "*", "NOCONTENT"]);
+        assert_eq!(reply.ids(), [format!("{prefix}1")], "{filter}");
+    }
+}
+
+/// In a text phrase `$p` is characters, and names no parameter.
+#[test]
+fn a_quoted_phrase_names_no_parameter() {
+    let mut c = conn();
+    let reply = c.cmd(&[
+        "FT.CREATE",
+        "qp",
+        "PREFIX",
+        "1",
+        "qp:",
+        "SCHEMA",
+        "body",
+        "TEXT",
+    ]);
+    assert!(reply.ok(), "{reply:?}");
+    c.cmd(&["HSET", "qp:1", "body", "hello world"]);
+    c.cmd(&["HSET", "qp:2", "body", "p"]);
+    for (query, want) in [
+        (r#""$p""#, &["qp:2"][..]),
+        (r#"@body:"$p""#, &["qp:2"]),
+        ("$p", &["qp:1"]),
+        ("@body:$p", &["qp:1"]),
+    ] {
+        let reply = c.cmd(&[
+            "FT.SEARCH",
+            "qp",
+            query,
+            "NOCONTENT",
+            "PARAMS",
+            "2",
+            "p",
+            "hello",
+            "DIALECT",
+            "2",
+        ]);
+        assert_eq!(reply.id_set(), want, "{query}");
+    }
+}
+
 #[test]
 fn aggregate_rows_show_what_was_loaded() {
     let mut c = conn();
@@ -4637,6 +5463,149 @@ fn a_grouped_aggregation_reports_the_number_of_groups() {
     c.cmd(&["FT.DROPINDEX", "gtot", "DD"]);
 }
 
+/// A sorted aggregation with no `GROUPBY` reports the rows that reached the
+/// sort as `total_results`, whatever `LIMIT` or `MAX` keep of them, as Redis
+/// 8.10 does: a client pages through it by that number. A `FILTER` or `APPLY`
+/// before the `SORTBY` changes what reaches it; after a `GROUPBY` the total
+/// is still the number of groups; a `SORTBY` with no keys, a `FILTER` after
+/// the `SORTBY`, and a query with no `SORTBY` report their page.
+#[test]
+fn a_sorted_aggregation_reports_the_rows_that_reached_the_sort() {
+    let mut c = conn();
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "stot",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "stot:",
+            "SCHEMA",
+            "n",
+            "NUMERIC",
+            "SORTABLE",
+            "t",
+            "TAG",
+        ])
+        .ok()
+    );
+    for i in 1..=5 {
+        let t = if i % 2 == 1 { "red" } else { "blue" };
+        c.cmd(&["HSET", &format!("stot:{i}"), "n", &i.to_string(), "t", t]);
+    }
+    let mut c3 = conn();
+    assert!(matches!(c3.cmd(&["HELLO", "3"]), V::Map(_)));
+    // (the query after the index name, the total, the rows on the page)
+    let cases: &[(&str, usize, usize)] = &[
+        ("* SORTBY 2 @n ASC", 5, 5),
+        ("* SORTBY 2 @n ASC MAX 2", 5, 2),
+        ("* SORTBY 2 @n ASC LIMIT 0 2", 5, 2),
+        ("* SORTBY 2 @n ASC LIMIT 3 2", 5, 2),
+        ("* LOAD 1 @n SORTBY 2 @n DESC LIMIT 0 1", 5, 1),
+        ("* APPLY @n*2 AS m SORTBY 2 @m ASC LIMIT 0 1", 5, 1),
+        ("* FILTER @n>2 SORTBY 2 @n ASC LIMIT 0 1", 3, 1),
+        ("@n:[2~4] SORTBY 2 @n ASC LIMIT 0 1", 3, 1),
+        // After a GROUPBY: the groups (2), and those that reach the sort
+        // after a FILTER.
+        (
+            "* GROUPBY 1 @t REDUCE COUNT 0 AS c SORTBY 2 @c DESC LIMIT 0 1",
+            2,
+            1,
+        ),
+        (
+            "* GROUPBY 1 @t REDUCE COUNT 0 AS c SORTBY 2 @c DESC MAX 1",
+            2,
+            1,
+        ),
+        (
+            "* GROUPBY 1 @t REDUCE COUNT 0 AS c FILTER @c>2 SORTBY 2 @c DESC LIMIT 0 1",
+            1,
+            1,
+        ),
+        // Not counted: the page.
+        ("* SORTBY 0 LIMIT 0 2", 2, 2),
+        ("* SORTBY 2 @n ASC FILTER @n>2", 3, 3),
+    ];
+    for (query, total, page) in cases {
+        let words: Vec<String> = query.split(' ').map(|w| w.replace('~', " ")).collect();
+        let mut cmd = vec!["FT.AGGREGATE", "stot"];
+        cmd.extend(words.iter().map(|w| w.as_str()));
+        let reply = c.cmd(&cmd);
+        assert_eq!(reply.arr()[0].i(), *total as i64, "RESP2 {query}");
+        assert_eq!(reply.arr().len() - 1, *page, "RESP2 page {query}");
+        let reply = c3.cmd(&cmd);
+        assert_eq!(
+            reply.get("total_results").i(),
+            *total as i64,
+            "RESP3 {query}"
+        );
+        assert_eq!(
+            reply.get("results").arr().len(),
+            *page,
+            "RESP3 page {query}"
+        );
+    }
+    // `WITHCURSOR`: the first chunk of a sorted aggregation reports the rows
+    // of the chunk, a grouped one its groups.
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "SORTBY",
+        "2",
+        "@n",
+        "ASC",
+        "WITHCURSOR",
+        "COUNT",
+        "2",
+    ]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 2);
+    let cursor = reply.arr()[1].i().to_string();
+    let reply = c.cmd(&["FT.CURSOR", "READ", "stot", &cursor, "COUNT", "2"]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 2);
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "GROUPBY",
+        "1",
+        "@t",
+        "REDUCE",
+        "COUNT",
+        "0",
+        "AS",
+        "c",
+        "SORTBY",
+        "2",
+        "@c",
+        "DESC",
+        "WITHCURSOR",
+        "COUNT",
+        "1",
+    ]);
+    assert_eq!(reply.arr()[0].arr()[0].i(), 2);
+    assert_eq!(reply.arr()[0].arr().len() - 1, 1);
+
+    // No SORTBY: the page, as it was.
+    let reply = c.cmd(&[
+        "FT.AGGREGATE",
+        "stot",
+        "*",
+        "LOAD",
+        "1",
+        "@n",
+        "LIMIT",
+        "0",
+        "2",
+    ]);
+    assert_eq!(reply.arr()[0].i(), 2);
+
+    c.cmd(&["FT.DROPINDEX", "stot", "DD"]);
+}
+
 /// An aggregation over hashes that begins with a `GROUPBY` whose reducers
 /// keep a running value groups the documents as it reads them, without
 /// making each one a row first (#761). What it answers is what grouping the
@@ -6497,4 +7466,445 @@ fn ft_create_filter_redis_8_10_3_edge_cases() {
         c.cmd(&["FT.SEARCH", "rj_n_no_schema", "*", "NOCONTENT"]),
         V::Arr(vec![V::Int(0)])
     );
+}
+
+// ── The distance a VECTOR_RANGE clause yields, in FT.AGGREGATE ───────────────
+//
+// `$YIELD_DISTANCE_AS` names a number each row holds for the steps after
+// the query, as RedisVL's SemanticRouter reads it: the replies are Redis
+// 8.10.2's for the same commands.
+
+/// Three routes' references: `greeting` at distance 0 and 0.292893230915
+/// (cosine, from the query `[1, 0]`), `farewell` at 1.
+fn route_index(c: &mut Conn, index: &str, prefix: &str) {
+    let reply = c.cmd(&[
+        "FT.CREATE",
+        index,
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        prefix,
+        "SCHEMA",
+        "route_name",
+        "TAG",
+        "vector",
+        "VECTOR",
+        "FLAT",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "COSINE",
+    ]);
+    assert!(reply.ok(), "{reply:?}");
+    for (id, route, v) in [
+        ("1", "greeting", [1.0f32, 0.0]),
+        ("2", "greeting", [1.0, 1.0]),
+        ("3", "farewell", [0.0, 1.0]),
+    ] {
+        hset_vector(
+            c,
+            &format!("{prefix}{id}"),
+            &[("route_name", route)],
+            "vector",
+            &v,
+        );
+    }
+}
+
+/// FT.AGGREGATE over `route_index` with the range clause RedisVL sends,
+/// then `steps`: each row as its fields, by their names.
+fn aggregate_routes(c: &mut Conn, index: &str, steps: &[&str]) -> Vec<Vec<(String, V)>> {
+    aggregate_routes_by(
+        c,
+        index,
+        "@vector:[VECTOR_RANGE $distance_threshold $vector]=>{$YIELD_DISTANCE_AS: vector_distance}",
+        steps,
+    )
+}
+
+/// FT.AGGREGATE over `route_index` with `query`, its `$vector` `[1, 0]`.
+fn aggregate_routes_by(
+    c: &mut Conn,
+    index: &str,
+    query: &str,
+    steps: &[&str],
+) -> Vec<Vec<(String, V)>> {
+    let blob = vector(&[1.0, 0.0]);
+    let mut args: Vec<&[u8]> = vec![b"FT.AGGREGATE", index.as_bytes(), query.as_bytes()];
+    args.extend(steps.iter().map(|s| s.as_bytes()));
+    args.extend([
+        b"PARAMS".as_slice(),
+        b"4",
+        b"vector",
+        &blob,
+        b"distance_threshold",
+        b"2",
+        b"DIALECT",
+        b"2",
+    ]);
+    let reply = c.raw(&args);
+    reply.arr()[1..]
+        .iter()
+        .map(|row| {
+            row.arr()
+                .chunks(2)
+                .map(|pair| (pair[0].s().to_string(), pair[1].clone()))
+                .collect()
+        })
+        .collect()
+}
+
+/// The text of `name` in `row`.
+fn field<'a>(row: &'a [(String, V)], name: &str) -> &'a str {
+    row.iter()
+        .find(|(k, _)| k == name)
+        .unwrap_or_else(|| panic!("no {name} in {row:?}"))
+        .1
+        .s()
+}
+
+/// The row whose `route_name` is `route`.
+fn route<'a>(rows: &'a [Vec<(String, V)>], route: &str) -> &'a [(String, V)] {
+    rows.iter()
+        .find(|row| row.iter().any(|(k, v)| k == "route_name" && v.s() == route))
+        .unwrap_or_else(|| panic!("no {route} in {rows:?}"))
+}
+
+/// The names of a row's fields, in the order the reply gives them.
+fn names(row: &[(String, V)]) -> Vec<&str> {
+    row.iter().map(|(k, _)| k.as_str()).collect()
+}
+
+#[test]
+fn aggregate_rows_show_the_range_distance_first_under_its_yielded_name() {
+    let mut c = conn();
+    route_index(&mut c, "yd_rows", "yd_rows:");
+    let rows = aggregate_routes(&mut c, "yd_rows", &[]);
+    let mut distances: Vec<&str> = rows
+        .iter()
+        .map(|row| field(row, "vector_distance"))
+        .collect();
+    distances.sort();
+    assert_eq!(distances, ["0", "0.292893230915", "1"]);
+    assert!(
+        rows.iter().all(|row| names(row) == ["vector_distance"]),
+        "{rows:?}"
+    );
+
+    let rows = aggregate_routes(&mut c, "yd_rows", &["LOAD", "1", "@route_name"]);
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(names(row), ["vector_distance", "route_name"]);
+    }
+    let rows = aggregate_routes(&mut c, "yd_rows", &["ADDSCORES"]);
+    for row in &rows {
+        assert_eq!(names(row), ["vector_distance", "__score"]);
+    }
+    let rows = aggregate_routes(&mut c, "yd_rows", &["LOAD", "*"]);
+    for row in &rows {
+        assert_eq!(names(row)[0], "vector_distance", "{row:?}");
+        assert!(names(row).contains(&"route_name"), "{row:?}");
+    }
+}
+
+#[test]
+fn aggregate_rows_show_the_knn_distance_first_under_its_name() {
+    let mut c = conn();
+    route_index(&mut c, "yd_knn", "yd_knn:");
+    let query = "*=>[KNN 2 @vector $vector AS d]";
+    let rows = aggregate_routes_by(&mut c, "yd_knn", query, &[]);
+    let distances: Vec<&str> = rows.iter().map(|row| field(row, "d")).collect();
+    assert_eq!(distances, ["0", "0.292893230915"]);
+    assert!(rows.iter().all(|row| names(row) == ["d"]), "{rows:?}");
+
+    let rows = aggregate_routes_by(&mut c, "yd_knn", query, &["LOAD", "1", "@route_name"]);
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(names(row), ["d", "route_name"]);
+    }
+    let rows = aggregate_routes_by(
+        &mut c,
+        "yd_knn",
+        query,
+        &[
+            "GROUPBY",
+            "1",
+            "@route_name",
+            "REDUCE",
+            "AVG",
+            "1",
+            "@d",
+            "AS",
+            "x",
+        ],
+    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(names(&rows[0]), ["route_name", "x"]);
+    assert_eq!(field(&rows[0], "x"), "0.146446615458");
+}
+
+/// SemanticRouter's route match: the average distance of each route's
+/// references, kept by a FILTER on it.
+#[test]
+fn avg_of_a_yielded_distance_is_its_mean_and_a_filter_keeps_it() {
+    let mut c = conn();
+    route_index(&mut c, "yd_avg", "yd_avg:");
+    let group = [
+        "GROUPBY",
+        "1",
+        "@route_name",
+        "REDUCE",
+        "AVG",
+        "1",
+        "vector_distance",
+        "AS",
+        "distance",
+    ];
+    let rows = aggregate_routes(&mut c, "yd_avg", &group);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        field(route(&rows, "greeting"), "distance"),
+        "0.146446615458"
+    );
+    assert_eq!(field(route(&rows, "farewell"), "distance"), "1");
+
+    let mut filtered = group.to_vec();
+    filtered.extend([
+        "FILTER",
+        "(@route_name == 'greeting' && @distance <= 0.5) || (@route_name == 'farewell' && @distance <= 0.5)",
+    ]);
+    let rows = aggregate_routes(&mut c, "yd_avg", &filtered);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(field(&rows[0], "route_name"), "greeting");
+    assert_eq!(field(&rows[0], "distance"), "0.146446615458");
+}
+
+#[test]
+fn every_reducer_reads_a_yielded_distance_as_a_number() {
+    let mut c = conn();
+    route_index(&mut c, "yd_reduce", "yd_reduce:");
+    for (reducer, args, greeting, farewell) in [
+        ("SUM", &["@vector_distance"][..], "0.292893230915", "1"),
+        ("MIN", &["@vector_distance"][..], "0", "1"),
+        ("MAX", &["@vector_distance"][..], "0.292893230915", "1"),
+        ("STDDEV", &["@vector_distance"][..], "0.207106789744", "0"),
+        ("QUANTILE", &["@vector_distance", "0.5"][..], "0", "1"),
+        ("COUNT_DISTINCT", &["@vector_distance"][..], "2", "1"),
+    ] {
+        let count = args.len().to_string();
+        let mut steps = vec!["GROUPBY", "1", "@route_name", "REDUCE", reducer, &count];
+        steps.extend(args);
+        steps.extend(["AS", "x"]);
+        let rows = aggregate_routes(&mut c, "yd_reduce", &steps);
+        assert_eq!(field(route(&rows, "greeting"), "x"), greeting, "{reducer}");
+        assert_eq!(field(route(&rows, "farewell"), "x"), farewell, "{reducer}");
+    }
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_reduce",
+        &[
+            "GROUPBY",
+            "1",
+            "@route_name",
+            "REDUCE",
+            "TOLIST",
+            "1",
+            "@vector_distance",
+            "AS",
+            "x",
+        ],
+    );
+    let listed = route(&rows, "greeting")
+        .iter()
+        .find(|(k, _)| k == "x")
+        .map(|(_, v)| {
+            v.arr()
+                .iter()
+                .map(|v| v.s().to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    let mut listed = listed;
+    listed.sort();
+    assert_eq!(listed, ["0", "0.292893230915"]);
+}
+
+#[test]
+fn apply_filter_sortby_and_groupby_read_a_yielded_distance() {
+    let mut c = conn();
+    route_index(&mut c, "yd_steps", "yd_steps:");
+
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_steps",
+        &["APPLY", "@vector_distance * 2", "AS", "x"],
+    );
+    let mut doubled: Vec<&str> = rows.iter().map(|row| field(row, "x")).collect();
+    doubled.sort();
+    assert_eq!(doubled, ["0", "0.58578646183", "2"]);
+    assert!(
+        rows.iter()
+            .all(|row| names(row) == ["vector_distance", "x"]),
+        "{rows:?}"
+    );
+
+    let rows = aggregate_routes(&mut c, "yd_steps", &["FILTER", "@vector_distance < 0.5"]);
+    let mut kept: Vec<&str> = rows
+        .iter()
+        .map(|row| field(row, "vector_distance"))
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["0", "0.292893230915"]);
+
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_steps",
+        &["SORTBY", "2", "@vector_distance", "DESC"],
+    );
+    let order: Vec<&str> = rows
+        .iter()
+        .map(|row| field(row, "vector_distance"))
+        .collect();
+    assert_eq!(order, ["1", "0.292893230915", "0"]);
+
+    let rows = aggregate_routes(
+        &mut c,
+        "yd_steps",
+        &[
+            "GROUPBY",
+            "1",
+            "@vector_distance",
+            "REDUCE",
+            "COUNT",
+            "0",
+            "AS",
+            "c",
+        ],
+    );
+    let mut groups: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (field(row, "vector_distance"), field(row, "c")))
+        .collect();
+    groups.sort();
+    assert_eq!(groups, [("0", "1"), ("0.292893230915", "1"), ("1", "1")]);
+}
+
+/// A write that names a field more than once gives the hash the last value, and
+/// the index has that one too, whatever the field's type.
+#[test]
+fn a_field_written_twice_in_a_command_is_found_by_its_last_value() {
+    let mut c = conn();
+    let made = c.cmd(&[
+        "FT.CREATE",
+        "twice",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "twice:",
+        "SCHEMA",
+        "n",
+        "NUMERIC",
+        "t",
+        "TAG",
+        "x",
+        "TEXT",
+        "v",
+        "VECTOR",
+        "FLAT",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "L2",
+    ]);
+    assert!(made.ok(), "{made:?}");
+    let (far, near) = (vector(&[9.0, 9.0]), vector(&[1.0, 1.0]));
+    // More fields than are compared one with another, the third time.
+    let others: Vec<String> = (0..20).map(|i| format!("other{i}")).collect();
+    for (command, key, more) in [
+        ("HSET", "twice:1", 0),
+        ("HMSET", "twice:2", 0),
+        ("HSET", "twice:3", 20),
+    ] {
+        let mut args: Vec<&[u8]> = vec![command.as_bytes(), key.as_bytes()];
+        for other in &others[..more] {
+            args.extend([other.as_bytes(), b"1"]);
+        }
+        args.extend([&b"n"[..], b"77", b"n", b"52", b"t", b"a", b"t", b"b"]);
+        args.extend([&b"x"[..], b"red", b"x", b"blue", b"v", &far, b"v", &near]);
+        c.raw(&args);
+        assert_eq!(c.cmd(&["HGET", key, "n"]).s(), "52");
+    }
+    let all = ["twice:1", "twice:2", "twice:3"];
+    for (query, found) in [
+        ("@n:[52 52]", &all[..]),
+        ("@n:[77 77]", &[]),
+        ("@t:{b}", &all),
+        ("@t:{a}", &[]),
+        ("@x:blue", &all),
+        ("@x:red", &[]),
+    ] {
+        let got = c.cmd(&["FT.SEARCH", "twice", query, "NOCONTENT"]).arr()[1..]
+            .iter()
+            .map(|id| id.s().to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), found, "{query}");
+    }
+    let range = "@v:[VECTOR_RANGE 0.5 $q]";
+    let got = search_with_vector(&mut c, "twice", range, &[1.0, 1.0], &["NOCONTENT"]);
+    assert_eq!(got.arr()[0].i(), 3);
+}
+
+/// A value of another length written over a vector takes the document out of the
+/// vector field's index, and of no other's.
+#[test]
+fn a_value_that_is_no_vector_takes_the_place_of_one() {
+    let mut c = conn();
+    for kind in ["FLAT", "HNSW"] {
+        let (index, prefix) = (format!("novec{kind}"), format!("novec{kind}:"));
+        let made = c.cmd(&[
+            "FT.CREATE",
+            &index,
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            &prefix,
+            "SCHEMA",
+            "n",
+            "NUMERIC",
+            "v",
+            "VECTOR",
+            kind,
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "2",
+            "DISTANCE_METRIC",
+            "L2",
+        ]);
+        assert!(made.ok(), "{made:?}");
+        let (one, two) = (format!("{prefix}1"), format!("{prefix}2"));
+        for key in [&one, &two] {
+            hset_vector(&mut c, key, &[("n", "1")], "v", &[1.0, 1.0]);
+        }
+        let knn = "*=>[KNN 5 @v $q AS d]";
+        let found =
+            |c: &mut Conn| search_with_vector(c, &index, knn, &[1.0, 1.0], &["NOCONTENT"]).id_set();
+        assert_eq!(found(&mut c), [one.as_str(), two.as_str()], "{kind}");
+        assert_eq!(c.cmd(&["HSET", &one, "v", "short"]).i(), 0);
+        assert_eq!(found(&mut c), [two.as_str()], "{kind}");
+        let all = c.cmd(&["FT.SEARCH", &index, "@n:[1 1]", "NOCONTENT"]);
+        assert_eq!(all.arr()[0].i(), 2, "{kind}");
+        hset_vector(&mut c, &one, &[], "v", &[1.0, 1.0]);
+        assert_eq!(found(&mut c), [one.as_str(), two.as_str()], "{kind}");
+    }
 }

@@ -8,7 +8,7 @@ path = "src/main.rs"
 
 [package]
 name = "kividb"
-version = "1.2.1"
+version = "1.3.1"
 edition = "2024"
 description = "A fast Redis®-compatible in-memory store written in Rust"
 license = "AGPL-3.0-only"
@@ -91,7 +91,6 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde = "1"
 ordered-float = "4"
 sha2 = "0.10"
-lzf = "0.3"
 # Compressed snapshots (#879): zstd at level 1, a block at a time, on the
 # threads that write a snapshot, never the serving threads. Bundles libzstd
 # (C, BSD-3-Clause), built with the platform's C compiler; no system library.
@@ -122,6 +121,9 @@ mlua = { version = "0.10", features = ["lua54", "vendored", "send"], optional = 
 mlua-sys = { version = "0.6.8", features = ["lua54", "vendored"], optional = true }
 sha1 = { version = "0.10", optional = true }
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+# The checksum of the storage tier's records and segment headers
+# (`src/tier/format.rs`), with the CPU's own CRC32C instructions.
+crc32c = "0.6.9"
 # The startup update check (src/update_check.rs): one HTTPS request to
 # kividb.io. The provider is aws-lc-rs, the one the `tls` feature's server
 # already uses, so a build with both has a single crypto provider; the roots
@@ -154,6 +156,11 @@ lua = ["dep:mlua", "dep:mlua-sys", "dep:sha1", "mimalloc"]
 # it has been measured there on a machine with many cores.
 mimalloc = ["dep:mimalloc"]
 
+[target.'cfg(unix)'.dependencies]
+# Files of the storage tier opened, renamed and listed by their directory's
+# handle (`src/tier/identity.rs`), which the standard library cannot do yet.
+rustix = { version = "1.1", features = ["fs"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
 
@@ -182,6 +189,17 @@ cc = "1"
 
 [dev-dependencies]
 tempfile = "3"
+# What the LZF decoder (`snapshot::lzf`) is checked against.
+lzf = "0.3"
 libc = "0.2"
 rcgen = "0.13"
 tokio = { version = "1", features = ["test-util"] }
+
+# Runs the disk store's locking through its interleavings
+# (`src/tier/sync.rs`). Only built with `--cfg kividb_loom`: a plain `loom`
+# would switch the atomics of boxcar over as well.
+[target.'cfg(kividb_loom)'.dev-dependencies]
+loom = "0.7.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kividb_loom)"] }

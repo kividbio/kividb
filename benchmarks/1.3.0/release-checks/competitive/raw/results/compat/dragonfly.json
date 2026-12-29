@@ -1,0 +1,127 @@
+{
+ "label": "dragonfly",
+ "server": {
+  "redis_version": "7.4.0",
+  "dragonfly_version": "df-v2.2.0"
+ },
+ "modules": "ERR 'list' object has no attribute 'get'",
+ "families": [
+  {
+   "family": "strings",
+   "ok": true,
+   "evidence": "b'v'"
+  },
+  {
+   "family": "hash field expiry (HEXPIRE)",
+   "ok": true,
+   "evidence": "[1]"
+  },
+  {
+   "family": "streams + consumer groups",
+   "ok": true,
+   "evidence": "[[b'c:x', [(b'1797459728674-0', {b'a': b'1'})]]]"
+  },
+  {
+   "family": "Lua scripting (EVAL)",
+   "ok": true,
+   "evidence": "b'OK'"
+  },
+  {
+   "family": "functions (FUNCTION LOAD / FCALL)",
+   "ok": false,
+   "evidence": "FUNCTION -> ERR wrong number of arguments for 'function' command"
+  },
+  {
+   "family": "pub/sub (PUBLISH)",
+   "ok": true,
+   "evidence": "0"
+  },
+  {
+   "family": "client-side caching (CLIENT TRACKING, RESP3)",
+   "ok": true,
+   "evidence": "b'OK'"
+  },
+  {
+   "family": "JSON (JSON.SET / JSON.GET)",
+   "ok": true,
+   "evidence": "b'[1]'"
+  },
+  {
+   "family": "search: text index (FT.CREATE / FT.SEARCH)",
+   "ok": true,
+   "evidence": "[1, b'cdoc:1', [b'g', b'red', b't', b'hello world', b'n', b'5']]"
+  },
+  {
+   "family": "search: vector index (FT.SEARCH KNN)",
+   "ok": true,
+   "evidence": "[1, b'cvec:1', [b'v', b'\\xcd\\xcc\\xcc=\\xcd\\xccL>', b'__v_score', b'2.21663789754e-12']]"
+  },
+  {
+   "family": "search: aggregation (FT.AGGREGATE)",
+   "ok": true,
+   "evidence": "[1, [b'n', b'1', b'g', b'red']]"
+  },
+  {
+   "family": "vector sets (VADD / VSIM)",
+   "ok": false,
+   "evidence": "VADD -> ERR unknown command `VADD`"
+  },
+  {
+   "family": "time series (TS.CREATE / TS.RANGE)",
+   "ok": false,
+   "evidence": "TS.CREATE -> ERR unknown command `TS.CREATE`"
+  },
+  {
+   "family": "Bloom filter (BF.ADD)",
+   "ok": true,
+   "evidence": "1"
+  },
+  {
+   "family": "cuckoo filter (CF.ADD)",
+   "ok": true,
+   "evidence": "1"
+  },
+  {
+   "family": "count-min sketch (CMS)",
+   "ok": true,
+   "evidence": "[1]"
+  },
+  {
+   "family": "top-k (TOPK)",
+   "ok": true,
+   "evidence": "[None]"
+  },
+  {
+   "family": "t-digest (TDIGEST)",
+   "ok": false,
+   "evidence": "TDIGEST.CREATE -> ERR unknown command `TDIGEST.CREATE`"
+  },
+  {
+   "family": "geo (GEOADD / GEOSEARCH)",
+   "ok": true,
+   "evidence": "[b'p']"
+  },
+  {
+   "family": "HyperLogLog",
+   "ok": true,
+   "evidence": "1"
+  },
+  {
+   "family": "WAIT / replication command",
+   "ok": true,
+   "evidence": "0"
+  },
+  {
+   "family": "ACL",
+   "ok": true,
+   "evidence": "b'default'"
+  },
+  {
+   "family": "cluster mode (CLUSTER INFO)",
+   "ok": false,
+   "evidence": "CLUSTER -> ERR Cluster is disabled. Enabled via passing --cluster_mode=emulated|yes"
+  }
+ ],
+ "passed": 18,
+ "of": 23
+}

@@ -53,14 +53,18 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             };
 
             // Now update any matching vector indexes — outside the shard lock
-            crate::vector::maybe_index_pairs(
-                ctx.index_store,
-                ctx.store,
-                *ctx.selected_db,
-                key,
-                pairs,
-                crate::vector::Write::Fields,
-            );
+            if !ctx.index_store.none() {
+                crate::vector::backlog::waiting_for_room(&mut ctx.blocking, || {
+                    crate::vector::maybe_index_pairs(
+                        ctx.index_store,
+                        ctx.store,
+                        *ctx.selected_db,
+                        key,
+                        pairs,
+                        crate::vector::Write::Fields,
+                    );
+                });
+            }
             notify(ctx.pubsub, *ctx.selected_db, KS_HASH, "hset", key);
             let fields = pairs.iter().map(|[f, _]| *f);
             notify_subkeys(ctx.pubsub, *ctx.selected_db, "hset", key, fields);
@@ -185,14 +189,18 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 return Some(e);
             }
 
-            crate::vector::maybe_index_pairs(
-                ctx.index_store,
-                ctx.store,
-                *ctx.selected_db,
-                key,
-                pairs,
-                crate::vector::Write::Fields,
-            );
+            if !ctx.index_store.none() {
+                crate::vector::backlog::waiting_for_room(&mut ctx.blocking, || {
+                    crate::vector::maybe_index_pairs(
+                        ctx.index_store,
+                        ctx.store,
+                        *ctx.selected_db,
+                        key,
+                        pairs,
+                        crate::vector::Write::Fields,
+                    );
+                });
+            }
             notify(ctx.pubsub, *ctx.selected_db, KS_HASH, "hset", key);
             let fields = pairs.iter().map(|[f, _]| *f);
             notify_subkeys(ctx.pubsub, *ctx.selected_db, "hset", key, fields);
@@ -576,91 +584,134 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let now = expire_before(ctx, key);
             let db_ref = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db_ref, key);
-            let map = read_lock!(shard);
+            let ceiling = crate::commands::random_picks::ceiling(ctx);
 
-            match map.get(key) {
-                Some(v) if matches!(v, ValueRef::Hash(_) | ValueRef::HashEx(_)) => {
-                    // Get a borrow into the field map regardless of variant.
-                    let plain_guard;
-                    let ex_guard;
-                    let ex_view;
-                    let inner: &crate::types::HashFields = match v {
-                        ValueRef::Hash(h) => {
-                            plain_guard = h.read();
-                            &plain_guard
-                        }
-                        ValueRef::HashEx(hx) => {
-                            ex_guard = hx.read();
-                            ex_view = visible(ctx, &ex_guard, now);
-                            &ex_view
-                        }
-                        _ => unreachable!(),
-                    };
-                    crate::stats::record_hit();
-                    if inner.is_empty() {
-                        return Some(none);
-                    }
+            // Everything is answered under the lock but more picks than the
+            // hash has fields: those are made from a copy of its fields,
+            // once the lock is let go (`random_picks`).
+            let (copy, picks, entries) = 'locked: {
+                let map = read_lock!(shard);
 
-                    // No count arg — return single random field name
-                    let mut rng = rand::thread_rng();
-                    let Some(count) = count else {
-                        let (field, _) = inner.random(&mut rng).expect("not empty");
-                        return Some(resp_bulk(field));
-                    };
-                    let push =
-                        |result: &mut Vec<Vec<u8>>, f: &[u8], v: crate::hash_fields::Value<'_>| {
-                            if pairs {
-                                result.push(resp_array(vec![resp_bulk(f), resp_bulk(&v)]));
-                            } else {
-                                result.push(resp_bulk(f));
-                                if with_values {
-                                    result.push(resp_bulk(&v));
-                                }
+                match map.get(key) {
+                    Some(v) if matches!(v, ValueRef::Hash(_) | ValueRef::HashEx(_)) => {
+                        // Get a borrow into the field map regardless of variant.
+                        let plain_guard;
+                        let ex_guard;
+                        let ex_view;
+                        let inner: &crate::types::HashFields = match v {
+                            ValueRef::Hash(h) => {
+                                plain_guard = h.read();
+                                &plain_guard
                             }
+                            ValueRef::HashEx(hx) => {
+                                ex_guard = hx.read();
+                                ex_view = visible(ctx, &ex_guard, now);
+                                &ex_view
+                            }
+                            _ => unreachable!(),
                         };
-
-                    let len = inner.len();
-
-                    // Positive count: unique fields up to count
-                    // Negative count: allow repeats, abs(count) total
-                    let mut result: Vec<Vec<u8>> = Vec::new();
-
-                    if count >= 0 && (count as u64) >= len as u64 {
-                        // As many as there are, or more: all of them, in
-                        // the order `HGETALL` has, as Redis answers.
-                        for (f, v) in inner.iter() {
-                            push(&mut result, f, v);
+                        crate::stats::record_hit();
+                        if inner.is_empty() {
+                            return Some(none);
                         }
-                    } else if count >= 0 {
-                        // Distinct fields, in random order: for a few of
-                        // many the work is the count, not the size of the
-                        // hash (`HashFields::random_distinct`).
-                        for (f, v) in inner.random_distinct(count as usize, &mut rng) {
-                            push(&mut result, f, v);
-                        }
-                    } else {
-                        // Negative count — sample with replacement
-                        let take = count.unsigned_abs() as usize;
-                        for _ in 0..take {
-                            if let Some((f, v)) = inner.random(&mut rng) {
+
+                        // No count arg — return single random field name
+                        let mut rng = rand::thread_rng();
+                        let Some(count) = count else {
+                            let (field, _) = inner.random(&mut rng).expect("not empty");
+                            return Some(resp_bulk(field));
+                        };
+                        let push =
+                            |result: &mut Vec<Vec<u8>>,
+                             f: &[u8],
+                             v: crate::hash_fields::Value<'_>| {
+                                if pairs {
+                                    result.push(resp_array(vec![resp_bulk(f), resp_bulk(&v)]));
+                                } else {
+                                    result.push(resp_bulk(f));
+                                    if with_values {
+                                        result.push(resp_bulk(&v));
+                                    }
+                                }
+                            };
+                        // One pick of a negative count, as `push` writes it.
+                        let encode =
+                            |out: &mut Vec<u8>, f: &[u8], v: crate::hash_fields::Value<'_>| {
+                                if pairs {
+                                    out.extend_from_slice(b"*2\r\n");
+                                }
+                                crate::commands::random_picks::push_bulk(out, f);
+                                if with_values {
+                                    crate::commands::random_picks::push_bulk(out, &v);
+                                }
+                            };
+
+                        let len = inner.len();
+
+                        // Positive count: unique fields up to count
+                        // Negative count: allow repeats, abs(count) total
+                        let mut result: Vec<Vec<u8>> = Vec::new();
+
+                        if count >= 0 && (count as u64) >= len as u64 {
+                            // As many as there are, or more: all of them, in
+                            // the order `HGETALL` has, as Redis answers.
+                            for (f, v) in inner.iter() {
                                 push(&mut result, f, v);
                             }
+                        } else if count >= 0 {
+                            // Distinct fields, in random order: for a few of
+                            // many the work is the count, not the size of the
+                            // hash (`HashFields::random_distinct`).
+                            for (f, v) in inner.random_distinct(count as usize, &mut rng) {
+                                push(&mut result, f, v);
+                            }
+                        } else {
+                            // Negative count — sample with replacement, up to
+                            // the reply's ceiling.
+                            let picks = count.unsigned_abs();
+                            let entries = if with_values && !pairs {
+                                picks * 2
+                            } else {
+                                picks
+                            };
+                            if !crate::commands::random_picks::from_copy(picks, len) {
+                                return Some(crate::commands::random_picks::build(
+                                    crate::commands::random_picks::start(entries),
+                                    picks,
+                                    ceiling,
+                                    |out| {
+                                        let (f, v) = inner.random(&mut rng).expect("not empty");
+                                        encode(out, f, v);
+                                    },
+                                ));
+                            }
+                            let mut copy =
+                                crate::commands::random_picks::Elements::with_capacity(len);
+                            for (f, v) in inner.iter() {
+                                copy.add(|out| encode(out, f, v));
+                            }
+                            break 'locked (copy, picks, entries);
                         }
-                    }
 
-                    Some(resp_array(result))
+                        return Some(resp_array(result));
+                    }
+                    Some(_) => {
+                        crate::stats::record_hit();
+                        return Some(resp_error(
+                            "WRONGTYPE Operation against a key holding the wrong kind of value",
+                        ));
+                    }
+                    None => {
+                        crate::stats::record_miss();
+                        return Some(none);
+                    }
                 }
-                Some(_) => {
-                    crate::stats::record_hit();
-                    Some(resp_error(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    ))
-                }
-                None => {
-                    crate::stats::record_miss();
-                    Some(none)
-                }
-            }
+            };
+            Some(copy.picks(
+                crate::commands::random_picks::start(entries),
+                picks,
+                ceiling,
+            ))
         }
 
         "HSCAN" => {
@@ -1500,6 +1551,24 @@ fn apply_field_expire(
     results
 }
 
+/// The fields of the plain hash `plain`, for the hash with field TTLs that
+/// takes its place (`HEXPIRE` and its family, `HSETEX`, `HGETEX`), under
+/// its shard's write lock: moved out when only the keyspace and the caller
+/// hold `plain`, copied when a command that took it under the shard lock and
+/// let the lock go holds it too (`DUMP`, `MIGRATE`, `HGETDEL`, `RENAMENX`),
+/// so that command still reads every field.
+fn fields_to_move(
+    plain: &Arc<parking_lot::RwLock<crate::types::HashFields>>,
+) -> crate::types::HashFields {
+    // One reference is the keyspace's, one the caller's; under the shard's
+    // write lock no other can be taken from the keyspace.
+    if Arc::strong_count(plain) <= 2 {
+        std::mem::take(&mut *plain.write())
+    } else {
+        plain.read().clone()
+    }
+}
+
 fn apply_field_expire_inner(
     ctx: &mut Ctx,
     key: &[u8],
@@ -1565,13 +1634,7 @@ fn apply_field_expire_inner(
             }
             drop(plain_read);
 
-            // Move the inner map out by cloning fields into a new HashInner.
-            // We can't move out of an Arc, so we drain via a write lock.
-            let mut plain_w = plain.write();
-            let mut new_inner = crate::types::HashInner::new();
-            new_inner.fields = std::mem::take(&mut *plain_w);
-            drop(plain_w);
-
+            let new_inner = crate::types::HashInner::from_fields(fields_to_move(&plain));
             let new_arc = crate::hash_fields::shared_ex(new_inner);
             map.insert(key, KiviDBValue::HashEx(Arc::clone(&new_arc)));
 
@@ -2124,10 +2187,7 @@ fn run_hgetex(ctx: &mut Ctx) -> Option<Vec<u8>> {
                         fields.iter().map(|_| resp_null_for(resp)).collect(),
                     ));
                 }
-                let mut plain_w = plain.write();
-                let mut new_inner = crate::types::HashInner::new();
-                new_inner.fields = std::mem::take(&mut *plain_w);
-                drop(plain_w);
+                let new_inner = crate::types::HashInner::from_fields(fields_to_move(&plain));
                 let new_arc = crate::hash_fields::shared_ex(new_inner);
                 wmap.insert(&*key, KiviDBValue::HashEx(Arc::clone(&new_arc)));
                 drop(wmap);
@@ -2611,10 +2671,7 @@ fn run_hsetex(ctx: &mut Ctx) -> Option<Vec<u8>> {
             Some(ValueRef::Hash(plain)) => {
                 // Upgrade in place
                 let plain = Arc::clone(plain);
-                let mut plain_w = plain.write();
-                let mut new_inner = crate::types::HashInner::new();
-                new_inner.fields = std::mem::take(&mut *plain_w);
-                drop(plain_w);
+                let new_inner = crate::types::HashInner::from_fields(fields_to_move(&plain));
                 let new_arc = crate::hash_fields::shared_ex(new_inner);
                 map.insert(&*key, KiviDBValue::HashEx(Arc::clone(&new_arc)));
                 (new_arc, false)
@@ -2779,6 +2836,97 @@ fn run_hstrlen(ctx: &mut Ctx) -> Option<Vec<u8>> {
         Some(Ok(n)) => {
             crate::stats::record_hit();
             Some(resp_integer(n))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::bitmap::tests::dispatched;
+    use crate::hash_fields::{DEFAULT_PACKED_ENTRIES, DEFAULT_PACKED_VALUE, own_limits};
+
+    struct Limits;
+    impl Drop for Limits {
+        fn drop(&mut self) {
+            own_limits(None);
+        }
+    }
+
+    /// Where `fields`' table is, if they are kept in one.
+    fn table_at(fields: &crate::types::HashFields) -> Option<usize> {
+        fields.table().map(|t| t as *const _ as usize)
+    }
+
+    /// A plain hash that gets its first field TTL (`HEXPIRE`, `HSETEX`,
+    /// `HGETEX`) while a command that took it under the shard lock (as
+    /// `DUMP`, `MIGRATE`, `HGETDEL` and `RENAMENX` do) still holds it: that
+    /// command reads every field, and the key holds every field with its
+    /// TTL. Held by nothing else, the fields move to the new value, not
+    /// copied.
+    #[test]
+    fn a_hash_given_its_first_field_ttl_keeps_every_field_for_its_holder() {
+        let _limits = Limits;
+        own_limits(Some([DEFAULT_PACKED_ENTRIES, DEFAULT_PACKED_VALUE]));
+        let store = store::new_store(1);
+        let watches = crate::watch::NoopWatchRegistry;
+        let setters = [
+            "HEXPIRE {} 100000 FIELDS 1 f0",
+            "HPEXPIREAT {} 4102444800000 FIELDS 1 f0",
+            "HSETEX {} EX 100000 FIELDS 1 f0 w",
+            "HGETEX {} EX 100000 FIELDS 1 f0",
+        ];
+        for setter in setters {
+            for n in [3usize, 1_000] {
+                for held in [false, true] {
+                    let name = setter.split(' ').next().unwrap();
+                    let key = format!("{name}:{n}:{held}");
+                    let mut hset = format!("HSET {key}");
+                    for i in 0..n {
+                        hset.push_str(&format!(" f{i} v{i}"));
+                    }
+                    assert_eq!(dispatched(&store, &hset, &watches), resp_integer(n as i64));
+                    let shard = store::get_shard(&store[0], key.as_bytes());
+                    let (holder, table_before) = {
+                        let map = shard.read();
+                        let Some(ValueRef::Hash(plain)) = map.get(key.as_bytes()) else {
+                            panic!("{key}: no plain hash");
+                        };
+                        let table = table_at(&plain.read());
+                        assert_eq!(table.is_some(), n > DEFAULT_PACKED_ENTRIES, "{key}");
+                        (held.then(|| Arc::clone(plain)), table)
+                    };
+                    let line = setter.replace("{}", &key);
+                    let reply = dispatched(&store, &line, &watches);
+                    let case = format!("{line:?}, held: {held}");
+                    assert_ne!(reply.first(), Some(&b'-'), "{case}: {reply:?}");
+
+                    if let Some(plain) = &holder {
+                        let fields = plain.read();
+                        assert_eq!(fields.len(), n, "{case}: what the holder reads");
+                        for i in 0..n {
+                            assert!(
+                                fields.contains_key(format!("f{i}").as_bytes()),
+                                "{case}: f{i}"
+                            );
+                        }
+                    }
+                    let map = shard.read();
+                    let Some(ValueRef::HashEx(now)) = map.get(key.as_bytes()) else {
+                        panic!("{case}: no hash with field TTLs");
+                    };
+                    let now = now.read();
+                    assert_eq!(now.fields.len(), n, "{case}: the key's fields");
+                    assert!(now.expiries.get("f0").is_some(), "{case}: f0's TTL");
+                    if let Some(before) = table_before {
+                        assert_eq!(
+                            table_at(&now.fields) == Some(before),
+                            !held,
+                            "{case}: the table moved only when nothing held it"
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -29,6 +29,13 @@ pub struct PerThread {
 #[derive(Default)]
 pub struct Slot(AtomicU64);
 
+impl Slot {
+    #[cfg(all(feature = "lua", target_os = "linux"))]
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 impl PerThread {
     pub const fn new() -> Self {
         PerThread {
@@ -89,6 +96,10 @@ pub static EXPIRED_KEYS_ACTIVE: AtomicU64 = AtomicU64::new(0);
 pub static EVICTED_SCRIPTS: AtomicU64 = AtomicU64::new(0);
 /// Keys deleted to get under `maxmemory` — `evicted_keys`.
 pub static EVICTED_KEYS: AtomicU64 = AtomicU64::new(0);
+/// Writes refused with OOM while more was on its way to the AOF and the
+/// replication hub than its cap (`eviction::refused`) —
+/// `oom_refused_queues_behind`. Also in `errorstat_OOM`.
+pub static OOM_REFUSED_QUEUES_BEHIND: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_NET_INPUT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_NET_OUTPUT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL_ERROR_REPLIES: AtomicU64 = AtomicU64::new(0);
@@ -104,6 +115,9 @@ pub static DEBUG_SENDS_NONE: AtomicU64 = AtomicU64::new(0);
 /// Clients closed for `client-output-buffer-limit`: `INFO`'s
 /// `client_output_buffer_limit_disconnections`.
 pub static OUTPUT_BUFFER_LIMIT_DISCONNECTIONS: AtomicU64 = AtomicU64::new(0);
+/// Published messages discarded in `pubsub-backpressure drop` mode: `INFO`'s
+/// `pubsub_dropped_messages`.
+pub static PUBSUB_DROPPED_MESSAGES: AtomicU64 = AtomicU64::new(0);
 /// Clients closed for holding more unread request bytes than
 /// `client-query-buffer-limit` allows: `INFO`'s
 /// `client_query_buffer_limit_disconnections`.
@@ -226,8 +240,56 @@ pub fn record_error_reply_stats(msg: &str) {
     // Direct atomic increment so `CONFIG RESETSTAT` does not fight thread-local error batches.
     TOTAL_ERROR_REPLIES.fetch_add(1, Ordering::Relaxed);
     let cat = error_category_from_message(msg);
+    if crate::store::promote::on() {
+        ERRORS_HERE.with_borrow_mut(|here| {
+            // More than any command makes: a thread that never clears them.
+            if here.len() < 1024 {
+                here.push(cat.clone());
+            }
+        });
+    }
     let mut g = ERROR_REPLY_BY_CATEGORY.lock();
     *g.entry(cat).or_insert(0) += 1;
+}
+
+thread_local! {
+    /// The errors this thread has counted since [`errors_from_here`], when
+    /// values may be on disk: a command that is dropped and run again made
+    /// none (`store::promote`).
+    static ERRORS_HERE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Remember the errors counted from here on, for [`take_back_errors`].
+pub fn errors_from_here() {
+    ERRORS_HERE.with_borrow_mut(Vec::clear);
+}
+
+/// The errors counted since [`errors_from_here`] were in answers that are
+/// not sent.
+pub fn take_back_errors() {
+    let mut g = ERROR_REPLY_BY_CATEGORY.lock();
+    for cat in ERRORS_HERE.take() {
+        // Not there after a `CONFIG RESETSTAT` meanwhile.
+        if let Some(n) = g.get_mut(&cat) {
+            *n -= 1;
+            if *n == 0 {
+                g.remove(&cat);
+            }
+            // Never below nought: the total is reset before the categories.
+            let mut total = TOTAL_ERROR_REPLIES.load(Ordering::Relaxed);
+            while total > 0 {
+                match TOTAL_ERROR_REPLIES.compare_exchange_weak(
+                    total,
+                    total - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(now) => total = now,
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -314,9 +376,13 @@ pub mod scripts {
     static ALONE: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
     static HANDED_TO_RUNNER: AtomicU64 = AtomicU64::new(0);
     static OFFLOADED_TO_POOL: AtomicU64 = AtomicU64::new(0);
+    static CONNECTIONS_MOVED: AtomicU64 = AtomicU64::new(0);
+    /// Per thread, as `BESIDE_OTHERS`: scripts of many keys are run so.
+    static BY_TURN_HOLDER: PerThread = PerThread::new();
 
     thread_local! {
         static TL_BESIDE: std::sync::Arc<Slot> = BESIDE_OTHERS.register();
+        static TL_BY_HOLDER: std::sync::Arc<Slot> = BY_TURN_HOLDER.register();
     }
 
     /// A script runs beside others, under its tags' locks.
@@ -339,19 +405,38 @@ pub mod scripts {
         HANDED_TO_RUNNER.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A script queued for the turn of its tag or key was run by the script
+    /// that held the turn (`lua_vm_blocking::run_queued_for_turn`).
+    #[inline]
+    pub fn run_for_another() {
+        TL_BY_HOLDER.with(|mine| {
+            mine.0
+                .store(mine.0.load(Ordering::Relaxed) + 1, Ordering::Relaxed)
+        });
+    }
+
     /// A script is run on the blocking pool: it has not been seen to be quick.
     pub fn offloaded_to_pool() {
         OFFLOADED_TO_POOL.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A connection goes to another io_uring worker, for the scripts it
+    /// runs (`script_home`).
+    #[cfg(target_os = "linux")]
+    pub fn connection_moved() {
+        CONNECTIONS_MOVED.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// `CONFIG RESETSTAT`.
     pub fn reset() {
         BESIDE_OTHERS.reset();
+        BY_TURN_HOLDER.reset();
         for count in &ALONE {
             count.store(0, Ordering::Relaxed);
         }
         HANDED_TO_RUNNER.store(0, Ordering::Relaxed);
         OFFLOADED_TO_POOL.store(0, Ordering::Relaxed);
+        CONNECTIONS_MOVED.store(0, Ordering::Relaxed);
         crate::command_gate::reset_run_counts();
     }
 
@@ -371,6 +456,14 @@ pub mod scripts {
         out.push_str(&format!(
             "scripts_offloaded_to_pool:{}\r\n",
             OFFLOADED_TO_POOL.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "scripts_run_by_turn_holder:{}\r\n",
+            BY_TURN_HOLDER.total()
+        ));
+        out.push_str(&format!(
+            "scripts_connections_moved:{}\r\n",
+            CONNECTIONS_MOVED.load(Ordering::Relaxed)
         ));
         // The runs of quick scripts that run alone (`command_gate::for_a_run`):
         // times the gate was closed for one, and the scripts' takes of it under those.
@@ -463,6 +556,21 @@ pub fn record_miss() {
     tl_bump!(TL_MISSES);
 }
 
+/// How many keys this thread's reads found, and did not.
+pub fn lookups_here() -> (u64, u64) {
+    (
+        TL_HITS.with(|mine| mine.0.load(Ordering::Relaxed)),
+        TL_MISSES.with(|mine| mine.0.load(Ordering::Relaxed)),
+    )
+}
+
+/// The counts of [`lookups_here`] as they were: what a command counted that
+/// is dropped, and run again.
+pub fn lookups_back_to((hits, misses): (u64, u64)) {
+    TL_HITS.with(|mine| mine.0.store(hits, Ordering::Relaxed));
+    TL_MISSES.with(|mine| mine.0.store(misses, Ordering::Relaxed));
+}
+
 /// One read of a key, as Redis's `lookupKeyRead` counts it: a hit when the
 /// key is there, whatever its type, a miss when it is not.
 #[inline(always)]
@@ -478,6 +586,13 @@ pub fn record_lookup(found: bool) {
 #[inline(always)]
 pub fn record_read() {
     tl_bump!(TL_READS);
+}
+
+/// The count of the reads this thread makes ([`record_read`]), for another to
+/// look at.
+#[cfg(all(feature = "lua", target_os = "linux"))]
+pub fn reads_here() -> std::sync::Arc<Slot> {
+    TL_READS.with(std::sync::Arc::clone)
 }
 
 /// One write to a client's connection.

@@ -17,7 +17,7 @@ use crate::cluster::node::{ClusterNode, NodeFlags};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 /// Connect to a peer's bus port, and take the opportunity to learn which of
@@ -99,7 +99,9 @@ async fn round_trip(
     timeout: Duration,
 ) -> Answer {
     let deadline = tokio::time::Instant::now() + timeout;
-    match tokio::time::timeout(timeout, sock.write_all(&encode(msg))).await {
+    let request = encode(msg);
+    let write = crate::server::write_whole(sock, &request);
+    match tokio::time::timeout(timeout, write).await {
         Ok(Ok(())) => {}
         Ok(Err(_)) => return Answer::Closed,
         Err(_) => return Answer::TimedOut,
@@ -423,7 +425,13 @@ pub(super) fn our_ping(state: &ClusterState) -> BusMessage {
         sender_client_port: me.client_port,
         sender_cluster_port: me.cluster_port,
         sender_config_epoch: me.config_epoch,
-        sender_flags: me.flags & (NodeFlags::MASTER | NodeFlags::REPLICA) | NodeFlags::VOTE_CLAIMS,
+        sender_flags: me.flags & (NodeFlags::MASTER | NodeFlags::REPLICA)
+            | NodeFlags::VOTE_CLAIMS
+            | if state.checking_its_slots() {
+                NodeFlags::ASKS_SLOTS
+            } else {
+                NodeFlags::empty()
+            },
         sender_master_id: me.master_id,
         sender_hostname: me.hostname.clone(),
         sender_announced_client_port: me.announced_client_port,
@@ -544,7 +552,8 @@ async fn run_link(
                 }
             }
             let Some(s) = sock.as_mut() else { break };
-            match tokio::time::timeout(Duration::from_secs(3), s.write_all(&frame)).await {
+            let write = crate::server::write_whole(s, &frame);
+            match tokio::time::timeout(Duration::from_secs(3), write).await {
                 Ok(Ok(())) => {
                     state.stats_messages_sent.fetch_add(1, Ordering::Relaxed);
                     break;

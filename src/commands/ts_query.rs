@@ -225,15 +225,16 @@ pub(super) fn bucket_start(ts: u64, align: u64, bucket: u64) -> i128 {
     ts as i128 - offset
 }
 
-/// The nearest sample with a real value strictly before `ts`.
-fn sample_before(series: &TsInner, ts: i128) -> Option<(u64, f64)> {
-    if ts <= 0 {
+/// The nearest sample with a real value strictly before `ts`, from `oldest`
+/// on.
+fn sample_before(series: &TsInner, ts: i128, oldest: u64) -> Option<(u64, f64)> {
+    if ts <= oldest as i128 {
         return None;
     }
     let ts = ts.min(u64::MAX as i128) as u64;
     series
         .samples
-        .range(..ts)
+        .range(oldest..ts)
         .rev()
         .find(|(_, v)| !v.is_nan())
         .map(|(t, v)| (*t, *v))
@@ -366,13 +367,15 @@ pub(super) fn reduce_values(agg: &TsAggregation, values: &[f64], empty_is_nan: b
 }
 
 /// `agg` over the samples of one bucket `[start, end)` of `series`.
-/// `samples` may be empty (an `EMPTY` bucket).
-pub(super) fn aggregate_bucket(
+/// `samples` may be empty (an `EMPTY` bucket). No sample before `oldest` is
+/// looked at: for a reader, `TsInner::visible_from`.
+fn aggregate_bucket(
     agg: &TsAggregation,
     samples: &[(u64, f64)],
     series: &TsInner,
     start: i128,
     end: i128,
+    oldest: u64,
 ) -> f64 {
     if *agg == TsAggregation::Twa {
         let points: Vec<(u64, f64)> = samples
@@ -384,7 +387,7 @@ pub(super) fn aggregate_bucket(
             &points,
             start,
             end,
-            sample_before(series, start),
+            sample_before(series, start, oldest),
             sample_from(series, end),
         );
     }
@@ -395,7 +398,9 @@ pub(super) fn aggregate_bucket(
             | TsAggregation::CountNan
             | TsAggregation::CountAll => 0.0,
             // The value still standing when the bucket began.
-            TsAggregation::Last => sample_before(series, start).map_or(f64::NAN, |(_, v)| v),
+            TsAggregation::Last => {
+                sample_before(series, start, oldest).map_or(f64::NAN, |(_, v)| v)
+            }
             _ => f64::NAN,
         };
     }
@@ -428,7 +433,7 @@ pub(super) fn bucket_value(
     let end = start + rule.bucket_duration as i128;
     (
         first,
-        aggregate_bucket(&rule.aggregation, &samples, source, start, end),
+        aggregate_bucket(&rule.aggregation, &samples, source, start, end, 0),
     )
 }
 
@@ -463,7 +468,8 @@ pub(super) fn query_series(
     to: Option<u64>,
     open: Option<(u64, f64)>,
 ) -> Result<Vec<Row>, Vec<u8>> {
-    let lo = from.unwrap_or(0);
+    let oldest = series.visible_from();
+    let lo = from.unwrap_or(0).max(oldest);
     let hi = to.unwrap_or(u64::MAX);
     if lo > hi {
         return Ok(Vec::new());
@@ -504,7 +510,7 @@ pub(super) fn query_series(
     if opts.empty {
         // Every bucket the query covers within the series' own lifetime —
         // none before its first sample or after its last.
-        let earliest = series.samples.keys().next().copied();
+        let earliest = series.samples.range(oldest..).next().map(|(&ts, _)| ts);
         let latest = series.samples.keys().next_back().copied();
         if let (Some(earliest), Some(latest)) = (earliest, latest) {
             let (lo, hi) = (lo.max(earliest), hi.min(latest));
@@ -538,7 +544,7 @@ pub(super) fn query_series(
             .clamp(0, u64::MAX as i128) as u64;
             let values = aggregators
                 .iter()
-                .map(|agg| aggregate_bucket(agg, &samples, series, start, end))
+                .map(|agg| aggregate_bucket(agg, &samples, series, start, end, oldest))
                 .collect();
             (reported, values)
         })
@@ -1228,7 +1234,7 @@ pub(super) fn ts_read(ctx: &mut Ctx) -> Option<Vec<u8>> {
             let (earliest, latest) = series.as_ref().map_or((None, None), |s| {
                 let s = s.read();
                 (
-                    s.samples.keys().next().copied(),
+                    s.samples.range(s.visible_from()..).next().map(|(&t, _)| t),
                     s.samples.keys().next_back().copied(),
                 )
             });
@@ -1252,9 +1258,9 @@ pub(super) fn ts_read(ctx: &mut Ctx) -> Option<Vec<u8>> {
         let limit = max_count.unwrap_or(usize::MAX);
         // One more than a blocked reader needs is never required, but the
         // reply is capped by max_count, not by min_count.
-        s.read()
-            .samples
-            .range(cursor..)
+        let s = s.read();
+        s.samples
+            .range(cursor.max(s.visible_from())..)
             .take(limit)
             .map(|(ts, v)| (*ts, *v))
             .collect()

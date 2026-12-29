@@ -1624,36 +1624,42 @@ fn what_a_stalled_write_reads_into_the_buffer_is_bounded_too() {
     for &io in io_models() {
         let server = Server::start(io);
         let mut ctl = server.conn();
-        assert_eq!(
-            ctl.cmd(&["CONFIG", "SET", "client-query-buffer-limit", "1mb"]),
-            s("OK")
-        );
         // A value whose `GET` answers with more than a socket holds: the
         // client's replies stall on it, and what it sends meanwhile is
         // read ahead.
         assert_eq!(ctl.cmd(&["SET", "v", &"x".repeat(8 << 20)]), s("OK"));
+        assert_eq!(
+            ctl.cmd(&["CONFIG", "SET", "client-query-buffer-limit", "1mb"]),
+            s("OK")
+        );
         let name = format!("stalled-{io}");
         let mut c = server.conn();
         assert_eq!(c.cmd(&["CLIENT", "SETNAME", &name]), s("OK"));
 
-        // `GET v`, then a `SET` declaring a 4MB bulk of which only its
-        // head and about 800KB of body are sent: the request is still
-        // incomplete. The write stalls and the read it is raced with pulls
-        // part of those 800KB into the parse buffer (on io_uring, where
-        // the buffer is sized for the declared bulk) or into `carried`;
-        // the rest follows into `carried` while the write waits.
-        let body = "y".repeat(4 << 20);
+        // `GET v`, then a `SET` declaring the longest bulk the limit allows,
+        // of which only its head and about 800KB of body are sent: the
+        // request is still incomplete. The write stalls and the read it is
+        // raced with pulls part of those 800KB into the parse buffer (on
+        // io_uring, where the buffer is sized for the declared bulk) or into
+        // `carried`; the rest follows into `carried` while the write waits.
+        let body = "y".repeat((1 << 20) - 2);
         let full = request(&["SET", "k", &body]);
         let mut first = request(&["GET", "v"]);
         first.extend_from_slice(&full[..800 * 1024]);
         c.writer.write_all(&first).unwrap();
 
-        // 330KB more: past the limit counted with the parse buffer's part
-        // — buffer and `carried` together hold everything sent after the
-        // `GET`, wherever each read landed — under it counted on `carried`
-        // alone on io_uring.
+        // 330KB more, the rest of the body and `PING`s: past the limit
+        // counted with the parse buffer's part — buffer and `carried`
+        // together hold everything sent after the `GET`, wherever each read
+        // landed — under it counted on `carried` alone on io_uring.
         thread::sleep(Duration::from_millis(500));
-        c.writer.write_all(&vec![b'y'; 330 * 1024]).unwrap();
+        let more: Vec<u8> = full[800 * 1024..]
+            .iter()
+            .chain(request(&["PING"]).iter().cycle())
+            .copied()
+            .take(330 * 1024)
+            .collect();
+        c.writer.write_all(&more).unwrap();
 
         assert!(
             leaves_within(&mut ctl, &name, Duration::from_secs(15)),

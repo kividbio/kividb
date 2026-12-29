@@ -62,7 +62,7 @@ schema as Redis does.
 
 ## What to know
 
-- **A Semantic Kernel bug, on Redis too:** in JSON mode with `prefix_collection_name_to_key_names=True`,
+- **A Semantic Kernel fault, on Redis too:** in JSON mode with `prefix_collection_name_to_key_names=True`,
   `delete` in Semantic Kernel 1.47.0 sends `JSON.DEL` for the bare id instead of `<collection>:<id>`
   (`RedisJsonCollection._inner_delete`, `semantic_kernel/connectors/redis.py` line 755), so the record stays.
   Hash mode deletes correctly. Without the prefix option, the JSON index does not cover the records and

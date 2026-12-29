@@ -13,13 +13,13 @@ ARG BASE
 # Not pinned: the newest build is what a refresh is for. The workflow's Trivy
 # gate stops it before any tag moves if that build carries a critical or high
 # CVE with a fix.
-ARG RUNTIME=gcr.io/distroless/base-nossl-debian12
+ARG RUNTIME=gcr.io/distroless/base-nossl-debian13
 
 FROM ${BASE} AS released
 
 # libgcc_s, the one library the binary needs that the runtime base does not
 # have, from the same Debian release, at its multiarch path.
-FROM debian:bookworm-slim AS libgcc
+FROM debian:trixie-slim AS libgcc
 RUN mkdir -p /rootfs/libgcc \
     && cp --parents /usr/lib/*-linux-gnu/libgcc_s.so.1 /rootfs/libgcc/
 

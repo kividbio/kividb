@@ -1,0 +1,17 @@
+engine,command,value_bytes,pipeline,first_session_median,first_session_spread_pct,second_session_median,second_session_spread_pct,change_pct,within_spread
+kividb-1.2.2-tcpus,HGET,100,1,1461426,6.1,1445309,9.9,-1.1,yes
+kividb-1.2.2-tcpus,HGET,100,16,7066891,8.9,6811040,10.0,-3.6,yes
+kividb-1.2.2-tcpus,HSET,2048,1,1041821,10.7,1061917,11.7,1.9,yes
+kividb-1.2.2-tcpus,HSET,2048,16,1606693,16.9,1622651,10.0,1.0,yes
+kividb-1.2.2-tcpus,INCR,,1,1452216,9.0,1472163,9.6,1.4,yes
+kividb-1.2.2-tcpus,INCR,,16,8036080,6.6,7956901,13.9,-1.0,yes
+kividb-1.2.2-tcpus,SADD,100,1,1348810,7.6,1333385,6.7,-1.1,yes
+kividb-1.2.2-tcpus,SADD,100,16,5250403,15.3,5274899,12.1,0.5,yes
+kividb-1.3.0-tcpus,HGET,100,1,1535050,9.1,1560897,8.4,1.7,yes
+kividb-1.3.0-tcpus,HGET,100,16,6964316,6.1,6760518,8.0,-2.9,yes
+kividb-1.3.0-tcpus,HSET,2048,1,1262577,7.3,1328559,11.5,5.2,yes
+kividb-1.3.0-tcpus,HSET,2048,16,1600656,13.6,1604806,5.8,0.3,yes
+kividb-1.3.0-tcpus,INCR,,1,1636485,6.8,1559382,8.4,-4.7,yes
+kividb-1.3.0-tcpus,INCR,,16,8418769,6.0,8120356,9.1,-3.5,yes
+kividb-1.3.0-tcpus,SADD,100,1,1447626,7.1,1461392,9.7,1.0,yes
+kividb-1.3.0-tcpus,SADD,100,16,6175431,11.2,6004933,21.5,-2.8,yes

@@ -178,6 +178,9 @@ pub(crate) fn record(ctx: &Ctx, name: &str, reply_len: usize, elapsed: Duration)
     if name == "HOTKEYS" {
         return;
     }
+    // With the value its connection writes after the reply (`big_reply`).
+    let left = ctx.blocking.as_deref().and_then(|ctl| ctl.value.as_ref());
+    let reply_len = reply_len + left.map_or(0, |value| value.len() + 2);
     let cost = Cost {
         cpu_us: elapsed.as_micros() as u64,
         // The request as it arrived on the wire, plus the reply.

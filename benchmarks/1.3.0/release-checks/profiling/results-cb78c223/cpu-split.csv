@@ -1,0 +1,541 @@
+engine,workload,category,samples,share_pct,us_per_op,total_us_per_op,no_stack_pct
+kividb-1.2.2-r1,get-p1,"kernel: thread sleep/wake (futex, scheduler)",10253098156,2.9,0.539,18.853,0.0
+kividb-1.2.2-r1,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",275386802992,76.8,14.478,18.853,0.0
+kividb-1.2.2-r1,get-p1,memory allocation,1231230035,0.3,0.065,18.853,0.0
+kividb-1.2.2-r1,get-p1,locks and atomics,3187405259,0.9,0.168,18.853,0.0
+kividb-1.2.2-r1,get-p1,parsing requests,2212222977,0.6,0.116,18.853,0.0
+kividb-1.2.2-r1,get-p1,building replies,899919212,0.3,0.047,18.853,0.0
+kividb-1.2.2-r1,get-p1,"command execution (lookup, read/write the value)",24848345129,6.9,1.306,18.853,0.0
+kividb-1.2.2-r1,get-p1,event loop and connection handling (user space),40596430740,11.3,2.134,18.853,0.0
+kividb-1.2.2-r1,get-p1,other user space,0,0.0,0.0,18.853,0.0
+kividb-1.2.2-r1,get-p16,"kernel: thread sleep/wake (futex, scheduler)",9076611396,2.7,0.078,2.856,0.0
+kividb-1.2.2-r1,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",172809594723,52.0,1.486,2.856,0.0
+kividb-1.2.2-r1,get-p16,memory allocation,3886082706,1.2,0.033,2.856,0.0
+kividb-1.2.2-r1,get-p16,locks and atomics,14492900043,4.4,0.125,2.856,0.0
+kividb-1.2.2-r1,get-p16,parsing requests,6141189044,1.8,0.053,2.856,0.0
+kividb-1.2.2-r1,get-p16,building replies,2629376020,0.8,0.023,2.856,0.0
+kividb-1.2.2-r1,get-p16,"command execution (lookup, read/write the value)",88852791790,26.7,0.764,2.856,0.0
+kividb-1.2.2-r1,get-p16,event loop and connection handling (user space),34325442421,10.3,0.295,2.856,0.0
+kividb-1.2.2-r1,get-p16,other user space,0,0.0,0.0,2.856,0.0
+kividb-1.2.2-r1,set-p1,"kernel: thread sleep/wake (futex, scheduler)",9627790189,2.6,0.474,18.319,0.0
+kividb-1.2.2-r1,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",286259246643,76.9,14.08,18.319,0.0
+kividb-1.2.2-r1,set-p1,memory allocation,1129856977,0.3,0.056,18.319,0.0
+kividb-1.2.2-r1,set-p1,locks and atomics,697236737,0.2,0.034,18.319,0.0
+kividb-1.2.2-r1,set-p1,parsing requests,2121271374,0.6,0.104,18.319,0.0
+kividb-1.2.2-r1,set-p1,building replies,241144223,0.1,0.012,18.319,0.0
+kividb-1.2.2-r1,set-p1,"command execution (lookup, read/write the value)",35524698060,9.5,1.747,18.319,0.0
+kividb-1.2.2-r1,set-p1,event loop and connection handling (user space),36828450930,9.9,1.812,18.319,0.0
+kividb-1.2.2-r1,set-p1,other user space,0,0.0,0.0,18.319,0.0
+kividb-1.2.2-r1,set-p16,"kernel: thread sleep/wake (futex, scheduler)",15330304342,4.6,0.151,3.322,0.0
+kividb-1.2.2-r1,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",159670215000,47.5,1.578,3.322,0.0
+kividb-1.2.2-r1,set-p16,memory allocation,4291541168,1.3,0.042,3.322,0.0
+kividb-1.2.2-r1,set-p16,locks and atomics,2674411840,0.8,0.026,3.322,0.0
+kividb-1.2.2-r1,set-p16,parsing requests,7800886725,2.3,0.077,3.322,0.0
+kividb-1.2.2-r1,set-p16,building replies,993952296,0.3,0.01,3.322,0.0
+kividb-1.2.2-r1,set-p16,"command execution (lookup, read/write the value)",120075911432,35.7,1.186,3.322,0.0
+kividb-1.2.2-r1,set-p16,event loop and connection handling (user space),25374833623,7.5,0.251,3.322,0.0
+kividb-1.2.2-r1,set-p16,other user space,0,0.0,0.0,3.322,0.0
+kividb-1.2.2-r2,get-p1,"kernel: thread sleep/wake (futex, scheduler)",10064792868,2.8,0.53,19.012,0.0
+kividb-1.2.2-r2,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",278928967633,77.3,14.699,19.012,0.0
+kividb-1.2.2-r2,get-p1,memory allocation,1014683906,0.3,0.053,19.012,0.0
+kividb-1.2.2-r2,get-p1,locks and atomics,3056313885,0.8,0.161,19.012,0.0
+kividb-1.2.2-r2,get-p1,parsing requests,2066963361,0.6,0.109,19.012,0.0
+kividb-1.2.2-r2,get-p1,building replies,922939811,0.3,0.049,19.012,0.0
+kividb-1.2.2-r2,get-p1,"command execution (lookup, read/write the value)",24897682123,6.9,1.312,19.012,0.0
+kividb-1.2.2-r2,get-p1,event loop and connection handling (user space),39814549564,11.0,2.098,19.012,0.0
+kividb-1.2.2-r2,get-p1,other user space,0,0.0,0.0,19.012,0.0
+kividb-1.2.2-r2,get-p16,"kernel: thread sleep/wake (futex, scheduler)",9059742149,2.7,0.076,2.848,0.0
+kividb-1.2.2-r2,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",177064372029,52.4,1.492,2.848,0.0
+kividb-1.2.2-r2,get-p16,memory allocation,3991637671,1.2,0.034,2.848,0.0
+kividb-1.2.2-r2,get-p16,locks and atomics,14546246777,4.3,0.123,2.848,0.0
+kividb-1.2.2-r2,get-p16,parsing requests,6414757522,1.9,0.054,2.848,0.0
+kividb-1.2.2-r2,get-p16,building replies,2948416106,0.9,0.025,2.848,0.0
+kividb-1.2.2-r2,get-p16,"command execution (lookup, read/write the value)",89731541347,26.5,0.756,2.848,0.0
+kividb-1.2.2-r2,get-p16,event loop and connection handling (user space),34306971840,10.1,0.289,2.848,0.0
+kividb-1.2.2-r2,get-p16,other user space,0,0.0,0.0,2.848,0.0
+kividb-1.2.2-r2,set-p1,"kernel: thread sleep/wake (futex, scheduler)",9562585697,2.6,0.503,19.363,0.0
+kividb-1.2.2-r2,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",281868909361,76.6,14.841,19.363,0.0
+kividb-1.2.2-r2,set-p1,memory allocation,1360086618,0.4,0.072,19.363,0.0
+kividb-1.2.2-r2,set-p1,locks and atomics,681196773,0.2,0.036,19.363,0.0
+kividb-1.2.2-r2,set-p1,parsing requests,1976025232,0.5,0.104,19.363,0.0
+kividb-1.2.2-r2,set-p1,building replies,240396412,0.1,0.013,19.363,0.0
+kividb-1.2.2-r2,set-p1,"command execution (lookup, read/write the value)",35247961118,9.6,1.856,19.363,0.0
+kividb-1.2.2-r2,set-p1,event loop and connection handling (user space),36827905140,10.0,1.939,19.363,0.0
+kividb-1.2.2-r2,set-p1,other user space,0,0.0,0.0,19.363,0.0
+kividb-1.2.2-r2,set-p16,"kernel: thread sleep/wake (futex, scheduler)",15143389281,4.5,0.149,3.304,0.0
+kividb-1.2.2-r2,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",159694118960,47.7,1.576,3.304,0.0
+kividb-1.2.2-r2,set-p16,memory allocation,4120755284,1.2,0.041,3.304,0.0
+kividb-1.2.2-r2,set-p16,locks and atomics,2619919758,0.8,0.026,3.304,0.0
+kividb-1.2.2-r2,set-p16,parsing requests,7019393748,2.1,0.069,3.304,0.0
+kividb-1.2.2-r2,set-p16,building replies,983702904,0.3,0.01,3.304,0.0
+kividb-1.2.2-r2,set-p16,"command execution (lookup, read/write the value)",119566705916,35.7,1.18,3.304,0.0
+kividb-1.2.2-r2,set-p16,event loop and connection handling (user space),25597068183,7.6,0.253,3.304,0.0
+kividb-1.2.2-r2,set-p16,other user space,0,0.0,0.0,3.304,0.0
+kividb-1.2.2-r3,get-p1,"kernel: thread sleep/wake (futex, scheduler)",10092440870,2.8,0.522,18.832,0.0
+kividb-1.2.2-r3,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",283250926311,77.8,14.649,18.832,0.0
+kividb-1.2.2-r3,get-p1,memory allocation,1038445755,0.3,0.054,18.832,0.0
+kividb-1.2.2-r3,get-p1,locks and atomics,3016157322,0.8,0.156,18.832,0.0
+kividb-1.2.2-r3,get-p1,parsing requests,2227930544,0.6,0.115,18.832,0.0
+kividb-1.2.2-r3,get-p1,building replies,734227790,0.2,0.038,18.832,0.0
+kividb-1.2.2-r3,get-p1,"command execution (lookup, read/write the value)",24707364075,6.8,1.278,18.832,0.0
+kividb-1.2.2-r3,get-p1,event loop and connection handling (user space),39074773929,10.7,2.021,18.832,0.0
+kividb-1.2.2-r3,get-p1,other user space,0,0.0,0.0,18.832,0.0
+kividb-1.2.2-r3,get-p16,"kernel: thread sleep/wake (futex, scheduler)",9062116897,2.7,0.077,2.869,0.0
+kividb-1.2.2-r3,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",176245361621,52.3,1.501,2.869,0.0
+kividb-1.2.2-r3,get-p16,memory allocation,4111240635,1.2,0.035,2.869,0.0
+kividb-1.2.2-r3,get-p16,locks and atomics,14036131348,4.2,0.12,2.869,0.0
+kividb-1.2.2-r3,get-p16,parsing requests,6407965801,1.9,0.055,2.869,0.0
+kividb-1.2.2-r3,get-p16,building replies,2630710860,0.8,0.022,2.869,0.0
+kividb-1.2.2-r3,get-p16,"command execution (lookup, read/write the value)",90756251074,26.9,0.773,2.869,0.0
+kividb-1.2.2-r3,get-p16,event loop and connection handling (user space),33621778591,10.0,0.286,2.869,0.0
+kividb-1.2.2-r3,get-p16,other user space,0,0.0,0.0,2.869,0.0
+kividb-1.2.2-r3,set-p1,"kernel: thread sleep/wake (futex, scheduler)",9048077249,2.4,0.443,18.362,0.0
+kividb-1.2.2-r3,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",289694835474,77.3,14.19,18.362,0.0
+kividb-1.2.2-r3,set-p1,memory allocation,941700908,0.3,0.046,18.362,0.0
+kividb-1.2.2-r3,set-p1,locks and atomics,730324811,0.2,0.036,18.362,0.0
+kividb-1.2.2-r3,set-p1,parsing requests,2085550919,0.6,0.102,18.362,0.0
+kividb-1.2.2-r3,set-p1,building replies,199310113,0.1,0.01,18.362,0.0
+kividb-1.2.2-r3,set-p1,"command execution (lookup, read/write the value)",35826089612,9.6,1.755,18.362,0.0
+kividb-1.2.2-r3,set-p1,event loop and connection handling (user space),36348096091,9.7,1.78,18.362,0.0
+kividb-1.2.2-r3,set-p1,other user space,0,0.0,0.0,18.362,0.0
+kividb-1.2.2-r3,set-p16,"kernel: thread sleep/wake (futex, scheduler)",14942098890,4.5,0.15,3.354,0.0
+kividb-1.2.2-r3,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",162857713358,48.6,1.63,3.354,0.0
+kividb-1.2.2-r3,set-p16,memory allocation,2929702542,0.9,0.029,3.354,0.0
+kividb-1.2.2-r3,set-p16,locks and atomics,2433826025,0.7,0.024,3.354,0.0
+kividb-1.2.2-r3,set-p16,parsing requests,7424388396,2.2,0.074,3.354,0.0
+kividb-1.2.2-r3,set-p16,building replies,1075116686,0.3,0.011,3.354,0.0
+kividb-1.2.2-r3,set-p16,"command execution (lookup, read/write the value)",118123503785,35.3,1.183,3.354,0.0
+kividb-1.2.2-r3,set-p16,event loop and connection handling (user space),25236078737,7.5,0.253,3.354,0.0
+kividb-1.2.2-r3,set-p16,other user space,0,0.0,0.0,3.354,0.0
+kividb-1.2.2-t16-r1,get-p1,"kernel: thread sleep/wake (futex, scheduler)",11180087096,2.7,0.546,20.017,0.0
+kividb-1.2.2-t16-r1,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",319815081451,78.1,15.625,20.017,0.0
+kividb-1.2.2-t16-r1,get-p1,memory allocation,1098754321,0.3,0.054,20.017,0.0
+kividb-1.2.2-t16-r1,get-p1,locks and atomics,3540076792,0.9,0.173,20.017,0.0
+kividb-1.2.2-t16-r1,get-p1,parsing requests,2402917429,0.6,0.117,20.017,0.0
+kividb-1.2.2-t16-r1,get-p1,building replies,789392483,0.2,0.039,20.017,0.0
+kividb-1.2.2-t16-r1,get-p1,"command execution (lookup, read/write the value)",26839091714,6.6,1.311,20.017,0.0
+kividb-1.2.2-t16-r1,get-p1,event loop and connection handling (user space),44048498113,10.8,2.152,20.017,0.0
+kividb-1.2.2-t16-r1,get-p1,other user space,0,0.0,0.0,20.017,0.0
+kividb-1.2.2-t16-r1,get-p16,"kernel: thread sleep/wake (futex, scheduler)",10310145379,2.9,0.088,3.028,0.0
+kividb-1.2.2-t16-r1,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",186775039201,52.8,1.6,3.028,0.0
+kividb-1.2.2-t16-r1,get-p16,memory allocation,3984332565,1.1,0.034,3.028,0.0
+kividb-1.2.2-t16-r1,get-p16,locks and atomics,14858185401,4.2,0.127,3.028,0.0
+kividb-1.2.2-t16-r1,get-p16,parsing requests,6271785461,1.8,0.054,3.028,0.0
+kividb-1.2.2-t16-r1,get-p16,building replies,2793316348,0.8,0.024,3.028,0.0
+kividb-1.2.2-t16-r1,get-p16,"command execution (lookup, read/write the value)",92039750627,26.0,0.789,3.028,0.0
+kividb-1.2.2-t16-r1,get-p16,event loop and connection handling (user space),36407565651,10.3,0.312,3.028,0.0
+kividb-1.2.2-t16-r1,get-p16,other user space,0,0.0,0.0,3.028,0.0
+kividb-1.2.2-t16-r1,set-p1,"kernel: thread sleep/wake (futex, scheduler)",12233580799,3.0,0.611,20.606,0.0
+kividb-1.2.2-t16-r1,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",314859851955,76.3,15.721,20.606,0.0
+kividb-1.2.2-t16-r1,set-p1,memory allocation,1062552244,0.3,0.053,20.606,0.0
+kividb-1.2.2-t16-r1,set-p1,locks and atomics,699148686,0.2,0.035,20.606,0.0
+kividb-1.2.2-t16-r1,set-p1,parsing requests,2389570913,0.6,0.119,20.606,0.0
+kividb-1.2.2-t16-r1,set-p1,building replies,307808157,0.1,0.015,20.606,0.0
+kividb-1.2.2-t16-r1,set-p1,"command execution (lookup, read/write the value)",38817981322,9.4,1.938,20.606,0.0
+kividb-1.2.2-t16-r1,set-p1,event loop and connection handling (user space),42335268577,10.3,2.114,20.606,0.0
+kividb-1.2.2-t16-r1,set-p1,other user space,0,0.0,0.0,20.606,0.0
+kividb-1.2.2-t16-r1,set-p16,"kernel: thread sleep/wake (futex, scheduler)",19468268608,5.3,0.187,3.519,0.0
+kividb-1.2.2-t16-r1,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",176398503074,48.1,1.693,3.519,0.0
+kividb-1.2.2-t16-r1,set-p16,memory allocation,3486552697,1.0,0.033,3.519,0.0
+kividb-1.2.2-t16-r1,set-p16,locks and atomics,3061581995,0.8,0.029,3.519,0.0
+kividb-1.2.2-t16-r1,set-p16,parsing requests,7779752996,2.1,0.075,3.519,0.0
+kividb-1.2.2-t16-r1,set-p16,building replies,1112521442,0.3,0.011,3.519,0.0
+kividb-1.2.2-t16-r1,set-p16,"command execution (lookup, read/write the value)",126398810156,34.5,1.213,3.519,0.0
+kividb-1.2.2-t16-r1,set-p16,event loop and connection handling (user space),28941253105,7.9,0.278,3.519,0.0
+kividb-1.2.2-t16-r1,set-p16,other user space,0,0.0,0.0,3.519,0.0
+kividb-1.2.2-t16-r2,get-p1,"kernel: thread sleep/wake (futex, scheduler)",11732302674,2.9,0.575,19.92,0.0
+kividb-1.2.2-t16-r2,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",315189537137,77.5,15.434,19.92,0.0
+kividb-1.2.2-t16-r2,get-p1,memory allocation,1156183757,0.3,0.057,19.92,0.0
+kividb-1.2.2-t16-r2,get-p1,locks and atomics,3364631669,0.8,0.165,19.92,0.0
+kividb-1.2.2-t16-r2,get-p1,parsing requests,2376781496,0.6,0.116,19.92,0.0
+kividb-1.2.2-t16-r2,get-p1,building replies,872632102,0.2,0.043,19.92,0.0
+kividb-1.2.2-t16-r2,get-p1,"command execution (lookup, read/write the value)",27885974340,6.9,1.366,19.92,0.0
+kividb-1.2.2-t16-r2,get-p1,event loop and connection handling (user space),44215764267,10.9,2.165,19.92,0.0
+kividb-1.2.2-t16-r2,get-p1,other user space,0,0.0,0.0,19.92,0.0
+kividb-1.2.2-t16-r2,get-p16,"kernel: thread sleep/wake (futex, scheduler)",11012763192,3.1,0.093,2.988,0.0
+kividb-1.2.2-t16-r2,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",184623050554,52.4,1.565,2.988,0.0
+kividb-1.2.2-t16-r2,get-p16,memory allocation,3964712242,1.1,0.034,2.988,0.0
+kividb-1.2.2-t16-r2,get-p16,locks and atomics,14489721370,4.1,0.123,2.988,0.0
+kividb-1.2.2-t16-r2,get-p16,parsing requests,6519387374,1.8,0.055,2.988,0.0
+kividb-1.2.2-t16-r2,get-p16,building replies,2326074632,0.7,0.02,2.988,0.0
+kividb-1.2.2-t16-r2,get-p16,"command execution (lookup, read/write the value)",92090659003,26.1,0.781,2.988,0.0
+kividb-1.2.2-t16-r2,get-p16,event loop and connection handling (user space),37414249715,10.6,0.317,2.988,0.0
+kividb-1.2.2-t16-r2,get-p16,other user space,0,0.0,0.0,2.988,0.0
+kividb-1.2.2-t16-r2,set-p1,"kernel: thread sleep/wake (futex, scheduler)",12430361037,3.1,0.661,21.303,0.0
+kividb-1.2.2-t16-r2,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",301057331339,75.2,16.016,21.303,0.0
+kividb-1.2.2-t16-r2,set-p1,memory allocation,985090097,0.2,0.052,21.303,0.0
+kividb-1.2.2-t16-r2,set-p1,locks and atomics,860216307,0.2,0.046,21.303,0.0
+kividb-1.2.2-t16-r2,set-p1,parsing requests,2392235512,0.6,0.127,21.303,0.0
+kividb-1.2.2-t16-r2,set-p1,building replies,205576253,0.1,0.011,21.303,0.0
+kividb-1.2.2-t16-r2,set-p1,"command execution (lookup, read/write the value)",38694364495,9.7,2.059,21.303,0.0
+kividb-1.2.2-t16-r2,set-p1,event loop and connection handling (user space),43807418018,10.9,2.331,21.303,0.0
+kividb-1.2.2-t16-r2,set-p1,other user space,0,0.0,0.0,21.303,0.0
+kividb-1.2.2-t16-r2,set-p16,"kernel: thread sleep/wake (futex, scheduler)",17849513635,4.9,0.17,3.493,0.0
+kividb-1.2.2-t16-r2,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",175656386851,47.9,1.673,3.493,0.0
+kividb-1.2.2-t16-r2,set-p16,memory allocation,3252961582,0.9,0.031,3.493,0.0
+kividb-1.2.2-t16-r2,set-p16,locks and atomics,2683775639,0.7,0.026,3.493,0.0
+kividb-1.2.2-t16-r2,set-p16,parsing requests,7784453455,2.1,0.074,3.493,0.0
+kividb-1.2.2-t16-r2,set-p16,building replies,1198340168,0.3,0.011,3.493,0.0
+kividb-1.2.2-t16-r2,set-p16,"command execution (lookup, read/write the value)",128755025929,35.1,1.226,3.493,0.0
+kividb-1.2.2-t16-r2,set-p16,event loop and connection handling (user space),29671228828,8.1,0.283,3.493,0.0
+kividb-1.2.2-t16-r2,set-p16,other user space,0,0.0,0.0,3.493,0.0
+kividb-1.2.2-t16-r3,get-p1,"kernel: thread sleep/wake (futex, scheduler)",13372945834,3.4,0.719,20.917,0.0
+kividb-1.2.2-t16-r3,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",296749370843,76.2,15.944,20.917,0.0
+kividb-1.2.2-t16-r3,get-p1,memory allocation,1047544993,0.3,0.056,20.917,0.0
+kividb-1.2.2-t16-r3,get-p1,locks and atomics,3523214352,0.9,0.189,20.917,0.0
+kividb-1.2.2-t16-r3,get-p1,parsing requests,2245848911,0.6,0.121,20.917,0.0
+kividb-1.2.2-t16-r3,get-p1,building replies,907431363,0.2,0.049,20.917,0.0
+kividb-1.2.2-t16-r3,get-p1,"command execution (lookup, read/write the value)",26058354026,6.7,1.4,20.917,0.0
+kividb-1.2.2-t16-r3,get-p1,event loop and connection handling (user space),45398100413,11.7,2.439,20.917,0.0
+kividb-1.2.2-t16-r3,get-p1,other user space,0,0.0,0.0,20.917,0.0
+kividb-1.2.2-t16-r3,get-p16,"kernel: thread sleep/wake (futex, scheduler)",10860987582,3.1,0.094,3.016,0.0
+kividb-1.2.2-t16-r3,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",183960149532,52.9,1.595,3.016,0.0
+kividb-1.2.2-t16-r3,get-p16,memory allocation,3758846221,1.1,0.033,3.016,0.0
+kividb-1.2.2-t16-r3,get-p16,locks and atomics,14688051954,4.2,0.127,3.016,0.0
+kividb-1.2.2-t16-r3,get-p16,parsing requests,6114460178,1.8,0.053,3.016,0.0
+kividb-1.2.2-t16-r3,get-p16,building replies,2628039267,0.8,0.023,3.016,0.0
+kividb-1.2.2-t16-r3,get-p16,"command execution (lookup, read/write the value)",89187281185,25.6,0.773,3.016,0.0
+kividb-1.2.2-t16-r3,get-p16,event loop and connection handling (user space),36675832319,10.5,0.318,3.016,0.0
+kividb-1.2.2-t16-r3,get-p16,other user space,0,0.0,0.0,3.016,0.0
+kividb-1.2.2-t16-r3,set-p1,"kernel: thread sleep/wake (futex, scheduler)",11767519140,2.8,0.579,20.501,0.0
+kividb-1.2.2-t16-r3,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",320518594051,76.9,15.768,20.501,0.0
+kividb-1.2.2-t16-r3,set-p1,memory allocation,1166426521,0.3,0.057,20.501,0.0
+kividb-1.2.2-t16-r3,set-p1,locks and atomics,735695990,0.2,0.036,20.501,0.0
+kividb-1.2.2-t16-r3,set-p1,parsing requests,2389137141,0.6,0.118,20.501,0.0
+kividb-1.2.2-t16-r3,set-p1,building replies,327220844,0.1,0.016,20.501,0.0
+kividb-1.2.2-t16-r3,set-p1,"command execution (lookup, read/write the value)",38566582087,9.3,1.897,20.501,0.0
+kividb-1.2.2-t16-r3,set-p1,event loop and connection handling (user space),41258998155,9.9,2.03,20.501,0.0
+kividb-1.2.2-t16-r3,set-p1,other user space,0,0.0,0.0,20.501,0.0
+kividb-1.2.2-t16-r3,set-p16,"kernel: thread sleep/wake (futex, scheduler)",17715437404,4.8,0.168,3.521,0.0
+kividb-1.2.2-t16-r3,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",178558150348,48.2,1.697,3.521,0.0
+kividb-1.2.2-t16-r3,set-p16,memory allocation,4181695531,1.1,0.04,3.521,0.0
+kividb-1.2.2-t16-r3,set-p16,locks and atomics,2795664581,0.8,0.027,3.521,0.0
+kividb-1.2.2-t16-r3,set-p16,parsing requests,7758088711,2.1,0.074,3.521,0.0
+kividb-1.2.2-t16-r3,set-p16,building replies,1481367926,0.4,0.014,3.521,0.0
+kividb-1.2.2-t16-r3,set-p16,"command execution (lookup, read/write the value)",129232961998,34.9,1.228,3.521,0.0
+kividb-1.2.2-t16-r3,set-p16,event loop and connection handling (user space),28706858123,7.7,0.273,3.521,0.0
+kividb-1.2.2-t16-r3,set-p16,other user space,0,0.0,0.0,3.521,0.0
+kividb-1.3.0-r1,get-p1,"kernel: thread sleep/wake (futex, scheduler)",11754226211,3.2,0.587,18.229,0.0
+kividb-1.3.0-r1,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",272937290866,74.8,13.636,18.229,0.0
+kividb-1.3.0-r1,get-p1,memory allocation,1090117309,0.3,0.054,18.229,0.0
+kividb-1.3.0-r1,get-p1,locks and atomics,2729626555,0.7,0.136,18.229,0.0
+kividb-1.3.0-r1,get-p1,parsing requests,1522481224,0.4,0.076,18.229,0.0
+kividb-1.3.0-r1,get-p1,building replies,1009406706,0.3,0.05,18.229,0.0
+kividb-1.3.0-r1,get-p1,"command execution (lookup, read/write the value)",27298223097,7.5,1.364,18.229,0.0
+kividb-1.3.0-r1,get-p1,event loop and connection handling (user space),46534411297,12.8,2.325,18.229,0.0
+kividb-1.3.0-r1,get-p1,other user space,0,0.0,0.0,18.229,0.0
+kividb-1.3.0-r1,get-p16,"kernel: thread sleep/wake (futex, scheduler)",9315281576,2.8,0.076,2.763,0.0
+kividb-1.3.0-r1,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",176164803010,52.0,1.437,2.763,0.0
+kividb-1.3.0-r1,get-p16,memory allocation,3653377904,1.1,0.03,2.763,0.0
+kividb-1.3.0-r1,get-p16,locks and atomics,14247967843,4.2,0.116,2.763,0.0
+kividb-1.3.0-r1,get-p16,parsing requests,6217954837,1.8,0.051,2.763,0.0
+kividb-1.3.0-r1,get-p16,building replies,2778948857,0.8,0.023,2.763,0.0
+kividb-1.3.0-r1,get-p16,"command execution (lookup, read/write the value)",89848402179,26.5,0.733,2.763,0.0
+kividb-1.3.0-r1,get-p16,event loop and connection handling (user space),36437179889,10.8,0.297,2.763,0.0
+kividb-1.3.0-r1,get-p16,other user space,0,0.0,0.0,2.763,0.0
+kividb-1.3.0-r1,set-p1,"kernel: thread sleep/wake (futex, scheduler)",10549471634,2.7,0.485,17.675,0.0
+kividb-1.3.0-r1,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",288668099703,75.0,13.259,17.675,0.0
+kividb-1.3.0-r1,set-p1,memory allocation,990611943,0.3,0.045,17.675,0.0
+kividb-1.3.0-r1,set-p1,locks and atomics,328658146,0.1,0.015,17.675,0.0
+kividb-1.3.0-r1,set-p1,parsing requests,2002887062,0.5,0.092,17.675,0.0
+kividb-1.3.0-r1,set-p1,building replies,300601209,0.1,0.014,17.675,0.0
+kividb-1.3.0-r1,set-p1,"command execution (lookup, read/write the value)",38536537224,10.0,1.77,17.675,0.0
+kividb-1.3.0-r1,set-p1,event loop and connection handling (user space),43445941806,11.3,1.995,17.675,0.0
+kividb-1.3.0-r1,set-p1,other user space,0,0.0,0.0,17.675,0.0
+kividb-1.3.0-r1,set-p16,"kernel: thread sleep/wake (futex, scheduler)",15197371535,4.4,0.141,3.172,0.0
+kividb-1.3.0-r1,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",162482513886,47.6,1.508,3.172,0.0
+kividb-1.3.0-r1,set-p16,memory allocation,2841203097,0.8,0.026,3.172,0.0
+kividb-1.3.0-r1,set-p16,locks and atomics,2073205264,0.6,0.019,3.172,0.0
+kividb-1.3.0-r1,set-p16,parsing requests,7191170133,2.1,0.067,3.172,0.0
+kividb-1.3.0-r1,set-p16,building replies,1041755797,0.3,0.01,3.172,0.0
+kividb-1.3.0-r1,set-p16,"command execution (lookup, read/write the value)",122134612967,35.7,1.134,3.172,0.0
+kividb-1.3.0-r1,set-p16,event loop and connection handling (user space),28713046862,8.4,0.267,3.172,0.0
+kividb-1.3.0-r1,set-p16,other user space,0,0.0,0.0,3.172,0.0
+kividb-1.3.0-r2,get-p1,"kernel: thread sleep/wake (futex, scheduler)",10581117228,2.8,0.486,17.233,0.0
+kividb-1.3.0-r2,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",284035894616,75.7,13.053,17.233,0.0
+kividb-1.3.0-r2,get-p1,memory allocation,1201921463,0.3,0.055,17.233,0.0
+kividb-1.3.0-r2,get-p1,locks and atomics,3330067497,0.9,0.153,17.233,0.0
+kividb-1.3.0-r2,get-p1,parsing requests,1568894691,0.4,0.072,17.233,0.0
+kividb-1.3.0-r2,get-p1,building replies,868581188,0.2,0.04,17.233,0.0
+kividb-1.3.0-r2,get-p1,"command execution (lookup, read/write the value)",27258933252,7.3,1.253,17.233,0.0
+kividb-1.3.0-r2,get-p1,event loop and connection handling (user space),46160777024,12.3,2.121,17.233,0.0
+kividb-1.3.0-r2,get-p1,other user space,0,0.0,0.0,17.233,0.0
+kividb-1.3.0-r2,get-p16,"kernel: thread sleep/wake (futex, scheduler)",9078755803,2.7,0.073,2.716,0.0
+kividb-1.3.0-r2,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",172782716430,51.2,1.391,2.716,0.0
+kividb-1.3.0-r2,get-p16,memory allocation,3685595175,1.1,0.03,2.716,0.0
+kividb-1.3.0-r2,get-p16,locks and atomics,14531476110,4.3,0.117,2.716,0.0
+kividb-1.3.0-r2,get-p16,parsing requests,6590783233,2.0,0.053,2.716,0.0
+kividb-1.3.0-r2,get-p16,building replies,2904050234,0.9,0.023,2.716,0.0
+kividb-1.3.0-r2,get-p16,"command execution (lookup, read/write the value)",91998154153,27.3,0.741,2.716,0.0
+kividb-1.3.0-r2,get-p16,event loop and connection handling (user space),35837962547,10.6,0.288,2.716,0.0
+kividb-1.3.0-r2,get-p16,other user space,0,0.0,0.0,2.716,0.0
+kividb-1.3.0-r2,set-p1,"kernel: thread sleep/wake (futex, scheduler)",10440741686,2.8,0.484,17.571,0.0
+kividb-1.3.0-r2,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",281132431032,74.2,13.034,17.571,0.0
+kividb-1.3.0-r2,set-p1,memory allocation,1082827468,0.3,0.05,17.571,0.0
+kividb-1.3.0-r2,set-p1,locks and atomics,438920931,0.1,0.02,17.571,0.0
+kividb-1.3.0-r2,set-p1,parsing requests,2050866080,0.5,0.095,17.571,0.0
+kividb-1.3.0-r2,set-p1,building replies,340631350,0.1,0.016,17.571,0.0
+kividb-1.3.0-r2,set-p1,"command execution (lookup, read/write the value)",38865409670,10.3,1.802,17.571,0.0
+kividb-1.3.0-r2,set-p1,event loop and connection handling (user space),44652408935,11.8,2.07,17.571,0.0
+kividb-1.3.0-r2,set-p1,other user space,0,0.0,0.0,17.571,0.0
+kividb-1.3.0-r2,set-p16,"kernel: thread sleep/wake (futex, scheduler)",16214021336,4.7,0.15,3.155,0.0
+kividb-1.3.0-r2,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",161309812216,47.2,1.489,3.155,0.0
+kividb-1.3.0-r2,set-p16,memory allocation,4058231087,1.2,0.037,3.155,0.0
+kividb-1.3.0-r2,set-p16,locks and atomics,2079669692,0.6,0.019,3.155,0.0
+kividb-1.3.0-r2,set-p16,parsing requests,7432319276,2.2,0.069,3.155,0.0
+kividb-1.3.0-r2,set-p16,building replies,796933786,0.2,0.007,3.155,0.0
+kividb-1.3.0-r2,set-p16,"command execution (lookup, read/write the value)",121774530792,35.6,1.124,3.155,0.0
+kividb-1.3.0-r2,set-p16,event loop and connection handling (user space),28173438060,8.2,0.26,3.155,0.0
+kividb-1.3.0-r2,set-p16,other user space,0,0.0,0.0,3.155,0.0
+kividb-1.3.0-r3,get-p1,"kernel: thread sleep/wake (futex, scheduler)",11316678801,3.1,0.557,17.982,0.0
+kividb-1.3.0-r3,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",272548014352,74.6,13.417,17.982,0.0
+kividb-1.3.0-r3,get-p1,memory allocation,998663351,0.3,0.049,17.982,0.0
+kividb-1.3.0-r3,get-p1,locks and atomics,3247895961,0.9,0.16,17.982,0.0
+kividb-1.3.0-r3,get-p1,parsing requests,1676129078,0.5,0.083,17.982,0.0
+kividb-1.3.0-r3,get-p1,building replies,1036233110,0.3,0.051,17.982,0.0
+kividb-1.3.0-r3,get-p1,"command execution (lookup, read/write the value)",27185704607,7.4,1.338,17.982,0.0
+kividb-1.3.0-r3,get-p1,event loop and connection handling (user space),47266791229,12.9,2.327,17.982,0.0
+kividb-1.3.0-r3,get-p1,other user space,0,0.0,0.0,17.982,0.0
+kividb-1.3.0-r3,get-p16,"kernel: thread sleep/wake (futex, scheduler)",9195163089,2.7,0.073,2.726,0.0
+kividb-1.3.0-r3,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",175911965366,51.4,1.401,2.726,0.0
+kividb-1.3.0-r3,get-p16,memory allocation,3722898833,1.1,0.03,2.726,0.0
+kividb-1.3.0-r3,get-p16,locks and atomics,14701936311,4.3,0.117,2.726,0.0
+kividb-1.3.0-r3,get-p16,parsing requests,6451287852,1.9,0.051,2.726,0.0
+kividb-1.3.0-r3,get-p16,building replies,2762559121,0.8,0.022,2.726,0.0
+kividb-1.3.0-r3,get-p16,"command execution (lookup, read/write the value)",93148678258,27.2,0.742,2.726,0.0
+kividb-1.3.0-r3,get-p16,event loop and connection handling (user space),36410223174,10.6,0.29,2.726,0.0
+kividb-1.3.0-r3,get-p16,other user space,0,0.0,0.0,2.726,0.0
+kividb-1.3.0-r3,set-p1,"kernel: thread sleep/wake (futex, scheduler)",10976234432,2.9,0.535,18.368,0.0
+kividb-1.3.0-r3,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",279353200803,74.2,13.626,18.368,0.0
+kividb-1.3.0-r3,set-p1,memory allocation,829678618,0.2,0.04,18.368,0.0
+kividb-1.3.0-r3,set-p1,locks and atomics,343157252,0.1,0.017,18.368,0.0
+kividb-1.3.0-r3,set-p1,parsing requests,2245917852,0.6,0.11,18.368,0.0
+kividb-1.3.0-r3,set-p1,building replies,230022112,0.1,0.011,18.368,0.0
+kividb-1.3.0-r3,set-p1,"command execution (lookup, read/write the value)",38197363967,10.1,1.863,18.368,0.0
+kividb-1.3.0-r3,set-p1,event loop and connection handling (user space),44393804803,11.8,2.165,18.368,0.0
+kividb-1.3.0-r3,set-p1,other user space,0,0.0,0.0,18.368,0.0
+kividb-1.3.0-r3,set-p16,"kernel: thread sleep/wake (futex, scheduler)",15295688745,4.5,0.14,3.142,0.0
+kividb-1.3.0-r3,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",162428812965,47.5,1.491,3.142,0.0
+kividb-1.3.0-r3,set-p16,memory allocation,2808882663,0.8,0.026,3.142,0.0
+kividb-1.3.0-r3,set-p16,locks and atomics,1896163063,0.6,0.017,3.142,0.0
+kividb-1.3.0-r3,set-p16,parsing requests,7476523036,2.2,0.069,3.142,0.0
+kividb-1.3.0-r3,set-p16,building replies,1164811860,0.3,0.011,3.142,0.0
+kividb-1.3.0-r3,set-p16,"command execution (lookup, read/write the value)",122723888453,35.9,1.127,3.142,0.0
+kividb-1.3.0-r3,set-p16,event loop and connection handling (user space),28460084005,8.3,0.261,3.142,0.0
+kividb-1.3.0-r3,set-p16,other user space,0,0.0,0.0,3.142,0.0
+kividb-1.3.0-t16-r1,get-p1,"kernel: thread sleep/wake (futex, scheduler)",13545420358,3.3,0.639,19.495,0.0
+kividb-1.3.0-t16-r1,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",310789394116,75.2,14.667,19.495,0.0
+kividb-1.3.0-t16-r1,get-p1,memory allocation,1233477364,0.3,0.058,19.495,0.0
+kividb-1.3.0-t16-r1,get-p1,locks and atomics,3359492336,0.8,0.159,19.495,0.0
+kividb-1.3.0-t16-r1,get-p1,parsing requests,1900276606,0.5,0.09,19.495,0.0
+kividb-1.3.0-t16-r1,get-p1,building replies,1029037161,0.2,0.049,19.495,0.0
+kividb-1.3.0-t16-r1,get-p1,"command execution (lookup, read/write the value)",28992407729,7.0,1.368,19.495,0.0
+kividb-1.3.0-t16-r1,get-p1,event loop and connection handling (user space),52240447841,12.6,2.465,19.495,0.0
+kividb-1.3.0-t16-r1,get-p1,other user space,0,0.0,0.0,19.495,0.0
+kividb-1.3.0-t16-r1,get-p16,"kernel: thread sleep/wake (futex, scheduler)",10298617514,3.0,0.085,2.871,0.0
+kividb-1.3.0-t16-r1,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",178649937566,51.4,1.477,2.871,0.0
+kividb-1.3.0-t16-r1,get-p16,memory allocation,3909210681,1.1,0.032,2.871,0.0
+kividb-1.3.0-t16-r1,get-p16,locks and atomics,14344755150,4.1,0.119,2.871,0.0
+kividb-1.3.0-t16-r1,get-p16,parsing requests,6552087932,1.9,0.054,2.871,0.0
+kividb-1.3.0-t16-r1,get-p16,building replies,2910546939,0.8,0.024,2.871,0.0
+kividb-1.3.0-t16-r1,get-p16,"command execution (lookup, read/write the value)",90753646989,26.1,0.75,2.871,0.0
+kividb-1.3.0-t16-r1,get-p16,event loop and connection handling (user space),39847934125,11.5,0.329,2.871,0.0
+kividb-1.3.0-t16-r1,get-p16,other user space,0,0.0,0.0,2.871,0.0
+kividb-1.3.0-t16-r1,set-p1,"kernel: thread sleep/wake (futex, scheduler)",12585354259,3.0,0.587,19.39,0.0
+kividb-1.3.0-t16-r1,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",307143692983,73.9,14.331,19.39,0.0
+kividb-1.3.0-t16-r1,set-p1,memory allocation,1429804359,0.3,0.067,19.39,0.0
+kividb-1.3.0-t16-r1,set-p1,locks and atomics,380648925,0.1,0.018,19.39,0.0
+kividb-1.3.0-t16-r1,set-p1,parsing requests,2050835844,0.5,0.096,19.39,0.0
+kividb-1.3.0-t16-r1,set-p1,building replies,369033063,0.1,0.017,19.39,0.0
+kividb-1.3.0-t16-r1,set-p1,"command execution (lookup, read/write the value)",40661374582,9.8,1.897,19.39,0.0
+kividb-1.3.0-t16-r1,set-p1,event loop and connection handling (user space),50951204319,12.3,2.377,19.39,0.0
+kividb-1.3.0-t16-r1,set-p1,other user space,0,0.0,0.0,19.39,0.0
+kividb-1.3.0-t16-r1,set-p16,"kernel: thread sleep/wake (futex, scheduler)",18011752364,4.8,0.159,3.347,0.0
+kividb-1.3.0-t16-r1,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",183904072651,48.6,1.628,3.347,0.0
+kividb-1.3.0-t16-r1,set-p16,memory allocation,4613659878,1.2,0.041,3.347,0.0
+kividb-1.3.0-t16-r1,set-p16,locks and atomics,2544518575,0.7,0.023,3.347,0.0
+kividb-1.3.0-t16-r1,set-p16,parsing requests,7753815814,2.1,0.069,3.347,0.0
+kividb-1.3.0-t16-r1,set-p16,building replies,851486972,0.2,0.008,3.347,0.0
+kividb-1.3.0-t16-r1,set-p16,"command execution (lookup, read/write the value)",128195010306,33.9,1.135,3.347,0.0
+kividb-1.3.0-t16-r1,set-p16,event loop and connection handling (user space),32247450025,8.5,0.285,3.347,0.0
+kividb-1.3.0-t16-r1,set-p16,other user space,0,0.0,0.0,3.347,0.0
+kividb-1.3.0-t16-r2,get-p1,"kernel: thread sleep/wake (futex, scheduler)",14282629410,3.6,0.707,19.448,0.0
+kividb-1.3.0-t16-r2,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",290660869539,73.9,14.381,19.448,0.0
+kividb-1.3.0-t16-r2,get-p1,memory allocation,1243161447,0.3,0.062,19.448,0.0
+kividb-1.3.0-t16-r2,get-p1,locks and atomics,3255130383,0.8,0.161,19.448,0.0
+kividb-1.3.0-t16-r2,get-p1,parsing requests,1863456423,0.5,0.092,19.448,0.0
+kividb-1.3.0-t16-r2,get-p1,building replies,1030989492,0.3,0.051,19.448,0.0
+kividb-1.3.0-t16-r2,get-p1,"command execution (lookup, read/write the value)",27967745924,7.1,1.384,19.448,0.0
+kividb-1.3.0-t16-r2,get-p1,event loop and connection handling (user space),52781818308,13.4,2.611,19.448,0.0
+kividb-1.3.0-t16-r2,get-p1,other user space,0,0.0,0.0,19.448,0.0
+kividb-1.3.0-t16-r2,get-p16,"kernel: thread sleep/wake (futex, scheduler)",10129717666,2.8,0.082,2.876,0.0
+kividb-1.3.0-t16-r2,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",185605033344,52.1,1.499,2.876,0.0
+kividb-1.3.0-t16-r2,get-p16,memory allocation,3951568471,1.1,0.032,2.876,0.0
+kividb-1.3.0-t16-r2,get-p16,locks and atomics,15194339916,4.3,0.123,2.876,0.0
+kividb-1.3.0-t16-r2,get-p16,parsing requests,6606749074,1.9,0.053,2.876,0.0
+kividb-1.3.0-t16-r2,get-p16,building replies,2598257273,0.7,0.021,2.876,0.0
+kividb-1.3.0-t16-r2,get-p16,"command execution (lookup, read/write the value)",92791473159,26.1,0.749,2.876,0.0
+kividb-1.3.0-t16-r2,get-p16,event loop and connection handling (user space),39227019878,11.0,0.317,2.876,0.0
+kividb-1.3.0-t16-r2,get-p16,other user space,0,0.0,0.0,2.876,0.0
+kividb-1.3.0-t16-r2,set-p1,"kernel: thread sleep/wake (futex, scheduler)",14016698498,3.4,0.655,19.403,0.0
+kividb-1.3.0-t16-r2,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",305299798766,73.5,14.257,19.403,0.0
+kividb-1.3.0-t16-r2,set-p1,memory allocation,1085774010,0.3,0.051,19.403,0.0
+kividb-1.3.0-t16-r2,set-p1,locks and atomics,389853232,0.1,0.018,19.403,0.0
+kividb-1.3.0-t16-r2,set-p1,parsing requests,2197562870,0.5,0.103,19.403,0.0
+kividb-1.3.0-t16-r2,set-p1,building replies,364075084,0.1,0.017,19.403,0.0
+kividb-1.3.0-t16-r2,set-p1,"command execution (lookup, read/write the value)",41161234600,9.9,1.922,19.403,0.0
+kividb-1.3.0-t16-r2,set-p1,event loop and connection handling (user space),50988943018,12.3,2.381,19.403,0.0
+kividb-1.3.0-t16-r2,set-p1,other user space,0,0.0,0.0,19.403,0.0
+kividb-1.3.0-t16-r2,set-p16,"kernel: thread sleep/wake (futex, scheduler)",19400060248,5.2,0.171,3.326,0.0
+kividb-1.3.0-t16-r2,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",182520718300,48.5,1.613,3.326,0.0
+kividb-1.3.0-t16-r2,set-p16,memory allocation,3061425647,0.8,0.027,3.326,0.0
+kividb-1.3.0-t16-r2,set-p16,locks and atomics,2345113847,0.6,0.021,3.326,0.0
+kividb-1.3.0-t16-r2,set-p16,parsing requests,7907864439,2.1,0.07,3.326,0.0
+kividb-1.3.0-t16-r2,set-p16,building replies,1113251596,0.3,0.01,3.326,0.0
+kividb-1.3.0-t16-r2,set-p16,"command execution (lookup, read/write the value)",126950737692,33.7,1.122,3.326,0.0
+kividb-1.3.0-t16-r2,set-p16,event loop and connection handling (user space),33025413854,8.8,0.292,3.326,0.0
+kividb-1.3.0-t16-r2,set-p16,other user space,0,0.0,0.0,3.326,0.0
+kividb-1.3.0-t16-r3,get-p1,"kernel: thread sleep/wake (futex, scheduler)",14574900770,3.7,0.75,20.143,0.0
+kividb-1.3.0-t16-r3,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",288706061664,73.7,14.848,20.143,0.0
+kividb-1.3.0-t16-r3,get-p1,memory allocation,1166205726,0.3,0.06,20.143,0.0
+kividb-1.3.0-t16-r3,get-p1,locks and atomics,3174652886,0.8,0.163,20.143,0.0
+kividb-1.3.0-t16-r3,get-p1,parsing requests,1895944248,0.5,0.098,20.143,0.0
+kividb-1.3.0-t16-r3,get-p1,building replies,914297015,0.2,0.047,20.143,0.0
+kividb-1.3.0-t16-r3,get-p1,"command execution (lookup, read/write the value)",28133607611,7.2,1.447,20.143,0.0
+kividb-1.3.0-t16-r3,get-p1,event loop and connection handling (user space),53105094807,13.6,2.731,20.143,0.0
+kividb-1.3.0-t16-r3,get-p1,other user space,0,0.0,0.0,20.143,0.0
+kividb-1.3.0-t16-r3,get-p16,"kernel: thread sleep/wake (futex, scheduler)",10240418493,2.9,0.083,2.903,0.0
+kividb-1.3.0-t16-r3,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",185521522982,52.0,1.51,2.903,0.0
+kividb-1.3.0-t16-r3,get-p16,memory allocation,4336946869,1.2,0.035,2.903,0.0
+kividb-1.3.0-t16-r3,get-p16,locks and atomics,15203682468,4.3,0.124,2.903,0.0
+kividb-1.3.0-t16-r3,get-p16,parsing requests,6654706407,1.9,0.054,2.903,0.0
+kividb-1.3.0-t16-r3,get-p16,building replies,2619513009,0.7,0.021,2.903,0.0
+kividb-1.3.0-t16-r3,get-p16,"command execution (lookup, read/write the value)",92998247489,26.1,0.757,2.903,0.0
+kividb-1.3.0-t16-r3,get-p16,event loop and connection handling (user space),38997843998,10.9,0.317,2.903,0.0
+kividb-1.3.0-t16-r3,get-p16,other user space,0,0.0,0.0,2.903,0.0
+kividb-1.3.0-t16-r3,set-p1,"kernel: thread sleep/wake (futex, scheduler)",14169237138,3.5,0.709,20.298,0.0
+kividb-1.3.0-t16-r3,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",296357902632,73.0,14.821,20.298,0.0
+kividb-1.3.0-t16-r3,set-p1,memory allocation,1208097408,0.3,0.06,20.298,0.0
+kividb-1.3.0-t16-r3,set-p1,locks and atomics,363387046,0.1,0.018,20.298,0.0
+kividb-1.3.0-t16-r3,set-p1,parsing requests,2362878174,0.6,0.118,20.298,0.0
+kividb-1.3.0-t16-r3,set-p1,building replies,445011638,0.1,0.022,20.298,0.0
+kividb-1.3.0-t16-r3,set-p1,"command execution (lookup, read/write the value)",40006692962,9.9,2.001,20.298,0.0
+kividb-1.3.0-t16-r3,set-p1,event loop and connection handling (user space),50957277160,12.6,2.548,20.298,0.0
+kividb-1.3.0-t16-r3,set-p1,other user space,0,0.0,0.0,20.298,0.0
+kividb-1.3.0-t16-r3,set-p16,"kernel: thread sleep/wake (futex, scheduler)",19266566477,5.1,0.171,3.325,0.0
+kividb-1.3.0-t16-r3,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",182330539396,48.6,1.615,3.325,0.0
+kividb-1.3.0-t16-r3,set-p16,memory allocation,3546738210,0.9,0.031,3.325,0.0
+kividb-1.3.0-t16-r3,set-p16,locks and atomics,2526078921,0.7,0.022,3.325,0.0
+kividb-1.3.0-t16-r3,set-p16,parsing requests,7692789233,2.0,0.068,3.325,0.0
+kividb-1.3.0-t16-r3,set-p16,building replies,1372108755,0.4,0.012,3.325,0.0
+kividb-1.3.0-t16-r3,set-p16,"command execution (lookup, read/write the value)",126283196568,33.6,1.118,3.325,0.0
+kividb-1.3.0-t16-r3,set-p16,event loop and connection handling (user space),32440079867,8.6,0.287,3.325,0.0
+kividb-1.3.0-t16-r3,set-p16,other user space,0,0.0,0.0,3.325,0.0
+redis-r1,get-p1,"kernel: thread sleep/wake (futex, scheduler)",15191814453,7.1,1.16,16.428,0.0
+redis-r1,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",150149860467,69.8,11.465,16.428,0.0
+redis-r1,get-p1,memory allocation,1765301376,0.8,0.135,16.428,0.0
+redis-r1,get-p1,locks and atomics,540532917,0.3,0.041,16.428,0.0
+redis-r1,get-p1,parsing requests,2641870026,1.2,0.202,16.428,0.0
+redis-r1,get-p1,building replies,1169732474,0.5,0.089,16.428,0.0
+redis-r1,get-p1,"command execution (lookup, read/write the value)",9525704624,4.4,0.727,16.428,0.0
+redis-r1,get-p1,event loop and connection handling (user space),34162108837,15.9,2.608,16.428,0.0
+redis-r1,get-p1,other user space,4761998,0.0,0.0,16.428,0.0
+redis-r1,get-p16,"kernel: thread sleep/wake (futex, scheduler)",37454948421,17.1,0.91,5.314,0.0
+redis-r1,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",88827760064,40.6,2.158,5.314,0.0
+redis-r1,get-p16,memory allocation,4160905806,1.9,0.101,5.314,0.0
+redis-r1,get-p16,locks and atomics,3021334613,1.4,0.073,5.314,0.0
+redis-r1,get-p16,parsing requests,4650947775,2.1,0.113,5.314,0.0
+redis-r1,get-p16,building replies,2460657850,1.1,0.06,5.314,0.0
+redis-r1,get-p16,"command execution (lookup, read/write the value)",20384744907,9.3,0.495,5.314,0.0
+redis-r1,get-p16,event loop and connection handling (user space),57739888619,26.4,1.403,5.314,0.0
+redis-r1,get-p16,other user space,0,0.0,0.0,5.314,0.0
+redis-r1,set-p1,"kernel: thread sleep/wake (futex, scheduler)",16372510205,7.5,1.175,15.669,0.0
+redis-r1,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",151552282319,69.4,10.874,15.669,0.0
+redis-r1,set-p1,memory allocation,2378258975,1.1,0.171,15.669,0.0
+redis-r1,set-p1,locks and atomics,967362668,0.4,0.069,15.669,0.0
+redis-r1,set-p1,parsing requests,3049333189,1.4,0.219,15.669,0.0
+redis-r1,set-p1,building replies,909096979,0.4,0.065,15.669,0.0
+redis-r1,set-p1,"command execution (lookup, read/write the value)",16147694526,7.4,1.159,15.669,0.0
+redis-r1,set-p1,event loop and connection handling (user space),27002870174,12.4,1.937,15.669,0.0
+redis-r1,set-p1,other user space,0,0.0,0.0,15.669,0.0
+redis-r1,set-p16,"kernel: thread sleep/wake (futex, scheduler)",3534250332,3.8,0.11,2.889,0.0
+redis-r1,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",36230499853,39.1,1.129,2.889,0.0
+redis-r1,set-p16,memory allocation,4269163775,4.6,0.133,2.889,0.0
+redis-r1,set-p16,locks and atomics,413359515,0.4,0.013,2.889,0.0
+redis-r1,set-p16,parsing requests,4773732712,5.1,0.149,2.889,0.0
+redis-r1,set-p16,building replies,443599160,0.5,0.014,2.889,0.0
+redis-r1,set-p16,"command execution (lookup, read/write the value)",28642524967,30.9,0.892,2.889,0.0
+redis-r1,set-p16,event loop and connection handling (user space),14414999769,15.5,0.449,2.889,0.0
+redis-r1,set-p16,other user space,0,0.0,0.0,2.889,0.0
+redis-r2,get-p1,"kernel: thread sleep/wake (futex, scheduler)",15701049695,7.3,1.176,16.17,0.0
+redis-r2,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",151015297228,69.9,11.307,16.17,0.0
+redis-r2,get-p1,memory allocation,1414399168,0.7,0.106,16.17,0.0
+redis-r2,get-p1,locks and atomics,571942079,0.3,0.043,16.17,0.0
+redis-r2,get-p1,parsing requests,2549044392,1.2,0.191,16.17,0.0
+redis-r2,get-p1,building replies,1125724305,0.5,0.084,16.17,0.0
+redis-r2,get-p1,"command execution (lookup, read/write the value)",9047482376,4.2,0.677,16.17,0.0
+redis-r2,get-p1,event loop and connection handling (user space),34546857712,16.0,2.587,16.17,0.0
+redis-r2,get-p1,other user space,0,0.0,0.0,16.17,0.0
+redis-r2,get-p16,"kernel: thread sleep/wake (futex, scheduler)",35309489388,16.9,0.879,5.2,0.0
+redis-r2,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",86657708736,41.5,2.157,5.2,0.0
+redis-r2,get-p16,memory allocation,3815954429,1.8,0.095,5.2,0.0
+redis-r2,get-p16,locks and atomics,2952297036,1.4,0.073,5.2,0.0
+redis-r2,get-p16,parsing requests,4470700230,2.1,0.111,5.2,0.0
+redis-r2,get-p16,building replies,2399542286,1.1,0.06,5.2,0.0
+redis-r2,get-p16,"command execution (lookup, read/write the value)",19910873173,9.5,0.496,5.2,0.0
+redis-r2,get-p16,event loop and connection handling (user space),53400998524,25.6,1.329,5.2,0.0
+redis-r2,get-p16,other user space,0,0.0,0.0,5.2,0.0
+redis-r2,set-p1,"kernel: thread sleep/wake (futex, scheduler)",16758481373,7.7,1.178,15.308,0.0
+redis-r2,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",151819679372,69.7,10.674,15.308,0.0
+redis-r2,set-p1,memory allocation,2069500759,1.0,0.146,15.308,0.0
+redis-r2,set-p1,locks and atomics,580156756,0.3,0.041,15.308,0.0
+redis-r2,set-p1,parsing requests,2830756725,1.3,0.199,15.308,0.0
+redis-r2,set-p1,building replies,112857284,0.1,0.008,15.308,0.0
+redis-r2,set-p1,"command execution (lookup, read/write the value)",16420923063,7.5,1.155,15.308,0.0
+redis-r2,set-p1,event loop and connection handling (user space),27132046760,12.5,1.908,15.308,0.0
+redis-r2,set-p1,other user space,5607595,0.0,0.0,15.308,0.0
+redis-r2,set-p16,"kernel: thread sleep/wake (futex, scheduler)",3206007220,3.5,0.094,2.71,0.0
+redis-r2,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",37149564297,40.3,1.093,2.71,0.0
+redis-r2,set-p16,memory allocation,4728607543,5.1,0.139,2.71,0.0
+redis-r2,set-p16,locks and atomics,278773135,0.3,0.008,2.71,0.0
+redis-r2,set-p16,parsing requests,4689230781,5.1,0.138,2.71,0.0
+redis-r2,set-p16,building replies,522229966,0.6,0.015,2.71,0.0
+redis-r2,set-p16,"command execution (lookup, read/write the value)",28021451229,30.4,0.824,2.71,0.0
+redis-r2,set-p16,event loop and connection handling (user space),13544332506,14.7,0.398,2.71,0.0
+redis-r2,set-p16,other user space,0,0.0,0.0,2.71,0.0
+redis-r3,get-p1,"kernel: thread sleep/wake (futex, scheduler)",16153095297,7.5,1.219,16.335,0.0
+redis-r3,get-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",150850951128,69.7,11.387,16.335,0.0
+redis-r3,get-p1,memory allocation,1586393487,0.7,0.12,16.335,0.0
+redis-r3,get-p1,locks and atomics,517594541,0.2,0.039,16.335,0.0
+redis-r3,get-p1,parsing requests,2269635439,1.0,0.171,16.335,0.0
+redis-r3,get-p1,building replies,1082773390,0.5,0.082,16.335,0.0
+redis-r3,get-p1,"command execution (lookup, read/write the value)",9687123177,4.5,0.731,16.335,0.0
+redis-r3,get-p1,event loop and connection handling (user space),34249096321,15.8,2.585,16.335,0.0
+redis-r3,get-p1,other user space,0,0.0,0.0,16.335,0.0
+redis-r3,get-p16,"kernel: thread sleep/wake (futex, scheduler)",29601510814,14.9,0.745,4.984,0.0
+redis-r3,get-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",82661460297,41.7,2.08,4.984,0.0
+redis-r3,get-p16,memory allocation,3951066218,2.0,0.099,4.984,0.0
+redis-r3,get-p16,locks and atomics,3128552140,1.6,0.079,4.984,0.0
+redis-r3,get-p16,parsing requests,4619904199,2.3,0.116,4.984,0.0
+redis-r3,get-p16,building replies,2612236527,1.3,0.066,4.984,0.0
+redis-r3,get-p16,"command execution (lookup, read/write the value)",19482426223,9.8,0.49,4.984,0.0
+redis-r3,get-p16,event loop and connection handling (user space),52018747335,26.3,1.309,4.984,0.0
+redis-r3,get-p16,other user space,0,0.0,0.0,4.984,0.0
+redis-r3,set-p1,"kernel: thread sleep/wake (futex, scheduler)",16835770465,7.7,1.193,15.472,0.0
+redis-r3,set-p1,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",152513041099,69.8,10.807,15.472,0.0
+redis-r3,set-p1,memory allocation,2435317751,1.1,0.173,15.472,0.0
+redis-r3,set-p1,locks and atomics,540742289,0.2,0.038,15.472,0.0
+redis-r3,set-p1,parsing requests,2853588075,1.3,0.202,15.472,0.0
+redis-r3,set-p1,building replies,211601133,0.1,0.015,15.472,0.0
+redis-r3,set-p1,"command execution (lookup, read/write the value)",15969495089,7.3,1.132,15.472,0.0
+redis-r3,set-p1,event loop and connection handling (user space),26984369476,12.4,1.912,15.472,0.0
+redis-r3,set-p1,other user space,0,0.0,0.0,15.472,0.0
+redis-r3,set-p16,"kernel: thread sleep/wake (futex, scheduler)",7807998751,7.0,0.204,2.897,0.0
+redis-r3,set-p16,"kernel: network I/O (syscalls, io_uring, TCP, softirq)",43731270790,39.4,1.141,2.897,0.0
+redis-r3,set-p16,memory allocation,4855548015,4.4,0.127,2.897,0.0
+redis-r3,set-p16,locks and atomics,950541563,0.9,0.025,2.897,0.0
+redis-r3,set-p16,parsing requests,5646336151,5.1,0.147,2.897,0.0
+redis-r3,set-p16,building replies,607150464,0.5,0.016,2.897,0.0
+redis-r3,set-p16,"command execution (lookup, read/write the value)",29756335089,26.8,0.776,2.897,0.0
+redis-r3,set-p16,event loop and connection handling (user space),17670759463,15.9,0.461,2.897,0.0
+redis-r3,set-p16,other user space,0,0.0,0.0,2.897,0.0

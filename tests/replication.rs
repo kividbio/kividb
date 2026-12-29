@@ -454,6 +454,60 @@ fn test_replconf_accepted() {
     assert!(c.cmds(&["REPLCONF", "ACK", "0"]).is_ok());
 }
 
+/// `REPLCONF ip-address` takes an address shorter than 256 bytes, as Redis
+/// does, and refuses a longer one with Redis's error.
+#[test]
+fn replconf_ip_address_is_refused_from_256_bytes() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    assert!(
+        c.cmds(&["REPLCONF", "ip-address", &"a".repeat(255)])
+            .is_ok()
+    );
+    assert_eq!(
+        c.cmds(&["REPLCONF", "ip-address", &"a".repeat(256)]),
+        RespValue::Error(
+            "ERR REPLCONF ip-address provided by replica instance is too long: 256 bytes".into()
+        )
+    );
+}
+
+/// Stricter than Redis, to keep `INFO replication` parseable.
+#[test]
+fn replconf_ip_address_with_a_comma_or_a_control_character_is_refused() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+
+    for ip in ["10.9.8.7", "2001:db8::1", "replica-1.example.com", ""] {
+        let reply = c.cmds(&["REPLCONF", "ip-address", ip]);
+        assert!(reply.is_ok(), "{ip:?}: {reply:?}");
+    }
+    for ip in [
+        "10.9.8.7,port=1",
+        "10.9.8.7\r",
+        "10.9.8.7\nrole:slave",
+        "10.9.8.7\r\nrole:slave",
+        "10.9.8.7\0",
+        "10.9.8.7\t",
+        "\x1b[2J",
+        "10.9.8.7\x7f",
+        "10.9.8.7\u{85}",
+    ] {
+        assert_eq!(
+            c.cmds(&["REPLCONF", "ip-address", ip]),
+            RespValue::Error(
+                "ERR REPLCONF ip-address provided by replica instance contains a comma or a \
+                 control character"
+                    .into()
+            ),
+            "{ip:?}"
+        );
+    }
+}
+
 // WAIT with a real replica — verifies ack offset tracking
 // This test spins up a master and a replica in-process, issues a write
 // on the master, then WAIT 1 <timeout> and confirms it returns 1
@@ -3298,29 +3352,38 @@ fn refusal_of(c: &mut Conn) -> String {
     repl_info(c, "replica_last_sync_refusal").unwrap()
 }
 
-/// KeyDB's `EXPIREMEMBER` on a hash field is the field's TTL here. On a set
-/// member, which can't have one, it ends the link, and `INFO replication`
-/// says why; nothing after it is applied. Before, it was an unknown command,
-/// refused while the link stayed up (#452).
+/// KeyDB's `EXPIREMEMBER` on a hash field is the field's TTL here, and on a
+/// set member the member's. On a sorted-set member, which can't have one,
+/// it ends the link, and `INFO replication` says why; nothing after it is
+/// applied (#452).
 #[test]
-fn test_a_replica_of_keydb_applies_field_ttls_and_stops_at_a_set_member_ttl() {
+fn test_a_replica_of_keydb_applies_field_and_set_member_ttls_and_stops_at_a_sorted_set_member_ttl()
+{
     let master = keydb_master(
         keydb_payload(),
         &[
             &["EXPIREMEMBER", "h", "f", "1000"],
             &["SET", "plain", "1"],
             &["EXPIREMEMBER", "s", "m1", "1000"],
+            &["ZADD", "z", "1", "zm"],
+            &["EXPIREMEMBER", "z", "zm", "1000"],
             &["SET", "after", "1"],
         ],
     );
     let node = spawn_server(replica_of(master));
     let mut c = Conn::connect(node);
     let why = refusal_of(&mut c);
-    assert!(why.contains("m1") && why.contains("not a hash"), "{why}");
+    assert!(
+        why.contains("zm") && why.contains("not a hash or a set"),
+        "{why}"
+    );
     assert_eq!(c.cmds(&["GET", "plain"]).as_str(), "1");
     let ttl = c.cmds(&["HTTL", "h", "FIELDS", "1", "f"]);
     let ttl = ttl.as_array()[0].as_int();
     assert!((990..=1000).contains(&ttl), "h f's TTL is {ttl}");
+    let ttl = c.cmds(&["STTL", "s", "MEMBERS", "1", "m1"]);
+    let ttl = ttl.as_array()[0].as_int();
+    assert!((990..=1000).contains(&ttl), "s m1's TTL is {ttl}");
     assert_eq!(c.cmds(&["EXISTS", "after"]).as_int(), 0);
 }
 
@@ -3598,4 +3661,229 @@ fn test_ts_ignore_does_not_hold_back_the_writes_after_it() {
     assert_eq!(s.as_array().len(), 1, "{s:?}");
     let t = r.cmds(&["TS.GET", "t"]);
     assert_eq!(t.as_array()[0].as_int(), 5);
+}
+
+/// What [`spawn_master_waiting`] saw of its replica: how many times it was
+/// asked for a sync, and for each connection that ended after its replies,
+/// how long after the last of them.
+struct WaitingMaster {
+    port: u16,
+    psyncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    closed: std::sync::mpsc::Receiver<Duration>,
+}
+
+/// A stand-in master that answers the handshake, and `PSYNC` with `replies`,
+/// each after its pause, on every connection. It then keeps the connection
+/// open and sends nothing more.
+fn spawn_master_waiting(replies: Vec<(Duration, Vec<u8>)>) -> WaitingMaster {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let psyncs = std::sync::Arc::new(AtomicUsize::new(0));
+    let (closed_tx, closed) = std::sync::mpsc::channel();
+    let asked = std::sync::Arc::clone(&psyncs);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let (replies, asked, closed) = (replies.clone(), asked.clone(), closed_tx.clone());
+            thread::spawn(move || {
+                stream.set_nodelay(true).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let argc: usize = line.trim().trim_start_matches('*').parse().unwrap_or(0);
+                    let mut args = Vec::new();
+                    for _ in 0..argc {
+                        let len: usize = read_line_raw(&mut reader)
+                            .trim_start_matches('$')
+                            .parse()
+                            .unwrap();
+                        let mut data = vec![0u8; len + 2];
+                        reader.read_exact(&mut data).unwrap();
+                        data.truncate(len);
+                        args.push(String::from_utf8_lossy(&data).to_ascii_uppercase());
+                    }
+                    let sent = match args.first().map(String::as_str) {
+                        Some("PING") => stream.write_all(b"+PONG\r\n"),
+                        Some("REPLCONF") => stream.write_all(b"+OK\r\n"),
+                        Some("INFO") => stream.write_all(b"-ERR unknown command\r\n"),
+                        Some("PSYNC") => break,
+                        _ => return,
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+                asked.fetch_add(1, Ordering::SeqCst);
+                let mut last = Instant::now();
+                for (pause, reply) in &replies {
+                    thread::sleep(*pause);
+                    if stream.write_all(reply).is_err() {
+                        break;
+                    }
+                    last = Instant::now();
+                }
+                let mut sink = [0u8; 256];
+                while reader.read(&mut sink).unwrap_or(0) > 0 {}
+                let _ = closed.send(last.elapsed());
+            });
+        }
+    });
+    WaitingMaster {
+        port,
+        psyncs,
+        closed,
+    }
+}
+
+const FULLRESYNC: &[u8] = b"+FULLRESYNC 0123456789012345678901234567890123456789 0\r\n";
+
+/// `count` empty lines, `every` apart, as Redis sends them to a replica that
+/// waits for its snapshot.
+fn empty_lines(count: usize, every: Duration) -> Vec<(Duration, Vec<u8>)> {
+    vec![(every, b"\n".to_vec()); count]
+}
+
+/// A replica with a `repl-timeout` of 2 seconds waits 4 seconds for a master
+/// that sends an empty line every half second, and then syncs, on its first
+/// connection. `before_reply`: the empty lines come before `+FULLRESYNC`,
+/// not between it and the payload's header.
+fn syncs_after_empty_lines(before_reply: bool) {
+    let source = spawn_server(Config::default());
+    assert!(Conn::connect(source).cmds(&["SET", "k", "v"]).is_ok());
+    let payload = full_sync_payload_of(source);
+
+    let mut replies = empty_lines(8, Duration::from_millis(500));
+    let at = if before_reply { replies.len() } else { 0 };
+    replies.insert(at, (Duration::ZERO, FULLRESYNC.to_vec()));
+    let mut header_and_payload = format!("${}\r\n", payload.len()).into_bytes();
+    header_and_payload.extend_from_slice(&payload);
+    replies.push((Duration::ZERO, header_and_payload));
+
+    let master = spawn_master_waiting(replies);
+    let node = spawn_server(Config {
+        repl_timeout: 2,
+        ..replica_of(master.port)
+    });
+    let mut c = Conn::connect(node);
+    // While the node puts the payload in place it answers `LOADING`, which
+    // it may begin to between two commands.
+    wait_until("the full sync", Duration::from_secs(20), || {
+        match c.cmds(&["GET", "k"]) {
+            RespValue::Error(e) if e.starts_with("LOADING") => false,
+            RespValue::Nil => false,
+            value => {
+                assert_eq!(value.as_str(), "v");
+                true
+            }
+        }
+    });
+    wait_until("the dataset", Duration::from_secs(20), || {
+        match c.cmds(&["DBSIZE"]) {
+            RespValue::Error(e) if e.starts_with("LOADING") => false,
+            keys => {
+                assert_eq!(keys.as_int(), 1);
+                true
+            }
+        }
+    });
+    assert_eq!(master.psyncs.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_a_full_sync_waits_through_empty_lines_before_the_psync_reply() {
+    syncs_after_empty_lines(true);
+}
+
+#[test]
+fn test_a_full_sync_waits_through_empty_lines_before_the_payload_header() {
+    syncs_after_empty_lines(false);
+}
+
+/// The wait for the `PSYNC` reply or the payload's header ends `repl-timeout`
+/// after the last empty line, not before and not never.
+#[test]
+fn test_a_master_silent_after_empty_lines_is_timed_out() {
+    for greeting in [&b""[..], FULLRESYNC] {
+        let mut replies = vec![(Duration::ZERO, greeting.to_vec())];
+        replies.extend(empty_lines(3, Duration::from_millis(500)));
+        let master = spawn_master_waiting(replies);
+        let node = spawn_server(Config {
+            repl_timeout: 2,
+            ..replica_of(master.port)
+        });
+        let waited = master
+            .closed
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the replica never gave the connection up");
+        assert!(
+            (Duration::from_millis(1500)..Duration::from_secs(6)).contains(&waited),
+            "given up {waited:?} after the last empty line"
+        );
+        let mut c = Conn::connect(node);
+        assert_eq!(
+            repl_info(&mut c, "master_link_status").as_deref(),
+            Some("down")
+        );
+    }
+}
+
+/// A line that is neither empty nor what is expected ends the sync at once,
+/// whether or not empty lines came before it.
+#[test]
+fn test_an_unexpected_line_from_the_master_ends_the_full_sync() {
+    for greeting in [&b""[..], FULLRESYNC] {
+        for lines in [0, 2] {
+            let mut replies = vec![(Duration::ZERO, greeting.to_vec())];
+            replies.extend(empty_lines(lines, Duration::from_millis(100)));
+            replies.push((Duration::ZERO, b" \r\n".to_vec()));
+            let master = spawn_master_waiting(replies);
+            let node = spawn_server(replica_of(master.port));
+            let waited = master
+                .closed
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the replica never gave the connection up");
+            assert!(waited < Duration::from_secs(5), "given up after {waited:?}");
+            let mut c = Conn::connect(node);
+            assert_eq!(
+                repl_info(&mut c, "master_link_status").as_deref(),
+                Some("down")
+            );
+        }
+    }
+}
+
+/// `REPLICAOF NO ONE`, and `REPLICAOF` another master, end the wait while
+/// the empty lines keep coming.
+#[test]
+fn test_replicaof_ends_a_wait_through_empty_lines() {
+    let other = spawn_server(Config::default());
+    assert!(Conn::connect(other).cmds(&["SET", "k", "other"]).is_ok());
+    let other = other.to_string();
+    for greeting in [&b""[..], FULLRESYNC] {
+        for target in [["NO", "ONE"], ["127.0.0.1", other.as_str()]] {
+            let mut replies = vec![(Duration::ZERO, greeting.to_vec())];
+            replies.extend(empty_lines(200, Duration::from_millis(50)));
+            let master = spawn_master_waiting(replies);
+            let node = spawn_server(replica_of(master.port));
+            let mut c = Conn::connect(node);
+            thread::sleep(Duration::from_millis(1500));
+            assert_eq!(master.psyncs.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(c.cmds(&["REPLICAOF", target[0], target[1]]).is_ok());
+            master
+                .closed
+                .recv_timeout(Duration::from_secs(3))
+                .expect("the wait went on after REPLICAOF");
+            if target[0] == "NO" {
+                assert_eq!(repl_info(&mut c, "role").as_deref(), Some("master"));
+                assert!(c.cmds(&["SET", "mine", "1"]).is_ok());
+            } else {
+                wait_link_up(&mut c);
+                assert_eq!(c.cmds(&["GET", "k"]).as_str(), "other");
+            }
+        }
+    }
 }

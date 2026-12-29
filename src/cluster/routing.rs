@@ -432,14 +432,26 @@ pub fn route_named(
     }
 
     let keys = key_positions(name, cmd);
-    route_keys(
+    let decision = route_keys(
         name == "MIGRATE",
         || keys.iter().map(|pos| cmd[pos]),
         cluster,
         asking_flag,
         || !crate::replication::is_denied_on_readonly_replica(name, cmd) && readonly_client(),
         has_key_locally,
-    )
+    );
+    // A write that names no key (`FLUSHALL`, `FUNCTION LOAD`), on a node
+    // that has just started and may have been replaced: acknowledged, it
+    // would be undone when the node follows the new owner.
+    if matches!(decision, RouteDecision::Passthrough)
+        && cluster.checking_its_slots()
+        // A script's commands are looked at one by one.
+        && !matches!(name, "EVAL" | "EVALSHA" | "FCALL")
+        && crate::replication::is_denied_on_readonly_replica(name, cmd)
+    {
+        return RouteDecision::ClusterDown;
+    }
+    decision
 }
 
 /// The decision for keys that must all be served together: one command's

@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from suite import Suite, Config, EXACT, bound, info, rel, scaled, vs_redis, vs_v1_2_2  # noqa: E402
 from rss import vmrss_mib, MIB  # noqa: E402
 
-S = Suite("60-hll-memory", [Config("n1", threads=2), Config("n10", threads=2), Config("n100", threads=2)])
+S = Suite("65-hll-memory", [Config("n1", threads=2), Config("n10", threads=2), Config("n100", threads=2)])
 SIZES = {"n1": 1, "n10": 10, "n100": 100}
 KEYS = 10_000
 FORMATS = {"candidate": "redis-sparse", "v1_2_2": "redis"}

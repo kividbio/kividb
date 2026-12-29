@@ -1,0 +1,13 @@
+== master2 del 0.15 X=1
+RESULT {"mode": "del", "fraction": 0.15, "n": 100000, "dim": 32, "load_s": 26.1, "state": {"num_docs": 85000, "hnsw_live_count": "85000", "hnsw_tombstone_count": "15000", "hnsw_backlog": "0", "hnsw_compaction_in_progress": "0"}, "recall_unfiltered": 0.8345, "recall_filtered": 0.9995, "rps_unfiltered": [19980.02, 19980.02, 17761.99, 17754.11], "p99_unfiltered": [0.903, 0.895, 0.951, 0.967], "rps_filtered": [827.16, 835.89, 794.25, 2902.76], "p99_filtered": [26.335, 26.799, 28.479, 5.495]}
+del 0.15: tombstones 15000 live 85000 | unfiltered 18869 rps p99 0.93 ms recall 0.835 | filtered 1340 rps p99 21.78 ms recall 1.000
+== hops0 del 0.15 EXP_HOPS_PER_EF=0 EXP_HOPS_MIN=0
+RESULT {"mode": "del", "fraction": 0.15, "n": 100000, "dim": 32, "load_s": 25.9, "state": {"num_docs": 85000, "hnsw_live_count": "85000", "hnsw_tombstone_count": "15000", "hnsw_backlog": "0", "hnsw_compaction_in_progress": "0"}, "recall_unfiltered": 0.8395, "recall_filtered": 0.999, "rps_unfiltered": [17761.99, 17746.23, 19980.02, 17746.23], "p99_unfiltered": [0.959, 0.815, 0.911, 0.887], "rps_filtered": [763.85, 798.32, 822.94, 2903.39], "p99_filtered": [29.183, 25.711, 25.023, 6.207]}
+del 0.15: tombstones 15000 live 85000 | unfiltered 18309 rps p99 0.89 ms recall 0.840 | filtered 1322 rps p99 21.53 ms recall 0.999
+== hops64 del 0.15 EXP_HOPS_PER_EF=1 EXP_HOPS_MIN=64
+RESULT {"mode": "del", "fraction": 0.15, "n": 100000, "dim": 32, "load_s": 26.0, "state": {"num_docs": 85000, "hnsw_live_count": "85000", "hnsw_tombstone_count": "15000", "hnsw_backlog": "0", "hnsw_compaction_in_progress": "0"}, "recall_unfiltered": 0.8885, "recall_filtered": 1.0, "rps_unfiltered": [17761.99, 15974.44, 17754.11, 17746.23], "p99_unfiltered": [1.007, 0.935, 0.911, 0.975], "rps_filtered": [818.63, 827.3, 835.91, 2852.25], "p99_filtered": [25.951, 25.551, 24.159, 5.679]}
+del 0.15: tombstones 15000 live 85000 | unfiltered 17309 rps p99 0.96 ms recall 0.888 | filtered 1334 rps p99 20.34 ms recall 1.000
+== f8m512 expire 0.90 EXP_NO_SWEEP=1 EXP_HOPS_PER_EF=8 EXP_HOPS_MIN=512
+RESULT {"mode": "expire", "fraction": 0.9, "n": 100000, "dim": 32, "load_s": 26.0, "state": {"num_docs": 10000, "hnsw_live_count": "10000", "hnsw_tombstone_count": "90000", "hnsw_backlog": "0", "hnsw_compaction_in_progress": "0"}, "recall_unfiltered": 0.8685, "recall_filtered": 1.0, "rps_unfiltered": [6949.27, 6142.51, 6145.34, 6655.57], "p99_unfiltered": [2.551, 2.663, 2.591, 2.415], "rps_filtered": [9980.04, 9987.52, 9982.53, 9394.08], "p99_filtered": [1.607, 1.631, 1.783, 1.655]}
+expire 0.90: tombstones 90000 live 10000 | unfiltered 6473 rps p99 2.56 ms recall 0.869 | filtered 9836 rps p99 1.67 ms recall 1.000
+TUNE_DONE

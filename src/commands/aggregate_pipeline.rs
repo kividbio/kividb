@@ -36,19 +36,29 @@ pub(crate) fn number_value(x: f64) -> String {
 pub(crate) fn held_number(value: &str) -> Option<f64> {
     let digits = value.strip_prefix(NUMBER)?;
     // Exactly the 16 lower case hex digits of the bits: no sign, no space.
-    if digits.len() != 16
-        || !digits
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if digits.len() != 16 {
         return None;
     }
-    u64::from_str_radix(digits, 16).ok().map(f64::from_bits)
+    let mut bits = 0u64;
+    for b in digits.bytes() {
+        let nibble = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => return None,
+        };
+        bits = bits << 4 | u64::from(nibble);
+    }
+    Some(f64::from_bits(bits))
 }
 
 /// What a stored text that starts with one of the row's markers is given in
 /// front of it, so that it is not taken for what the marker marks.
 pub(crate) const ESCAPE: char = '\u{3}';
+
+/// Whether a row's value is a list a reducer made.
+pub(crate) fn is_nested(value: &str) -> bool {
+    value.starts_with(NESTED)
+}
 
 /// `raw`, a value as a document holds it, as a row holds it: with [`ESCAPE`]
 /// in front if it starts with a marker.
@@ -80,33 +90,114 @@ pub(crate) fn text_of(value: &str) -> std::borrow::Cow<'_, str> {
 /// one that fits in 64 bits (`%lld`), else `%.12g`; `nan`, `-nan`, `inf` and
 /// `-inf` for the rest, the sign of a NaN as the C library prints it.
 pub(crate) fn redis_number_text(x: f64) -> String {
+    let mut out = String::new();
+    write_redis_number(x, &mut out);
+    out
+}
+
+/// A stack buffer for the 12 significant digits of a double in exponent
+/// form (`-1.23456789012e-308`, 19 bytes at most).
+struct Digits {
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl std::fmt::Write for Digits {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        if end > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// [`redis_number_text`], written at the end of `out`: the 12 digits are
+/// asked for once, in exponent form, and laid out as `%.12g` lays them out
+/// (fixed for an exponent of -4 to 11, else exponent form; trailing zeros
+/// off), with no second formatting, no split and no parse.
+pub(crate) fn write_redis_number(x: f64, out: &mut String) {
+    use std::fmt::Write;
     if x.is_nan() {
-        return if x.is_sign_negative() { "-nan" } else { "nan" }.to_string();
+        out.push_str(if x.is_sign_negative() { "-nan" } else { "nan" });
+        return;
     }
     if x.is_infinite() {
-        return if x > 0.0 { "inf" } else { "-inf" }.to_string();
+        out.push_str(if x > 0.0 { "inf" } else { "-inf" });
+        return;
     }
     if x == x.trunc() && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x) {
-        return format!("{}", x as i64);
+        let _ = write!(out, "{}", x as i64);
+        return;
     }
-    // `%.12g`: 12 significant digits, in the style of exponent form when the
-    // exponent is below -4 or 12 or more, else fixed; trailing zeros off.
-    let scientific = format!("{x:.11e}");
-    let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let trim = |text: &str| -> String {
-        if text.contains('.') {
-            text.trim_end_matches('0').trim_end_matches('.').to_string()
-        } else {
-            text.to_string()
-        }
+    let mut buf = Digits {
+        bytes: [0; 32],
+        len: 0,
     };
+    let _ = write!(buf, "{x:.11e}");
+    let text = &buf.bytes[..buf.len];
+    let (negative, text) = match text.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, text),
+    };
+    // `d.ddddddddddde[-]x`: the 12 digits, then the exponent.
+    let mut digits = [0u8; 12];
+    digits[0] = text[0];
+    digits[1..].copy_from_slice(&text[2..13]);
+    let (exp_negative, exp_digits) = match text[14..].split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, &text[14..]),
+    };
+    let mut exponent = 0i32;
+    for &b in exp_digits {
+        exponent = exponent * 10 + i32::from(b - b'0');
+    }
+    if exp_negative {
+        exponent = -exponent;
+    }
+    // Trailing zeros of the digits are not written (the first is not zero).
+    let mut used = digits.len();
+    while used > 1 && digits[used - 1] == b'0' {
+        used -= 1;
+    }
+    let digits = std::str::from_utf8(&digits[..used]).unwrap_or("0");
+    if negative {
+        out.push('-');
+    }
     if !(-4..12).contains(&exponent) {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        format!("{}e{sign}{:02}", trim(digits), exponent.abs())
+        out.push_str(&digits[..1]);
+        if used > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let _ = write!(
+            out,
+            "e{}{:02}",
+            if exponent < 0 { '-' } else { '+' },
+            exponent.abs()
+        );
+    } else if exponent < 0 {
+        out.push_str("0.");
+        for _ in 0..(-exponent - 1) {
+            out.push('0');
+        }
+        out.push_str(digits);
     } else {
-        let decimals = (11 - exponent) as usize;
-        trim(&format!("{x:.decimals$}"))
+        // The digits before the point, zeros where the digits ran out, then
+        // the rest of them after it.
+        let before = exponent as usize + 1;
+        if used <= before {
+            out.push_str(digits);
+            for _ in used..before {
+                out.push('0');
+            }
+        } else {
+            out.push_str(&digits[..before]);
+            out.push('.');
+            out.push_str(&digits[before..]);
+        }
     }
 }
 
@@ -152,6 +243,28 @@ pub fn value_reply(value: &str, resp: u8) -> Vec<u8> {
         Some(value) => write(&value, resp),
         None => resp_bulk_str(&text_of(value)),
     }
+}
+
+/// [`value_reply`] written at the end of `out`; `scratch` holds the text of a
+/// held number and is cleared on the way in.
+pub(crate) fn write_value_reply(out: &mut Vec<u8>, value: &str, resp: u8, scratch: &mut String) {
+    use crate::resp::write::push_header;
+    if value.starts_with(NESTED) {
+        out.extend_from_slice(&value_reply(value, resp));
+        return;
+    }
+    let text: &str = if let Some(text) = value.strip_prefix(ESCAPE) {
+        text
+    } else if let Some(x) = held_number(value) {
+        scratch.clear();
+        write_redis_number(x, scratch);
+        scratch.as_str()
+    } else {
+        value
+    };
+    push_header(out, b'$', text.len());
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(b"\r\n");
 }
 
 /// Rows in the order `keys` gives: each a field and whether ascending.
@@ -212,6 +325,80 @@ fn step(cmd: &[&[u8]], at: usize, n: usize) -> usize {
     at.saturating_add(n).min(cmd.len())
 }
 
+/// The options that are a word alone, and those that take one value. Of the
+/// ones Redis takes in `FT.AGGREGATE`, those that change nothing here are
+/// taken too, and `WITHSCHEMA`, which redis-py can send.
+const WORD_OPTIONS: [&str; 12] = [
+    "VERBATIM",
+    "ADDSCORES",
+    "NOSTOPWORDS",
+    "WITHSCORES",
+    "EXPLAINSCORE",
+    "NOCONTENT",
+    "INORDER",
+    "WITHRAWIDS",
+    "WITHCOUNT",
+    "WITHOUTCOUNT",
+    "WITHSCHEMA",
+    "_NUM_SSTRING",
+];
+const VALUE_OPTIONS: [&str; 9] = [
+    "DIALECT",
+    "SCORER",
+    "TIMEOUT",
+    "LANGUAGE",
+    "SLOP",
+    "FORMAT",
+    "PAYLOAD",
+    "EXPANDER",
+    "BM25STD_TANH_FACTOR",
+];
+
+/// Whether every word of the command from `cmd[start]` on is a clause, an
+/// option or part of one, as Redis has it: a word that is not, such as what
+/// follows a `FILTER`'s one argument, is an error and not left out. Not for a
+/// command another master sends on, which may say what this release does not
+/// know (`cluster::search`).
+pub fn check_known(cmd: &[&[u8]], start: usize) -> Result<(), String> {
+    let mut i = start;
+    while i < cmd.len() {
+        let clause = String::from_utf8_lossy(cmd[i]).to_ascii_uppercase();
+        match clause.as_str() {
+            "LOAD" | "GROUPBY" | "APPLY" | "FILTER" | "SORTBY" | "LIMIT" | "PARAMS"
+            | "WITHCURSOR" => {}
+            word if WORD_OPTIONS.contains(&word) => {}
+            word if VALUE_OPTIONS.contains(&word) => {
+                if i + 1 >= cmd.len() {
+                    return Err(none_provided(word));
+                }
+            }
+            // They say which documents or fields the query is held to.
+            "INKEYS" | "INFIELDS" => {
+                return Err(format!("{clause} is not supported by FT.AGGREGATE"));
+            }
+            _ => {
+                return Err(format!(
+                    "Unknown argument `{}` at position {i} for <main>",
+                    String::from_utf8_lossy(cmd[i])
+                ));
+            }
+        }
+        i = clause_end(cmd, i);
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// Why the steps that ran last on this thread gave no answer.
+    static REFUSED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// The error of the steps that ran last on this thread ([`run_from`]), if
+/// they were given up.
+pub fn refused() -> Option<&'static str> {
+    REFUSED.take()
+}
+
 /// Where the clause at `cmd[i]` ends: what [`run_within`] steps over for it,
 /// without running it. Always past `i`, and never past the end of `cmd`.
 fn clause_end(cmd: &[&[u8]], i: usize) -> usize {
@@ -234,7 +421,8 @@ fn clause_end(cmd: &[&[u8]], i: usize) -> usize {
             at
         }
         "APPLY" if is(i + 2, "AS") => step(cmd, i, 4),
-        "APPLY" | "FILTER" | "DIALECT" | "SCORER" | "TIMEOUT" | "LANGUAGE" => step(cmd, i, 2),
+        "APPLY" | "FILTER" => step(cmd, i, 2),
+        _ if VALUE_OPTIONS.contains(&clause.as_str()) => step(cmd, i, 2),
         "SORTBY" => {
             let at = step(cmd, step(cmd, i, 2), count_at(cmd, i + 1));
             if is(at, "MAX") { step(cmd, at, 2) } else { at }
@@ -257,7 +445,8 @@ fn clause_end(cmd: &[&[u8]], i: usize) -> usize {
 /// `REDUCE`'s `nargs`, `SORTBY n`, `PARAMS n`) is a number of the size
 /// Redis takes, and no more than the arguments left; `SORTBY`'s `MAX`,
 /// `LIMIT`'s two numbers and `WITHCURSOR`'s `COUNT` and `MAXIDLE` are
-/// numbers. The errors are Redis 8.10's, without its `SEARCH_PARSE_ARGS`
+/// numbers; the expressions of `APPLY` and `FILTER` are read whole, and an
+/// `APPLY`'s `AS` has its name. The errors are Redis 8.10's, without its `SEARCH_PARSE_ARGS`
 /// code, as the other search errors here are.
 pub fn check(cmd: &[&[u8]], start: usize) -> Result<(), String> {
     let is = |at: usize, word: &str| {
@@ -319,10 +508,28 @@ pub fn check(cmd: &[&[u8]], start: usize) -> Result<(), String> {
                 }
                 at
             }
+            "APPLY" | "FILTER" => {
+                let Some(expr) = cmd.get(i + 1) else {
+                    return Err(none_provided("APPLY/FILTER"));
+                };
+                parse_step(expr)?;
+                if clause == "APPLY" && is(i + 2, "AS") {
+                    let name = cmd.get(i + 3).ok_or("AS needs argument")?;
+                    std::str::from_utf8(name)
+                        .map_err(|_| "The name after AS must be valid UTF-8")?;
+                }
+                clause_end(cmd, i)
+            }
             _ => clause_end(cmd, i),
         };
     }
     Ok(())
+}
+
+/// The expression of an `APPLY` or a `FILTER`.
+fn parse_step(expr: &[u8]) -> Result<crate::commands::expr::Expr, String> {
+    let text = std::str::from_utf8(expr).map_err(|_| "An expression must be valid UTF-8")?;
+    crate::commands::expr::parse(text)
 }
 
 fn none_provided(what: &str) -> String {
@@ -410,7 +617,10 @@ pub fn run_within(
 /// [`run_within`], and the number of groups the last `GROUPBY` made, before
 /// any `LIMIT` or `SORTBY ... MAX` cut them down: it is what Redis reports
 /// as the total of a grouped aggregation, so that a client can page through
-/// the groups. `None` when there is no `GROUPBY`, or a `FILTER` follows it
+/// the groups. With no `GROUPBY`, a `SORTBY` gives the number of rows that
+/// reached it, which is Redis's total of a sorted aggregation; a `FILTER`
+/// after the sort takes off the rows it drops, as in Redis. `None` when
+/// there is neither, or a `FILTER` follows a `GROUPBY` with no sort between
 /// (Redis's total then depends on how many rows it read before the page was
 /// full, and is not the same under RESP2 and RESP3).
 pub fn run_counted(
@@ -434,8 +644,22 @@ pub fn run_from(
     mut cut: bool,
     mut groups: Option<usize>,
 ) -> (Vec<Row>, bool, Option<usize>) {
+    use crate::commands::expr::{Limits, Stop, TOO_LARGE, eval_row};
     use crate::commands::search::{deadline_due, no_time_for};
+    REFUSED.set(None);
+    let limits = Limits::new(deadline);
     let mut i = start_idx;
+    // Whether a `SORTBY` has run since the last `GROUPBY`.
+    let mut sorted = false;
+    // The `LIMIT` just before the `SORTBY` that runs next: (offset, count).
+    let mut page: Option<(usize, usize)> = None;
+    // Whether the `LIMIT` that runs next came just after a `SORTBY`: it
+    // pages that one's rows, whatever follows it.
+    let mut pages_sort = false;
+    let is = |at: usize, word: &str| {
+        cmd.get(at)
+            .is_some_and(|a| a.eq_ignore_ascii_case(word.as_bytes()))
+    };
 
     while i < cmd.len() {
         let clause = match std::str::from_utf8(cmd[i]) {
@@ -467,15 +691,15 @@ pub fn run_from(
                 let (consumed, new_rows) = run_groupby(rows, cmd, i, deadline, &mut cut);
                 rows = new_rows;
                 groups = Some(rows.len());
+                sorted = false;
                 i = consumed;
             }
 
             "APPLY" => {
                 i += 1;
                 if let Some(expr_bytes) = cmd.get(i) {
-                    if let Ok(expr_str) = std::str::from_utf8(expr_bytes)
-                        && let Some(ast) = crate::commands::expr::parse(expr_str)
-                    {
+                    // `check` has refused what is no expression.
+                    if let Ok(ast) = parse_step(expr_bytes) {
                         i += 1;
                         // Optional AS <alias>
                         let alias = if cmd
@@ -494,7 +718,7 @@ pub fn run_from(
                             a
                         } else {
                             // no alias keyword — synthesise from expression
-                            expr_str.to_string()
+                            String::from_utf8_lossy(expr_bytes).into_owned()
                         };
 
                         let mut seen = 0u32;
@@ -505,8 +729,12 @@ pub fn run_from(
                                 cut = true;
                                 break;
                             }
-                            let value = crate::commands::expr::eval(&ast, row).row_string();
-                            row.insert(alias.clone(), value);
+                            let Some(value) = eval_row(&ast, row, &limits) else {
+                                done = at;
+                                cut = true;
+                                break;
+                            };
+                            row.insert(alias.clone(), value.row_string());
                         }
                         rows.truncate(done);
                     } else {
@@ -516,22 +744,33 @@ pub fn run_from(
             }
 
             "FILTER" => {
-                groups = None;
+                let before = rows.len();
                 i += 1;
                 if let Some(expr_bytes) = cmd.get(i) {
-                    if let Ok(expr_str) = std::str::from_utf8(expr_bytes)
-                        && let Some(ast) = crate::commands::expr::parse(expr_str)
-                    {
+                    // `check` has refused what is no expression; no row
+                    // passes one.
+                    let ast = parse_step(expr_bytes);
+                    if ast.is_err() {
+                        rows.clear();
+                    }
+                    if let Ok(ast) = ast {
                         let mut seen = 0u32;
                         rows.retain(|row| {
                             if !cut && deadline_due(deadline, &mut seen) {
                                 cut = true;
                             }
-                            !cut && crate::commands::expr::eval(&ast, row).is_truthy()
+                            !cut && {
+                                let value = eval_row(&ast, row, &limits);
+                                cut |= value.is_none();
+                                value.is_some_and(|value| value.is_truthy())
+                            }
                         });
                     }
                     i += 1;
                 }
+                groups = groups
+                    .filter(|_| sorted && !cut)
+                    .map(|total| total - (before - rows.len()));
             }
 
             "SORTBY" => {
@@ -575,6 +814,14 @@ pub fn run_from(
                 if no_time_for(deadline, rows.len()) {
                     cut = true;
                 } else {
+                    // The rows that reach the sort are the total of a
+                    // query with no `GROUPBY` (Redis counts them in the
+                    // sorter), whatever `MAX` or `LIMIT` keep of them. A
+                    // `SORTBY 0` sorts nothing and counts nothing.
+                    if groups.is_none() && !sort_keys.is_empty() {
+                        groups = Some(rows.len());
+                    }
+                    sorted |= !sort_keys.is_empty();
                     // Rows level on every key keep their order so far (that
                     // of their documents' writes, before a GROUPBY), or its
                     // reverse where the last key is descending, as in Redis.
@@ -584,16 +831,26 @@ pub fn run_from(
                     rows.sort_by(|a, b| compare_rows(a, b, &sort_keys));
                 }
 
-                // `MAX n`: only the first n are wanted.
-                if cmd.get(i).is_some_and(|a| a.eq_ignore_ascii_case(b"MAX")) {
+                // A `LIMIT` beside the sort, before it or after, and `MAX n`
+                // say which of the sorted rows are wanted: one step, as in
+                // Redis, and of several the last given counts. `MAX 0` is
+                // none.
+                let (offset, mut count) = page.take().unwrap_or((0, usize::MAX));
+                if is(i, "MAX") {
                     if let Some(max) = cmd
                         .get(i + 1)
                         .and_then(|b| std::str::from_utf8(b).ok())
                         .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&max| max > 0)
                     {
-                        rows.truncate(max);
+                        count = max;
                     }
                     i += 2;
+                }
+                pages_sort = is(i, "LIMIT");
+                if !pages_sort {
+                    rows.drain(..offset.min(rows.len()));
+                    rows.truncate(count);
                 }
             }
 
@@ -611,7 +868,14 @@ pub fn run_from(
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(usize::MAX);
                 i += 1;
-                rows = rows.into_iter().skip(offset).take(count).collect();
+                if is(i, "LIMIT") {
+                    // The last of several counts.
+                } else if !cut && !pages_sort && is(i, "SORTBY") {
+                    page = Some((offset, count));
+                } else {
+                    pages_sort = false;
+                    rows = rows.into_iter().skip(offset).take(count).collect();
+                }
             }
 
             // `PARAMS n name value …` was read by the query parser.
@@ -619,10 +883,6 @@ pub fn run_from(
                 i = step(cmd, step(cmd, i, 2), count_at(cmd, i + 1));
             }
 
-            // Read where the command is: they say nothing to the pipeline.
-            "DIALECT" | "SCORER" | "TIMEOUT" | "LANGUAGE" => {
-                i += 2;
-            }
             // `WITHCURSOR [COUNT n] [MAXIDLE ms]`
             "WITHCURSOR" => {
                 i += 1;
@@ -633,9 +893,13 @@ pub fn run_from(
                 }
             }
 
-            _ => {
-                i += 1;
-            }
+            // Options are read where the command is: they say nothing to
+            // the pipeline.
+            _ => i = clause_end(cmd, i),
+        }
+        if limits.stopped() == Some(Stop::TooLarge) {
+            REFUSED.set(Some(TOO_LARGE));
+            return (Vec::new(), false, None);
         }
     }
 
@@ -889,12 +1153,12 @@ impl Running {
     /// The reducer's value for a group of `members` documents.
     fn value(self, members: usize) -> String {
         match self {
-            Running::Count => members.to_string(),
+            Running::Count => number_value(members as f64),
             Running::Sum(sum, count) => number_value(sum_of(sum, count)),
             Running::Avg(sum, count) => number_value(average_of(sum, count)),
             Running::Min(n) => number_value(n.unwrap_or(f64::INFINITY)),
             Running::Max(n) => number_value(n.unwrap_or(f64::NEG_INFINITY)),
-            Running::Distinct(seen) => seen.len().to_string(),
+            Running::Distinct(seen) => number_value(seen.len() as f64),
         }
     }
 }
@@ -1001,10 +1265,8 @@ impl StreamGroups {
                         numeric_distinct: Vec::new(),
                     });
                 }
-                b"LOAD" | b"PARAMS" | b"DIALECT" | b"SCORER" | b"TIMEOUT" | b"LANGUAGE"
-                | b"WITHCURSOR" => i = clause_end(cmd, i),
                 b"APPLY" | b"FILTER" | b"SORTBY" | b"LIMIT" => return None,
-                _ => i += 1,
+                _ => i = clause_end(cmd, i),
             }
         }
         None
@@ -1175,7 +1437,7 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
     };
 
     match func {
-        "COUNT" => members.len().to_string(),
+        "COUNT" => number_value(members.len() as f64),
         // Of the values that are numbers: with none, SUM and AVG are NaN,
         // MIN is infinity and MAX minus infinity, as in Redis.
         "SUM" => {
@@ -1198,11 +1460,11 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
         ),
         "COUNT_DISTINCT" | "COUNT_DISTINCTISH" => {
             let mut seen: ahash::AHashSet<&str> = ahash::AHashSet::new();
-            members
+            let distinct = members
                 .iter()
                 .filter(|row| seen.insert(row.get(field).map_or("", |v| v.as_str())))
-                .count()
-                .to_string()
+                .count();
+            number_value(distinct as f64)
         }
         "STDDEV" => {
             // Of a sample: n - 1 below the line.
@@ -1670,15 +1932,167 @@ mod tests {
         assert!(cut);
         let counted: usize = out
             .iter()
-            .map(|row| row["c"].parse::<usize>().unwrap())
+            .map(|row| as_number(&row["c"]).unwrap() as usize)
             .sum();
         assert!(counted < many);
         let (out, cut) = run_within(rows(many), &cmd, 3, later);
         assert!(!cut);
         let counted: usize = out
             .iter()
-            .map(|row| row["c"].parse::<usize>().unwrap())
+            .map(|row| as_number(&row["c"]).unwrap() as usize)
             .sum();
         assert_eq!(counted, many);
+    }
+}
+
+/// The reference text of a double: `%.12g` by formatting twice, splitting and
+/// parsing. [`write_redis_number`] is held to byte for byte the same text.
+#[cfg(test)]
+mod number_text_equivalence {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+
+    fn reference(x: f64) -> String {
+        if x.is_nan() {
+            return if x.is_sign_negative() { "-nan" } else { "nan" }.to_string();
+        }
+        if x.is_infinite() {
+            return if x > 0.0 { "inf" } else { "-inf" }.to_string();
+        }
+        if x == x.trunc()
+            && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x)
+        {
+            return format!("{}", x as i64);
+        }
+        let scientific = format!("{x:.11e}");
+        let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+        let exponent: i32 = exponent.parse().unwrap_or(0);
+        let trim = |text: &str| -> String {
+            if text.contains('.') {
+                text.trim_end_matches('0').trim_end_matches('.').to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        if !(-4..12).contains(&exponent) {
+            let sign = if exponent < 0 { '-' } else { '+' };
+            format!("{}e{sign}{:02}", trim(digits), exponent.abs())
+        } else {
+            let decimals = (11 - exponent) as usize;
+            trim(&format!("{x:.decimals$}"))
+        }
+    }
+
+    fn same(x: f64) {
+        let want = reference(x);
+        assert_eq!(redis_number_text(x), want, "{:#018x}", x.to_bits());
+        let mut out = String::from("keep:");
+        write_redis_number(x, &mut out);
+        assert_eq!(out, format!("keep:{want}"), "{:#018x}", x.to_bits());
+        if !x.is_nan() {
+            assert_eq!(text_of(&number_value(x)), want);
+        }
+    }
+
+    #[test]
+    fn edge_values_are_written_as_the_twice_formatted_text() {
+        let mut table = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            0.1,
+            0.25,
+            1.5,
+            9.999_999_999_995,
+            9.999_999_999_994_9,
+            99_999_999_999.95,
+            99_999_999_999.949,
+            999_999_999_999.5,
+            999_999_999_999.4,
+            1e11,
+            1e12,
+            1e12 + 0.5,
+            123_456_789_012.5,
+            1e15,
+            1e16,
+            1e21,
+            1e22,
+            1.5e21,
+            9.2e18,
+            9_223_372_036_854_775_807.0,
+            9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_777_856.0,
+            1e300,
+            1.797_693_134_862_315_7e308,
+            -1.797_693_134_862_315_7e308,
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE / 3.0,
+            5e-324,
+            -5e-324,
+            1e-4,
+            9.999_999_999_995e-5,
+            9.999_999_999_994e-5,
+            1e-5,
+            0.000_123_456_789_012_5,
+            0.099_999_999_999_95,
+            0.999_999_999_999_5,
+            0.999_999_999_999_4,
+            2.0 / 3.0,
+            1.0 / 3.0,
+            std::f64::consts::PI,
+            -std::f64::consts::E,
+            1.203_769_522_023_45,
+            f64::MAX,
+            f64::MIN,
+            f64::EPSILON,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0xfff8_0000_0000_0000),
+            f64::from(f32::MAX),
+            f64::from(f32::MIN_POSITIVE),
+            f64::from(f32::EPSILON),
+            f64::from(1.0f32 / 3.0),
+        ];
+        // Every power of ten and of two, and the doubles next to them.
+        for e in -330..=310 {
+            let x: f64 = format!("1e{e}").parse().unwrap();
+            for y in [x, -x, 9.5 * x, 9.999_999_999_995 * x] {
+                table.extend([
+                    y,
+                    f64::from_bits(y.to_bits().wrapping_add(1)),
+                    f64::from_bits(y.to_bits().wrapping_sub(1)),
+                ]);
+            }
+        }
+        for e in -1074..=1023 {
+            table.push(2f64.powi(e));
+        }
+        for x in table {
+            same(x);
+        }
+    }
+
+    #[test]
+    fn random_values_are_written_as_the_twice_formatted_text() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5eed_d157);
+        // Any bits at all, as an f64 and as an f32.
+        for _ in 0..150_000 {
+            same(f64::from_bits(rng.r#gen::<u64>()));
+            same(f64::from(f32::from_bits(rng.r#gen::<u32>())));
+        }
+        // Ordinary sizes: distances, scores, sums.
+        for _ in 0..150_000 {
+            let unit: f64 = rng.r#gen();
+            same(unit);
+            same(unit * 2.0 - 1.0);
+            same(unit * 10f64.powi(rng.gen_range(-8..16)));
+            same(f64::from(rng.r#gen::<f32>()));
+            same((unit * 1e6).round() / 1e3);
+        }
     }
 }
