@@ -388,12 +388,13 @@ const LOOKED_AT_ONCE: usize = 1024;
 /// Read back the values on disk of the first of `keys`, each with its database, all
 /// at once, waiting for them here: for the sweep of fields (`field_expiry`), and
 /// only those with one that is due at `now`. How many
-/// of the keys it looked at, one at least, and why some could not be read.
+/// of the keys it looked at, one at least, how many it read, and why some could not
+/// be.
 pub fn read_all_back(
     store: &Store,
     keys: &[(usize, super::Key)],
     now: crate::types::FieldDeadline,
-) -> (usize, Vec<std::io::Error>) {
+) -> (usize, usize, Vec<std::io::Error>) {
     let mut reads = Vec::new();
     let (mut looked, mut bytes) = (0, 0);
     for (db, key) in keys {
@@ -413,14 +414,14 @@ pub fn read_all_back(
         }
         looked += 1;
     }
-    let mut failed = Vec::new();
+    let (mut failed, begun) = (Vec::new(), reads.len());
     for read in reads {
         let payload = read.payload.wait();
         if let Err(e) = install(store, read.held, read.db, payload).0 {
             failed.push(e);
         }
     }
-    (looked, failed)
+    (looked, begun, failed)
 }
 
 /// A value being read back.

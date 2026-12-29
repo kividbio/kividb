@@ -534,17 +534,21 @@ pub fn sweep(store: &Store, index_store: &IndexStore) -> bool {
     let mut left = &due[..];
     // How many of `left` were read back, if they were on disk.
     let mut there = if tiered { 0 } else { due.len() };
+    // Whether the last of them had to be, by this sweep or the one before.
+    let mut read = true;
     while !left.is_empty() {
         // Not past the beginning of a pause, a load or a shutdown.
         if policy(store) != Policy::Expire {
             break;
         }
-        if tiered && began.elapsed() > SWEEP {
-            crate::store::promote::forget_met();
-            return true;
-        }
         if there == 0 {
-            there = bring_back(store, left, now);
+            // Not with some of what was read back still to expire: that stays in
+            // memory until it is.
+            if tiered && began.elapsed() > SWEEP {
+                crate::store::promote::forget_met();
+                return true;
+            }
+            there = bring_back(store, left, now, &mut read);
             // A pause may have begun while it waited for the disk.
             if policy(store) != Policy::Expire {
                 break;
@@ -639,14 +643,22 @@ fn sweep_on(store: &Store, index_store: &IndexStore) {
 
 /// Have the first of `due` in memory, those of them that are on disk: how many of
 /// `due` that is. One that cannot be read is left for later.
-fn bring_back(store: &Store, due: &[(usize, crate::store::Key)], now: FieldDeadline) -> usize {
+///
+/// `read`: whether some were read the last time, and then whether some were now.
+fn bring_back(
+    store: &Store,
+    due: &[(usize, crate::store::Key)],
+    now: FieldDeadline,
+    read: &mut bool,
+) -> usize {
     use crate::store::{demote, promote};
     // Those before went to where there was no room for them.
     let until = std::time::Instant::now() + ROOM_WAIT;
-    while demote::makes_room() && !demote::close() && std::time::Instant::now() < until {
+    while *read && demote::makes_room() && !demote::close() && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let (looked, failed) = promote::read_all_back(store, due, now);
+    let (looked, reads, failed) = promote::read_all_back(store, due, now);
+    *read = reads != 0;
     for e in failed {
         crate::log_throttled!(
             60,
