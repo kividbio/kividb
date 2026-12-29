@@ -46653,6 +46653,561 @@
           "max_x": 0.27
         }
       ]
+    },
+    "65-hll-memory/n1/bytes_per_hll_1": {
+      "suite": "65-hll-memory",
+      "config": "n1",
+      "metric": "bytes_per_hll_1",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 12374.877,
+        "candidate": 66.3948,
+        "redis": 98.4328,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5,
+          "abs": 1
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.1
+        }
+      ]
+    },
+    "65-hll-memory/n1/count_1": {
+      "suite": "65-hll-memory",
+      "config": "n1",
+      "metric": "count_1",
+      "unit": "elements",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 1.0,
+        "candidate": 1.0,
+        "redis": 1.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "65-hll-memory/n1/encoding_1": {
+      "suite": "65-hll-memory",
+      "config": "n1",
+      "metric": "encoding_1",
+      "unit": "code",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2.0,
+        "candidate": 1.0,
+        "redis": 1.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": 1
+        }
+      ]
+    },
+    "65-hll-memory/n1/load_1_s": {
+      "suite": "65-hll-memory",
+      "config": "n1",
+      "metric": "load_1_s",
+      "unit": "s",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 0.1233,
+        "candidate": 0.0712,
+        "redis": 0.0659,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "65-hll-memory/n1/rss_per_hll_1": {
+      "suite": "65-hll-memory",
+      "config": "n1",
+      "metric": "rss_per_hll_1",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 12461.2608,
+        "candidate": 162.2016,
+        "redis": 113.8688,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "65-hll-memory/n1/strlen_1": {
+      "suite": "65-hll-memory",
+      "config": "n1",
+      "metric": "strlen_1",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 12304.0,
+        "candidate": 21.0,
+        "redis": 21.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1
+        }
+      ]
+    },
+    "65-hll-memory/n1/usage_1": {
+      "suite": "65-hll-memory",
+      "config": "n1",
+      "metric": "usage_1",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 14336.0,
+        "candidate": 64.0,
+        "redis": 79.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "65-hll-memory/n10/bytes_per_hll_10": {
+      "suite": "65-hll-memory",
+      "config": "n10",
+      "metric": "bytes_per_hll_10",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 12374.8902,
+        "candidate": 98.1899,
+        "redis": 149.7136,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5,
+          "abs": 1
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.1
+        }
+      ]
+    },
+    "65-hll-memory/n10/count_10": {
+      "suite": "65-hll-memory",
+      "config": "n10",
+      "metric": "count_10",
+      "unit": "elements",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 10.0,
+        "candidate": 10.0,
+        "redis": 10.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "65-hll-memory/n10/encoding_10": {
+      "suite": "65-hll-memory",
+      "config": "n10",
+      "metric": "encoding_10",
+      "unit": "code",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2.0,
+        "candidate": 1.0,
+        "redis": 1.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": 1
+        }
+      ]
+    },
+    "65-hll-memory/n10/load_10_s": {
+      "suite": "65-hll-memory",
+      "config": "n10",
+      "metric": "load_10_s",
+      "unit": "s",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 0.1969,
+        "candidate": 0.1454,
+        "redis": 0.1448,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "65-hll-memory/n10/rss_per_hll_10": {
+      "suite": "65-hll-memory",
+      "config": "n10",
+      "metric": "rss_per_hll_10",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 12463.3088,
+        "candidate": 192.9216,
+        "redis": 161.3824,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "65-hll-memory/n10/strlen_10": {
+      "suite": "65-hll-memory",
+      "config": "n10",
+      "metric": "strlen_10",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 12304.0,
+        "candidate": 48.0,
+        "redis": 48.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1
+        }
+      ]
+    },
+    "65-hll-memory/n10/usage_10": {
+      "suite": "65-hll-memory",
+      "config": "n10",
+      "metric": "usage_10",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 14336.0,
+        "candidate": 80.0,
+        "redis": 127.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "65-hll-memory/n100/bytes_per_hll_100": {
+      "suite": "65-hll-memory",
+      "config": "n100",
+      "metric": "bytes_per_hll_100",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 12374.8902,
+        "candidate": 333.9267,
+        "redis": 508.5584,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "rel",
+          "pct": 5,
+          "abs": 1
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1
+        },
+        {
+          "kind": "vs_v1_2_2",
+          "max_x": 0.1
+        }
+      ]
+    },
+    "65-hll-memory/n100/count_100": {
+      "suite": "65-hll-memory",
+      "config": "n100",
+      "metric": "count_100",
+      "unit": "elements",
+      "better": "higher",
+      "recorded": {
+        "v1_2_2": 100.0,
+        "candidate": 100.0,
+        "redis": 100.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        }
+      ]
+    },
+    "65-hll-memory/n100/encoding_100": {
+      "suite": "65-hll-memory",
+      "config": "n100",
+      "metric": "encoding_100",
+      "unit": "code",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 2.0,
+        "candidate": 1.0,
+        "redis": 1.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": 1
+        }
+      ]
+    },
+    "65-hll-memory/n100/load_100_s": {
+      "suite": "65-hll-memory",
+      "config": "n100",
+      "metric": "load_100_s",
+      "unit": "s",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 1.0728,
+        "candidate": 1.1487,
+        "redis": 1.1719,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "65-hll-memory/n100/rss_per_hll_100": {
+      "suite": "65-hll-memory",
+      "config": "n100",
+      "metric": "rss_per_hll_100",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 12457.5744,
+        "candidate": 425.5744,
+        "redis": 523.8784,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
+    },
+    "65-hll-memory/n100/strlen_100": {
+      "suite": "65-hll-memory",
+      "config": "n100",
+      "metric": "strlen_100",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 12304.0,
+        "candidate": 289.0,
+        "redis": 289.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "bound",
+          "eq": "recorded"
+        },
+        {
+          "kind": "vs_redis",
+          "max_x": 1
+        }
+      ]
+    },
+    "65-hll-memory/n100/usage_100": {
+      "suite": "65-hll-memory",
+      "config": "n100",
+      "metric": "usage_100",
+      "unit": "B",
+      "better": "lower",
+      "recorded": {
+        "v1_2_2": 14336.0,
+        "candidate": 384.0,
+        "redis": 415.0,
+        "vm": "Standard_D4s_v5",
+        "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+        "date": "2026-12-29",
+        "commit": "6d46274ae599cf32727195f3c1605d25ac48e293",
+        "label": "hll-1121",
+        "rustc": "1.100.1",
+        "nproc": 4
+      },
+      "gate": [
+        {
+          "kind": "info"
+        }
+      ]
     }
   }
 }

@@ -487,8 +487,15 @@ RSS depends on the allocator, so here it is apart, bytes a key:
 
 Suite `65-hll-memory` of
 [the regression suite](../benchmarks/1.3.0/regressions/README.md) measures
-the 1, 10 and 100-element rows again and fails a build that loses them. It
-has not been recorded on the reference VM yet.
+the 1, 10 and 100-element rows again and fails a build that loses them.
+Recorded on a `Standard_D4s_v5` (x86-64), bytes of `used_memory` a key, each
+key made by one `PFADD`:
+
+| elements an HLL | `STRLEN` | `redis-sparse` | Redis 8.10.2 | KiviDB 1.2.2, dense |
+|---:|---:|---:|---:|---:|
+| 1 | 21 | **66** | 98 | 12,375 |
+| 10 | 48 | **98** | 150 | 12,375 |
+| 100 | 289 | **334** | 509 | 12,375 |
 
 A sparse value costs more to write. It is edited opcode by opcode, as in
 Redis, and each element finds its register from the start of the value, so
@@ -515,6 +522,20 @@ to a dense value. Instructions a command (the `-S` rows of
 A cached count costs more on a sparse value because the value is checked
 opcode by opcode before its count is read, so that a corrupt one is
 refused rather than counted.
+
+`PFMERGE` and `PFCOUNT` of several keys are slower than Redis's, whichever
+way the values are kept. On the same VM, one server thread, two source keys
+of each size, commands a second:
+
+| elements a source | `PFMERGE`, `redis-sparse` | `PFMERGE`, dense | `PFMERGE`, Redis 8.10.2 |
+|---:|---:|---:|---:|
+| 10 | 8,500 | 12,000 | 105,000 |
+| 100 | 8,300 | 11,800 | 20,000 |
+| 1,000 | 9,300 | 10,900 | 93,000 |
+| 100,000 | 9,800 | 9,700 | 160,000 |
+
+`PFCOUNT` of two keys runs at 7,000 to 11,000 a second against Redis's
+65,000 to 98,000.
 
 Redis does the same work for sparse values, on its one thread. In
 wall-clock runs on one machine (macOS, so indicative only; medians of
