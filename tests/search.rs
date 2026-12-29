@@ -7792,3 +7792,72 @@ fn apply_filter_sortby_and_groupby_read_a_yielded_distance() {
     groups.sort();
     assert_eq!(groups, [("0", "1"), ("0.292893230915", "1"), ("1", "1")]);
 }
+
+/// A write that names a field more than once gives the hash the last value, and
+/// the index has that one too, whatever the field's type.
+#[test]
+fn a_field_written_twice_in_a_command_is_found_by_its_last_value() {
+    let mut c = conn();
+    let made = c.cmd(&[
+        "FT.CREATE",
+        "twice",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "twice:",
+        "SCHEMA",
+        "n",
+        "NUMERIC",
+        "t",
+        "TAG",
+        "x",
+        "TEXT",
+        "v",
+        "VECTOR",
+        "FLAT",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "L2",
+    ]);
+    assert!(made.ok(), "{made:?}");
+    let (far, near) = (vector(&[9.0, 9.0]), vector(&[1.0, 1.0]));
+    // More fields than are compared one with another, the third time.
+    let others: Vec<String> = (0..20).map(|i| format!("other{i}")).collect();
+    for (command, key, more) in [
+        ("HSET", "twice:1", 0),
+        ("HMSET", "twice:2", 0),
+        ("HSET", "twice:3", 20),
+    ] {
+        let mut args: Vec<&[u8]> = vec![command.as_bytes(), key.as_bytes()];
+        for other in &others[..more] {
+            args.extend([other.as_bytes(), b"1"]);
+        }
+        args.extend([&b"n"[..], b"77", b"n", b"52", b"t", b"a", b"t", b"b"]);
+        args.extend([&b"x"[..], b"red", b"x", b"blue", b"v", &far, b"v", &near]);
+        c.raw(&args);
+        assert_eq!(c.cmd(&["HGET", key, "n"]).s(), "52");
+    }
+    let all = ["twice:1", "twice:2", "twice:3"];
+    for (query, found) in [
+        ("@n:[52 52]", &all[..]),
+        ("@n:[77 77]", &[]),
+        ("@t:{b}", &all),
+        ("@t:{a}", &[]),
+        ("@x:blue", &all),
+        ("@x:red", &[]),
+    ] {
+        let got = c.cmd(&["FT.SEARCH", "twice", query, "NOCONTENT"]).arr()[1..]
+            .iter()
+            .map(|id| id.s().to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), found, "{query}");
+    }
+    let range = "@v:[VECTOR_RANGE 0.5 $q]";
+    let got = search_with_vector(&mut c, "twice", range, &[1.0, 1.0], &["NOCONTENT"]);
+    assert_eq!(got.arr()[0].i(), 3);
+}

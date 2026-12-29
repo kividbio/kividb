@@ -104,6 +104,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A search index holds the last value of a field that one command names more
+  than once.** After `HSET k n 77 n 52` the hash has `52`, and so do its indexes, for
+  every field type (`HMSET` alike). An index made by an earlier release takes the
+  hash's values when it is built again, which a restart does.
 - **`BITOP` replaces its destination as Redis does.** An empty result deletes the
   destination, and any other is stored without the time to live it had.
 - **A time series compaction gets every sample of its buckets, whatever the
