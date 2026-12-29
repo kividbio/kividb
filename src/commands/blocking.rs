@@ -1010,7 +1010,7 @@ pub fn hold_for_room(ctx: &mut crate::commands::ctx::Ctx, wanted: usize) -> Opti
         return None;
     }
     let activity = ctx.client_registry.activity(ctx.client_id)?;
-    let until = crate::store::demote::deadline(&activity)?;
+    let until = crate::store::demote::deadline(&activity, wanted)?;
     let reads = crate::store::promote::nothing()
         .for_command(&ctx.cmd)
         .and_room(wanted, until);

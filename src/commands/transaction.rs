@@ -247,7 +247,7 @@ pub fn first(
         })
     });
     let room = crate::eviction::exec_waits_for_room(repl_state, queue)
-        .then(|| crate::store::demote::deadline(activity))
+        .then(|| crate::store::demote::deadline(activity, 0))
         .flatten();
     let mut reads = match (reads, room) {
         (reads, Some(until)) => reads.unwrap_or_else(promote::nothing).and_room(0, until),

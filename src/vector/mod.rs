@@ -1865,6 +1865,18 @@ fn walk_keys(db: &crate::store::Db, def: &IndexDef, mut visit: impl FnMut(&str, 
             .collect();
         for key in keys {
             let _order = crate::write_order::lock_key_for_walk(def.db_index, &key);
+            // It stays in memory from here on: the index is there already, which
+            // covers it (`store::demote`).
+            if crate::store::promote::on()
+                && let Err(e) = crate::store::promote::read_back(db, def.db_index, &key)
+            {
+                log_throttled!(
+                    10,
+                    crate::loglevel::WARN,
+                    "Search index {}: a document could not be read from disk, and is not in it: {e}",
+                    def.name
+                );
+            }
             let map = shard.read();
             let Some(inner) = map
                 .peek(&key)

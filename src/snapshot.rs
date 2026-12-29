@@ -8101,6 +8101,7 @@ pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
     let seed = match value {
         KiviDBValue::Set(set) => set.read().table().map(|table| table.seed()),
         KiviDBValue::SortedSet(set) => set.read().table().map(|table| table.seed()),
+        KiviDBValue::Hash(hash) => hash.read().table().map(|table| table.seed()),
         _ => None,
     };
     if let Some(seed) = seed {
