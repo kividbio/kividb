@@ -1117,8 +1117,11 @@ fn collections_go_while_databases_change_places() {
         // length is in it, in its order.
         let answered: Vec<Vec<String>> = std::thread::scope(|scope| {
             let _stops = Stops(&stop);
+            // Long enough to go at once: one too small when it is looked at is not
+            // looked at again for a minute.
+            let first = "f".repeat(100);
             for who in 0..4 {
-                assert_eq!(number(&mut conn, &format!("RPUSH l{who} first")), 1);
+                assert_eq!(number(&mut conn, &format!("RPUSH l{who} {first}")), 1);
             }
             scope.spawn(|| {
                 let mut conn = server.conn();
@@ -1132,7 +1135,7 @@ fn collections_go_while_databases_change_places() {
                 .map(|who| {
                     let mut conn = server.conn();
                     scope.spawn(move || {
-                        let mut answered = vec!["first".to_string()];
+                        let mut answered = vec!["f".repeat(100)];
                         let mut n = 0;
                         while Instant::now() < until {
                             n += 1;
