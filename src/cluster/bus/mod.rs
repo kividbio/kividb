@@ -76,6 +76,9 @@ pub fn start(
             let _ = state.bus_runtime.set(runtime.handle().clone());
             let _ = ready_tx.send(());
             runtime.block_on(async move {
+                tokio::spawn(crate::cluster::start_check::ask_until_over(Arc::clone(
+                    &state,
+                )));
                 tokio::spawn(run_heartbeat_loop(Arc::clone(&state)));
                 tokio::spawn(run_failure_detection_loop(Arc::clone(&state), repl_state));
                 if let Err(e) = run_bus_listener(bind, bus_port, state).await {

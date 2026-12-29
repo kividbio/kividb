@@ -318,6 +318,10 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     String::from_utf8_lossy(cmd[3])
                 )));
             }
+            // The number of arguments, before the user's rights, as in Redis.
+            if let Some(refusal) = crate::commands::arity::check(&target_cmd, &cmd[3..]) {
+                return Some(refusal);
+            }
             match crate::acl::check_permission(user, &target_cmd, &cmd[3..]) {
                 Ok(()) => Some(resp_simple("OK")),
                 Err(denied) => {

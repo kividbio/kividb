@@ -16,7 +16,7 @@ on KiviDB, then reads the exporter's /metrics and checks:
   a value is there or above zero: connected clients, time in SET, used memory, SET latency
   percentiles.
 - Metric: each metric name in expected-metrics.txt is reported. That file is what the exporter
-  reports for Redis 8.10.3 under this workload (--write-expected writes it). A metric listed in
+  reports for Redis 8.12.2 under this workload (--write-expected writes it). A metric listed in
   known-gaps.txt that KiviDB does not report is a skip, not a fail: KiviDB's INFO has no field
   for it yet.
 - Known gaps: listed: each name in known-gaps.txt is in expected-metrics.txt, so a stale entry

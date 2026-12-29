@@ -213,6 +213,30 @@ impl Filter {
         }
     }
 
+    /// The names the query's `VECTOR_RANGE` clauses give their distances
+    /// (`$YIELD_DISTANCE_AS`), in the query's order: a match has one if the
+    /// clause is among those that matched it ([`yielded`]). A clause under a
+    /// `-` never is.
+    pub fn yield_names(&self) -> Vec<&str> {
+        fn walk<'a>(filter: &'a Filter, out: &mut Vec<&'a str>) {
+            match filter {
+                Filter::VectorRange {
+                    yield_as: Some(name),
+                    ..
+                } => out.push(name),
+                Filter::And(l, r) | Filter::Or(l, r) => {
+                    walk(l, out);
+                    walk(r, out);
+                }
+                Filter::Optional(inner) => walk(inner, out),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &mut out);
+        out
+    }
+
     /// `INFIELDS` of FT.SEARCH: each text clause looks only in those of its
     /// fields that are among `fields` ([`text_fields_named`]: TEXT fields, by
     /// the names clauses hold them under), and one left with none matches
@@ -436,6 +460,16 @@ pub fn parse_query_with(
     }
     if !parser.at_end() {
         return Err(parser.syntax_error());
+    }
+    // One name for two distances: refused, as in Redis.
+    let mut names = filter.yield_names();
+    names.extend(knn.as_ref().map(|knn| knn.alias.as_str()));
+    if let Some((_, twice)) = names
+        .iter()
+        .enumerate()
+        .find(|(at, name)| names[..*at].contains(name))
+    {
+        return Err(format!("Property `{twice}` specified more than once"));
     }
     Ok(Query { filter, knn })
 }
@@ -907,29 +941,23 @@ impl<'a> Parser<'a> {
     }
 
     /// After `@field:{`. Values are separated by `|`; one ending in `*` is a
-    /// prefix; `\` escapes; `"…"` is taken whole; `$name` is a parameter.
+    /// prefix; `$name` is a parameter; `\` escapes; `"…"` is taken whole. An
+    /// escaped or quoted character is a character of the tag, whatever it is:
+    /// `US\*` and `"US*"` are the tag `US*`, `\$US` is the tag `$US`, and an
+    /// escaped space at an end is not trimmed.
     fn tag_values(&mut self) -> Result<(Vec<String>, Vec<String>), String> {
         let start = self.pos;
         let mut values = Vec::new();
         let mut prefixes = Vec::new();
-        let mut current = String::new();
-        let mut quoted = false;
-        let mut finish = |current: &mut String, quoted: &mut bool, this: &Self| {
-            let raw = std::mem::take(current);
-            let trimmed = if *quoted { raw.as_str() } else { raw.trim() };
-            *quoted = false;
-            if trimmed.is_empty() {
-                return Ok(());
-            }
-            if let Some(name) = trimmed.strip_prefix('$') {
-                values.push(this.param_text(name)?);
-            } else if let Some(prefix) = trimmed.strip_suffix('*') {
-                if prefix.is_empty() {
-                    return Err(this.syntax_error_at(start));
-                }
-                prefixes.push(prefix.to_string());
-            } else {
-                values.push(trimmed.to_string());
+        let mut current = TagValue::default();
+        let mut finish = |current: &mut TagValue, this: &Self| {
+            let value = std::mem::take(current);
+            match value.read() {
+                TagRead::Nothing => {}
+                TagRead::Param(name) => values.push(unescape_tag(&this.param_text(name)?)),
+                TagRead::Prefix("") => return Err(this.syntax_error_at(start)),
+                TagRead::Prefix(prefix) => prefixes.push(prefix.to_string()),
+                TagRead::Exact(tag) => values.push(tag.to_string()),
             }
             Ok::<(), String>(())
         };
@@ -937,32 +965,34 @@ impl<'a> Parser<'a> {
             match self.bump() {
                 None => return Err(self.syntax_error_at(start)),
                 Some('}') => {
-                    finish(&mut current, &mut quoted, self)?;
+                    finish(&mut current, self)?;
                     break;
                 }
-                Some('|') => finish(&mut current, &mut quoted, self)?,
+                Some('|') => finish(&mut current, self)?,
                 Some('\\') => {
                     if let Some(escaped) = self.bump() {
-                        current.push(escaped);
+                        current.push_literal(escaped);
                     }
                 }
-                Some('"') if current.trim().is_empty() => {
-                    current.clear();
+                Some('"') if current.is_blank() => {
+                    current = TagValue::default();
                     loop {
                         match self.bump() {
                             None => return Err(self.syntax_error_at(start)),
                             Some('"') => break,
                             Some('\\') => {
                                 if let Some(escaped) = self.bump() {
-                                    current.push(escaped);
+                                    if !is_tag_escape(escaped) {
+                                        current.push_literal('\\');
+                                    }
+                                    current.push_literal(escaped);
                                 }
                             }
-                            Some(c) => current.push(c),
+                            Some(c) => current.push_literal(c),
                         }
                     }
-                    quoted = true;
                 }
-                Some(c) => current.push(c),
+                Some(c) => current.text.push(c),
             }
         }
         if values.is_empty() && prefixes.is_empty() {
@@ -1238,7 +1268,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `"…"`: the words, adjacent and in order.
+    /// `"…"`: the words, adjacent and in order. A `$` in it is a character:
+    /// no parameter is read inside quotes.
     fn phrase(&mut self, scope: Option<&[String]>) -> Result<Filter, String> {
         let start = self.pos;
         self.bump(); // '"'
@@ -1258,10 +1289,6 @@ impl<'a> Parser<'a> {
                 Some(c) => text.push(c),
             }
         }
-        let text = match text.strip_prefix('$') {
-            Some(name) if self.params.contains_key(name) => self.param_text(name)?,
-            _ => text,
-        };
         // Stopwords stay in a phrase: they hold their place between words.
         let terms: Vec<String> = super::tokenize_for_vocab(&text).collect();
         let fields = self.text_fields(scope);
@@ -1575,6 +1602,82 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// One value of a TAG clause as it is read: its text with the escapes and the
+/// quotes taken off, and which part of it was escaped or quoted.
+#[derive(Default)]
+struct TagValue {
+    text: String,
+    /// From the first escaped or quoted character to the end of the last one,
+    /// in bytes of `text`. What is trimmed, a `$` and a `*` are outside it.
+    literal: Option<(usize, usize)>,
+}
+
+/// What a [`TagValue`] asks for.
+enum TagRead<'v> {
+    Nothing,
+    Param(&'v str),
+    Prefix(&'v str),
+    Exact(&'v str),
+}
+
+impl TagValue {
+    /// An escaped or quoted character.
+    fn push_literal(&mut self, c: char) {
+        let from = self.literal.map_or(self.text.len(), |(from, _)| from);
+        self.text.push(c);
+        self.literal = Some((from, self.text.len()));
+    }
+
+    /// Nothing but spaces so far, none of them escaped.
+    fn is_blank(&self) -> bool {
+        self.literal.is_none() && self.text.trim().is_empty()
+    }
+
+    fn read(&self) -> TagRead<'_> {
+        let text = self.text.as_str();
+        let (from, to) = self.literal.unwrap_or((text.len(), 0));
+        let start = from.min(text.len() - text.trim_start().len());
+        let end = to.max(text.trim_end().len()).max(start);
+        let value = &text[start..end];
+        if value.is_empty() {
+            return TagRead::Nothing;
+        }
+        if start < from
+            && let Some(name) = value.strip_prefix('$')
+        {
+            return TagRead::Param(name);
+        }
+        match value.strip_suffix('*') {
+            Some(prefix) if to < end => TagRead::Prefix(prefix),
+            _ => TagRead::Exact(value),
+        }
+    }
+}
+
+/// Whether a backslash before `c` is an escape in a quoted tag and in a tag
+/// given as a parameter, as in Redis: ASCII punctuation or a space. Before
+/// anything else the backslash is a character of the tag.
+fn is_tag_escape(c: char) -> bool {
+    c.is_ascii_punctuation() || c.is_ascii_whitespace()
+}
+
+/// A tag given as a parameter: its value without its escapes. No other
+/// character of it is special.
+pub(crate) fn unescape_tag(value: &str) -> String {
+    let mut tag = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(&next) if c == '\\' && is_tag_escape(next) => {
+                tag.push(next);
+                chars.next();
+            }
+            _ => tag.push(c),
+        }
+    }
+    tag
+}
+
 /// `clause` without the phonetic codes its words were expanded with
 /// (`$phonetic: false`).
 fn without_phonetic(clause: Filter) -> Filter {
@@ -1658,6 +1761,43 @@ pub fn range_distance(filter: &Filter, doc: &dyn Doc) -> Option<f32> {
     };
     let stored = doc_vector(doc, field, vector.len(), *data_type)?;
     Some(super::distance(metric, vector, &stored))
+}
+
+/// The distances a document that `filter` matches is shown with, by name:
+/// those of the `VECTOR_RANGE` clauses that name theirs
+/// (`$YIELD_DISTANCE_AS`) and matched it. Of the sides of a `|`, and under a
+/// `~`, that is only where the whole side matches.
+pub fn yielded(filter: &Filter, doc: &dyn Doc) -> Vec<(String, f32)> {
+    fn walk(filter: &Filter, doc: &dyn Doc, out: &mut Vec<(String, f32)>) {
+        match filter {
+            Filter::VectorRange {
+                yield_as: Some(name),
+                ..
+            } => {
+                if let Some(distance) = range_distance(filter, doc) {
+                    out.push((name.clone(), distance));
+                }
+            }
+            Filter::And(l, r) => {
+                walk(l, doc, out);
+                walk(r, doc, out);
+            }
+            Filter::Or(l, r) => {
+                for side in [l, r] {
+                    if !side.yield_names().is_empty() && eval(side, doc) {
+                        walk(side, doc, out);
+                    }
+                }
+            }
+            Filter::Optional(inner) if !inner.yield_names().is_empty() && eval(inner, doc) => {
+                walk(inner, doc, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(filter, doc, &mut out);
+    out
 }
 
 /// The tags a TAG field's value holds.
@@ -1939,6 +2079,90 @@ mod tests {
         let d = [("stored_as", "under another name")];
         assert!(matches("@alias:another", &d));
         assert!(rejected("@stored_as:another").contains("Unknown field"));
+    }
+
+    /// What a TAG clause reads as: its values, then its prefixes.
+    fn tag_clause(query: &str, params: &Params) -> (Vec<String>, Vec<String>) {
+        let parsed =
+            parse_query(query, params, &schema()).unwrap_or_else(|e| panic!("{query}: {e}"));
+        match parsed.filter {
+            Filter::Tag {
+                values, prefixes, ..
+            } => (values, prefixes),
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_star_and_a_dollar_are_special_in_a_tag_only_as_they_are() {
+        for (clause, values, prefixes) in [
+            (r"US*", &[][..], &["US"][..]),
+            (r"US\*", &["US*"], &[]),
+            (r#""US*""#, &["US*"], &[]),
+            (r#""US\*""#, &["US*"], &[]),
+            (r#""US"*"#, &[], &["US"]),
+            (r"US\**", &[], &["US*"]),
+            (r"US\\*", &[], &[r"US\"]),
+            (r"US\\\*", &[r"US\*"], &[]),
+            (r"\*", &["*"], &[]),
+            (r#""*""#, &["*"], &[]),
+            (r"\$US", &["$US"], &[]),
+            (r"\$US*", &[], &["$US"]),
+            (r#""$US""#, &["$US"], &[]),
+            (r#""$US"*"#, &[], &["$US"]),
+            (r"é\*", &["é*"], &[]),
+            (r"é*", &[], &["é"]),
+            // Spaces are trimmed unless they are escaped or quoted.
+            (r" US ", &["US"], &[]),
+            (r"\ US\ ", &[" US "], &[]),
+            (r"US\  ", &["US "], &[]),
+            (r" US\ * ", &[], &["US "]),
+            (r#" " US " "#, &[" US "], &[]),
+            (r"\ ", &[" "], &[]),
+            // In quotes, a backslash before a letter is a backslash.
+            (r#""a\b\-c""#, &[r"a\b-c"], &[]),
+            (r#"\ "US""#, &[r#" "US""#], &[]),
+            // Each value on its own.
+            (
+                r#"US\*| BG* |"$p"|\$x|a\|b"#,
+                &["US*", "$p", "$x", "a|b"],
+                &["BG"],
+            ),
+        ] {
+            let read = tag_clause(&format!("@code:{{{clause}}}"), &Params::new());
+            let owned = |tags: &[&str]| tags.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+            assert_eq!(read, (owned(values), owned(prefixes)), "{clause}");
+        }
+        for nothing in ["", " ", "*", r#""""#, r#"""*"#, "US\\", r#""US"#] {
+            rejected(&format!("@code:{{{nothing}}}"));
+        }
+    }
+
+    #[test]
+    fn a_tag_given_as_a_parameter_is_one_value() {
+        for (value, tag) in [
+            ("US", "US"),
+            ("US*", "US*"),
+            ("*", "*"),
+            ("$p", "$p"),
+            ("a|b}", "a|b}"),
+            (r#""US""#, r#""US""#),
+            // Its escapes are read, a backslash before a letter is not one.
+            (r"US\*", "US*"),
+            (r"US\\*", r"US\*"),
+            (r"a\b", r"a\b"),
+            (r"a\é", r"a\é"),
+            ("a\\", "a\\"),
+        ] {
+            let params = Params::from_iter([("p".to_string(), value.as_bytes().to_vec())]);
+            for clause in ["@code:{$p}", "@code:{ $p }"] {
+                assert_eq!(
+                    tag_clause(clause, &params),
+                    (vec![tag.to_string()], vec![]),
+                    "{value}"
+                );
+            }
+        }
     }
 
     #[test]

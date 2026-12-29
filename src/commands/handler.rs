@@ -22,6 +22,7 @@ fn dispatch_command_handlers_fallback(ctx: &mut Ctx, name: &str) -> Option<Vec<u
         .or_else(|| zset::handle(ctx, name))
         .or_else(|| bitmap::handle(ctx, name))
         .or_else(|| bf::handle(ctx, name))
+        .or_else(|| bless::handle(ctx, name))
         .or_else(|| hyperloglog::handle(ctx, name))
         .or_else(|| geo::handle(ctx, name))
         .or_else(|| ts::handle(ctx, name))
@@ -103,7 +104,9 @@ pub(crate) fn dispatch_command_handlers(ctx: &mut Ctx, name: &str) -> Option<Vec
         b'l' => lists::handle(ctx, name),
         b'h' => hash::handle(ctx, name).or_else(|| hyperloglog::handle(ctx, name)),
         b'z' => zset::handle(ctx, name),
-        b'b' => bitmap::handle(ctx, name).or_else(|| bf::handle(ctx, name)),
+        b'b' => bitmap::handle(ctx, name)
+            .or_else(|| bf::handle(ctx, name))
+            .or_else(|| bless::handle(ctx, name)),
         b'f' => vector::handle(ctx, name),
         b'j' => json::handle(ctx, name),
         b'x' => streams::handle(ctx, name),
@@ -173,7 +176,7 @@ fn replace_watch_end(ctx: &Ctx, watch: ReplaceWatch) {
         // Whether the key has another value now, and whether of another type.
         let replaced = {
             let map = crate::read_lock!(crate::store::get_shard(&ctx.store[db], key));
-            match map.get(key) {
+            match map.look(key).map(|(value, _)| value) {
                 Some(now) if !map.holds(key, &old) => {
                     Some(now.type_name() != old.value().type_name())
                 }
@@ -200,6 +203,38 @@ fn replace_watch_end(ctx: &Ctx, watch: ReplaceWatch) {
         }
     }
     crate::keyspace_events::replay(ctx.pubsub, held);
+}
+
+/// Make room for an `EXEC` about to run, memory being over the limit
+/// (`eviction::exec_starts`): as a command makes it in [`run_command`],
+/// before its writes. Whether it was made.
+#[cold]
+#[inline(never)]
+pub fn make_room_for_exec(ctx: &mut Ctx) -> bool {
+    let _evicting = crate::write_gate::enter();
+    let limit = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed);
+    // Logged and counted only if the `EXEC` is refused for it
+    // (`eviction::exec_starts`): one of reads runs all the same.
+    // Room came as values went to disk, which it waited for before its gates,
+    // and others took a little of it since.
+    limit == 0
+        || crate::store::demote::makes_room() && crate::store::demote::close()
+        || crate::eviction::make_room(ctx, limit, true)
+}
+
+/// Whether the running script's writes are refused for memory: it started
+/// with memory over the limit and has had no write let through yet (see
+/// `lua::script_refuses_writes`).
+#[inline]
+fn script_refuses_writes() -> bool {
+    #[cfg(feature = "lua")]
+    {
+        crate::commands::lua::script_refuses_writes()
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        false
+    }
 }
 
 /// Run one Redis command from inside a Lua script (`redis.call` / `redis.pcall`).
@@ -367,10 +402,16 @@ fn not_allowed_from_script(name: &str, sub: Option<&[u8]>) -> bool {
 }
 
 /// The `BUSY` reply to a command refused while a script runs: it names
-/// `FUNCTION KILL` while a function runs, as Redis's does (#562).
+/// `FUNCTION KILL` while a function runs, as Redis's does (#562). With Lua,
+/// a script sent back from the gate to wait asleep for the scripts running
+/// beside others (`tag_locks::alone_after_scripts_beside`) is not refused:
+/// it has not run (`pause::HELD_IN_GATE`), and is dispatched again.
 fn busy_reply() -> Vec<u8> {
     #[cfg(feature = "lua")]
     {
+        if crate::tag_locks::sent_back_for_scripts_beside() {
+            return crate::pause::HELD_IN_GATE.to_vec();
+        }
         crate::commands::lua::busy_reply()
     }
     #[cfg(not(feature = "lua"))]
@@ -398,7 +439,12 @@ fn script_key_refusal(ctx: &Ctx, name: &str) -> Option<Vec<u8>> {
     let mut slots = keys
         .iter()
         .map(|pos| crate::cluster::slot::key_hash_slot(ctx.cmd[pos]));
-    let first = slots.next()?;
+    let Some(first) = slots.next() else {
+        // A write that names no key: see `routing::route_named`.
+        return (ctx.cluster.checking_its_slots()
+            && replication::is_denied_on_readonly_replica(name, &ctx.cmd))
+        .then(|| script_route_refusal(&crate::cluster::routing::RouteDecision::ClusterDown));
+    };
     if slots.any(|slot| slot != first) {
         return Some(resp_error(
             "ERR Script attempted to access keys that do not hash to the same slot",
@@ -789,7 +835,9 @@ fn count_script_alone(cmd: &[&[u8]], name: &str, tag_locks: bool, in_another: bo
             ScriptKeys::Tagged => Alone::NotQuick,
         }
     };
-    crate::stats::scripts::ran_alone(why);
+    // Counted once it has run: not for a dispatch sent back to wait for
+    // the scripts running beside others (`tag_locks::counts_alone`).
+    crate::tag_locks::counts_alone(why);
 }
 
 /// For a script held to a hash tag: the refusal of a `SORT` or `SORT_RO`
@@ -978,34 +1026,27 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
     #[cfg_attr(not(feature = "lua"), allow(unused_variables))]
     let writes_data = inner_write && replication::writes_the_dataset(name2, ctx.cmd.as_slice());
 
-    // Room for a command that allocates as much as its arguments say, as
-    // for one from a client, where that can be made (`room_in_script`):
-    // before the refusal of a write over the limit, which it may make room
-    // for.
-    if inner_write
-        && !repl_is_slave
-        && !ctx.apply_replication
-        && !skip_mem
-        && crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed) != 0
-        && let Some(refusal) = room_in_script(ctx, name2)
-    {
-        return refusal;
-    }
+    // No room is made for a command a script calls, as in Redis, which
+    // evicts before a script and never while it runs: one that allocates
+    // as much as its arguments say runs if that fits under `maxmemory`, and
+    // is refused with `OOM` if it does not.
 
+    // As in Redis (`scriptVerifyOOM`): a write that may add to memory is
+    // refused only if memory was over the limit when the script started,
+    // room made (`eviction::oom_at_start`), and the script has had no write
+    // let through yet. Started under the limit, it writes on, however far;
+    // and nothing is evicted while it runs. Not for what a master or the
+    // AOF sends.
+    let refuses = inner_write && script_refuses_writes();
     if !repl_is_slave
-        && check_memory_limit()
-        && inner_write
+        && !ctx.apply_replication
+        && refuses
+        && crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed) != 0
         && !crate::eviction::allowed_when_out_of_memory(name2)
         && !skip_mem
     {
-        log_throttled!(
-            60,
-            crate::loglevel::WARN,
-            "maxmemory ({} bytes) reached and nothing more can be evicted under \
-             maxmemory-policy {}: write commands are refused with OOM. Raise maxmemory, \
-             use an evicting policy such as allkeys-lru, or delete data",
+        crate::eviction::refused_in_script(
             crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed),
-            crate::eviction::policy().name()
         );
         return resp_error("OOM command not allowed when used memory > 'maxmemory'.");
     }
@@ -1044,6 +1085,15 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
     // What a script calls is shown to MONITOR as called by `lua`.
     crate::monitor::feed(ctx.monitor_registry, &ctx.cmd, *ctx.selected_db, "lua");
 
+    // A write let through, after the checks of its permissions: the script
+    // has written, and its next writes are not refused for memory (Redis's
+    // `SCRIPT_WRITE_DIRTY`). Noted only where it can matter: its writes
+    // were being refused.
+    #[cfg(feature = "lua")]
+    if refuses && writes_data {
+        crate::commands::lua::script_mark_write_dirty();
+    }
+
     // Unknown-command message must match Redis's wording (Tcl tests use glob `*Unknown Redis*`).
     let started = std::time::Instant::now();
     // A write takes the keys it names that are past their time as gone,
@@ -1054,8 +1104,40 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
     // What the command records of its effects is read below whether or not
     // the write is observed (`script_feed::effects_begin_if_read`).
     let script_call = replication::script_feed::ScriptCall::enter();
-    let result = dispatch_command_handlers(ctx, name2)
-        .unwrap_or_else(|| resp_error("ERR Unknown Redis command called from script"));
+    // What was read back for it, until it has run.
+    let mut pins = crate::store::promote::Pins::default();
+    let result = loop {
+        // Values on disk are read back in place: a script has no connection
+        // to wait.
+        let tiered = crate::store::promote::on();
+        if tiered
+            && crate::store::promote::needed_first(ctx.store, *ctx.selected_db, name2, &ctx.cmd)
+        {
+            match crate::store::promote::promote_met(ctx.store) {
+                Ok(read) => pins.join(read),
+                Err(e) => break disk_error(&e),
+            }
+        }
+        let lookups = crate::stats::lookups_here();
+        if tiered {
+            crate::stats::errors_from_here();
+            if inner_write {
+                says_it_writes(name2, &ctx.cmd);
+            }
+        }
+        let result = dispatch_command_handlers(ctx, name2)
+            .unwrap_or_else(|| resp_error("ERR Unknown Redis command called from script"));
+        if !(tiered && crate::store::promote::met()) {
+            break result;
+        }
+        crate::stats::lookups_back_to(lookups);
+        crate::stats::take_back_errors();
+        match crate::store::promote::promote_met(ctx.store) {
+            Ok(read) => pins.join(read),
+            Err(e) => break disk_error(&e),
+        }
+    };
+    drop(pins);
     drop(script_call);
     // Counted for `INFO commandstats`, like a command a client sends.
     crate::cmdstats::record(name2, &ctx.cmd, &result, started.elapsed());
@@ -1583,12 +1665,13 @@ fn checked_in_gate(
     write_gate: &mut Option<crate::write_gate::WriteGuard>,
     beside_others: bool,
 ) -> Option<Vec<u8>> {
-    // While the AOF cannot be written, what would be logged is refused, as
-    // Redis refuses it (`MISCONF`): a write, or a script that may make some,
+    // While the AOF cannot be written, or a sync of it has failed that no
+    // checkpoint has cleared, what would be logged is refused, as Redis
+    // refuses it (`MISCONF`): a write, or a script that may make some,
     // before it touches anything. Found by the one load that brought the
     // write here (`pause::writes_must_check`): nothing more for a write
     // otherwise, and nothing for a read.
-    if crate::aof::write_failing()
+    if crate::aof::writes_refused()
         && crate::aof::refused_while_failing(ctx.cmd.as_slice(), name, ctx.apply_replication)
     {
         *write_gate = None;
@@ -1657,13 +1740,17 @@ fn checked_in_gate(
 const WAIT_OUT_HANDOFF: &[u8] = b"\0wait out the handoff\0";
 /// See [`WAIT_OUT_HANDOFF`].
 const WAIT_UNTIL_MOVED: &[u8] = b"\0wait until its keys have moved\0";
+/// What `run_command` answers for a command that asked for values on disk,
+/// and has changed nothing: they are read back and it runs again.
+const READ_BACK_FIRST: &[u8] = b"\0read its values back first\0";
 
 /// Whether `reply` is a write sent back by [`checked_in_gate`] to wait. No
 /// reply that is sent begins with a zero byte, so this is one compare for
 /// every other.
 #[inline(always)]
 fn sent_back_to_wait(reply: &[u8]) -> bool {
-    reply.first() == Some(&0) && (reply == WAIT_OUT_HANDOFF || reply == WAIT_UNTIL_MOVED)
+    reply.first() == Some(&0)
+        && (reply == WAIT_OUT_HANDOFF || reply == WAIT_UNTIL_MOVED || reply == READ_BACK_FIRST)
 }
 
 /// For a write that [`checked_in_gate`] sent back as `reply`: wait, out of
@@ -1684,7 +1771,20 @@ fn dispatched_again_after_waiting(
     started: std::time::Instant,
     mut reply: Vec<u8>,
 ) -> Vec<u8> {
+    // What was read back for it in place, until it has run.
+    let mut pins = crate::store::promote::Pins::default();
     while sent_back_to_wait(&reply) {
+        if reply == READ_BACK_FIRST {
+            if let Some(held) = crate::commands::blocking::hold_for_disk(ctx) {
+                return held;
+            }
+            match crate::store::promote::promote_met(ctx.store) {
+                Ok(read) => pins.join(read),
+                Err(e) => return not_read(ctx.client_registry, ctx.client_id, &e),
+            }
+            reply = crate::store::promote::again(|| run_command(ctx, name, started));
+            continue;
+        }
         crate::command_gate::reopen_for_a_wait();
         if crate::pause::hands_back_a_wait() {
             return crate::pause::HELD_IN_GATE.to_vec();
@@ -1703,6 +1803,112 @@ fn dispatched_again_after_waiting(
     reply
 }
 
+/// The answer to a command whose value could not be read from disk. Never a
+/// nil: the key is there.
+#[cold]
+pub(crate) fn disk_error(e: &std::io::Error) -> Vec<u8> {
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        return resp_error("TIERBUSY the disk did not take the read in time");
+    }
+    resp_error(&format!("IOERR a value could not be read from disk: {e}"))
+}
+
+/// [`disk_error`] for a client's command, which ends with it: the `ASKING` before
+/// it, given back for a dispatch that is not to come, is used up.
+#[cold]
+pub(crate) fn not_read(
+    registry: &crate::client_registry::ClientRegistry,
+    client_id: u64,
+    e: &std::io::Error,
+) -> Vec<u8> {
+    if registry.get_asking(client_id) {
+        registry.update(client_id, |info| info.asking = false);
+    }
+    disk_error(e)
+}
+
+/// The command asked for values on disk: nothing it began outlives it. The
+/// events held back for `overwritten` are sent: only keys past their time
+/// have any by now.
+#[cold]
+#[inline(never)]
+fn read_back_first(ctx: &Ctx, watch: &KeyspaceWatch) -> Vec<u8> {
+    crate::stats::lookups_back_to(watch.lookups);
+    crate::stats::take_back_errors();
+    if watch.replacing.is_some() {
+        crate::keyspace_events::replay(ctx.pubsub, crate::keyspace_events::release());
+    }
+    READ_BACK_FIRST.to_vec()
+}
+
+/// `first`, the answer of a command that is to run again once its values are
+/// back, with what this dispatch used up given back to the next, as
+/// [`checked_in_gate`] does: `ASKING`, and a script's leave to run beside
+/// others.
+#[cold]
+#[inline(never)]
+fn given_back(
+    ctx: &Ctx,
+    first: Vec<u8>,
+    routed: &crate::cluster::routing::Routed,
+    beside_others: bool,
+) -> Vec<u8> {
+    if first != READ_BACK_FIRST {
+        // Answered.
+        return first;
+    }
+    if routed.asking() {
+        ctx.client_registry
+            .update(ctx.client_id, |info| info.asking = true);
+    }
+    if beside_others {
+        crate::tag_locks::allow_next_script();
+    }
+    first
+}
+
+/// What values going to disk do for a command over `maxmemory`.
+enum InTier {
+    /// It waits for them, off its thread, and is dispatched again.
+    Waits(Vec<u8>),
+    /// It adds nothing, and the room is on its way: nothing is evicted.
+    Coming,
+    /// Nothing: room is made as without them.
+    None,
+}
+
+/// See [`InTier`]. One load when values do not go to disk.
+fn room_in_tier(
+    ctx: &mut Ctx,
+    needs_room: bool,
+    script: bool,
+    routed: &crate::cluster::routing::Routed,
+    beside_others: bool,
+) -> InTier {
+    use crate::store::demote;
+    if !demote::makes_room() {
+        return InTier::None;
+    }
+    // Memory use may be under the limit by now; and a command that adds nothing
+    // has no need of room. A script that may write has: it waited before it
+    // started (`lua_vm_blocking::ScriptWait`), and its writes are refused if
+    // none was made.
+    let writes = needs_room || (script && crate::pause::queued_may_replicate(&ctx.cmd));
+    if !writes || !demote::short_of(0) {
+        crate::eviction::room_asked(true);
+        return InTier::Coming;
+    }
+    if let Some(held) = crate::commands::blocking::hold_for_room(ctx, 0) {
+        given_back(ctx, READ_BACK_FIRST.to_vec(), routed, beside_others);
+        return InTier::Waits(held);
+    }
+    if demote::close() {
+        crate::eviction::room_asked(true);
+        return InTier::Coming;
+    }
+    InTier::None
+}
+
 /// Over `maxmemory`: room made for the command, by eviction in the order of
 /// writes if `in_order`, or its `OOM` refusal if it `needs_room` and none
 /// could be made. See `run_command`.
@@ -1714,16 +1920,11 @@ fn make_room_or_refuse(ctx: &mut Ctx, in_order: bool, needs_room: bool) -> Optio
     // command takes the order of its own keys.
     let _evicting = crate::write_gate::enter();
     let limit = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed);
-    if limit != 0 && !crate::eviction::make_room(ctx, limit, in_order) && needs_room {
-        log_throttled!(
-            60,
-            crate::loglevel::WARN,
-            "maxmemory ({} bytes) reached and nothing more can be evicted under \
-             maxmemory-policy {}: write commands are refused with OOM. Raise maxmemory, \
-             use an evicting policy such as allkeys-lru, or delete data",
-            crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed),
-            crate::eviction::policy().name()
-        );
+    let made = limit == 0 || crate::eviction::make_room(ctx, limit, in_order);
+    // What a script this command starts is held to (`eviction::oom_at_start`).
+    crate::eviction::room_asked(made);
+    if !made && needs_room {
+        crate::eviction::refused(limit);
         return Some(crate::tracking::with_what_came_before(resp_error(
             "OOM command not allowed when used memory > 'maxmemory'.",
         )));
@@ -1752,7 +1953,11 @@ fn make_room_or_refuse(ctx: &mut Ctx, in_order: bool, needs_room: bool) -> Optio
 #[cold]
 #[inline(never)]
 fn room_on_arrival(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
+    // Not inside an `EXEC`: room was made before it, as Redis makes it, and
+    // nothing is evicted while it runs. The command runs if what it
+    // allocates fits, and is refused with `OOM` if it does not.
     if crate::RUNTIME_MAXMEMORY.load(Ordering::Relaxed) == 0
+        || crate::lazyfree::in_exec()
         || ctx.apply_replication
         || ctx.repl_state.is_slave()
         || refused_before_the_gates(ctx, name)
@@ -1855,6 +2060,11 @@ fn room_before_dispatch(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     if wanted_usize > limit.saturating_sub(crate::commands::memory::startup_used()) {
         return Some(sketch_oom());
     }
+    if crate::store::demote::makes_room()
+        && let Some(held) = crate::commands::blocking::hold_for_room(ctx, wanted_usize)
+    {
+        return Some(held);
+    }
     make_room_in_steps(ctx, wanted_usize)
 }
 
@@ -1872,9 +2082,8 @@ const EVICTION_STEP: usize = 4 << 20;
 /// gates in which every command's room is made (see `make_room_or_refuse`),
 /// let go between steps. One command that wants a 1 GiB filter evicts all
 /// it needs, but a cut (a full sync, a snapshot), a script, a transaction
-/// or a flush waits for no more than one step of it; inside a script or a
-/// transaction, which hold the gates already, it holds them throughout, as
-/// they do. It stops, refused, after twice the steps its size takes (and a
+/// or a flush waits for no more than one step of it. (Inside a script or a
+/// transaction no room is made: see [`room_on_arrival`].) It stops, refused, after twice the steps its size takes (and a
 /// few more), should writes elsewhere fill memory as fast as it frees it.
 ///
 /// What it was asked under is looked at again in each step, in the gates:
@@ -1911,6 +2120,7 @@ fn make_room_in_steps(ctx: &mut Ctx, wanted: usize) -> Option<Vec<u8>> {
             return None;
         }
         if !crate::eviction::make_room(ctx, target.max(used.saturating_sub(EVICTION_STEP)), true) {
+            crate::eviction::refused(limit);
             return Some(sketch_oom());
         }
     }
@@ -1934,40 +2144,6 @@ fn sketch_oom() -> Vec<u8> {
     crate::tracking::with_what_came_before(resp_error(
         "OOM command not allowed when used memory > 'maxmemory'.",
     ))
-}
-
-/// For a command a script calls that allocates as much as its arguments
-/// say, under `maxmemory`: room made for it as for one from a client
-/// ([`room_before_dispatch`]), when the script runs alone (as it holds the
-/// gates, the eviction is a part of it, as in a transaction). Not for one
-/// that runs beside other scripts under its tags (`lua-parallel-scripts`):
-/// eviction would delete keys of theirs from under them. Such a command is
-/// refused with `OOM` if what it allocates does not fit. Nor for one that
-/// the script's checks after this refuse (too few replicas, the ACL), which
-/// are asked first, as they would answer.
-#[cold]
-#[inline(never)]
-fn room_in_script(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
-    if !crate::commands::arity::allocates(name) || crate::tag_locks::beside_others() {
-        return None;
-    }
-    #[cfg(feature = "lua")]
-    if crate::commands::lua::script_min_replicas_gate(ctx, ctx.cmd[0]).is_some() {
-        return None;
-    }
-    if (crate::acl::ACL_CMD_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) > 0
-        || crate::acl::RESTRICTED_KEY_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) > 0)
-        && ctx
-            .acl_store
-            .read()
-            .get(ctx.authenticated_user)
-            .is_some_and(|user| {
-                crate::acl::check_permission(user, name, ctx.cmd.as_slice()).is_err()
-            })
-    {
-        return None;
-    }
-    room_before_dispatch(ctx, name)
 }
 
 /// With Lua, for a command `arity::fits_with_shape` did not let through:
@@ -2186,12 +2362,16 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
     // hash before it brings the indexes up to date with it, and a sweep could
     // otherwise reach the hash in between, and be written over (#376). Only
     // the order, too: it takes the gate as it did, and never alone for a
-    // flush. Not while the AOF is replayed: nothing else writes then.
+    // flush. Not while the AOF is replayed: nothing else writes then. And with
+    // values on disk, against the thread that puts them there
+    // (`store::demote`).
     let ordered = gated && !ctx.apply_replication;
     let keys_ordered = ordered
         || (gated
             && !crate::expiry::replaying()
-            && (crate::field_expiry::any_watched() || tracks_field_ttls(name)));
+            && (crate::field_expiry::any_watched()
+                || tracks_field_ttls(name)
+                || crate::store::promote::on()));
 
     // Every command runs inside the command gate; a script — read-only or
     // not — and a flush that has to be ordered take it alone. So does
@@ -2300,10 +2480,18 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
         return reply;
     }
 
-    if over_limit {
+    // Inside an `EXEC` nothing is evicted or refused for memory, as in
+    // Redis: room was made before it (`eviction::exec_starts`).
+    if over_limit && !crate::lazyfree::in_exec() {
         let in_order = ordered || (!gated && !ctx.apply_replication);
-        if let Some(refusal) = make_room_or_refuse(ctx, in_order, needs_room) {
-            return refusal;
+        match room_in_tier(ctx, needs_room, script, &routed, beside_others) {
+            InTier::Waits(held) => return held,
+            InTier::Coming => {}
+            InTier::None => {
+                if let Some(refusal) = make_room_or_refuse(ctx, in_order, needs_room) {
+                    return refusal;
+                }
+            }
         }
     }
 
@@ -2429,15 +2617,21 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
     // of the keys before the command runs (see `KeyspaceWatch`). With none
     // of them on, which is the default, this is one load and a branch, and
     // one pointer kept across the command.
-    let keyspace_watch = if crate::keyspace_events::KS_FLAGS
-        .load(std::sync::atomic::Ordering::Relaxed)
-        & KeyspaceWatch::FLAGS
-        != 0
-    {
-        KeyspaceWatch::begin(ctx, name, writes_operation)
-    } else {
-        None
-    };
+    //
+    // The same test finds that values may be on disk: a command that has to
+    // have them before it starts has them read back first (`store::promote`).
+    let watched = crate::keyspace_events::KS_FLAGS.load(std::sync::atomic::Ordering::Relaxed)
+        & KeyspaceWatch::FLAGS;
+    let mut keyspace_watch = None;
+    if watched != 0 {
+        if watched & crate::keyspace_events::KS_TIER == 0 {
+            keyspace_watch = KeyspaceWatch::begin(ctx, name, writes_operation);
+        } else if let Some(first) =
+            KeyspaceWatch::begin_tiered(ctx, name, writes_operation, &mut keyspace_watch)
+        {
+            return given_back(ctx, first, &routed, beside_others);
+        }
+    }
 
     // Under an eviction policy that goes by use, the command's own lookups
     // write it (see `eviction`): one atomic load when there is none. A
@@ -2495,6 +2689,10 @@ fn run_command(ctx: &mut Ctx, name: &str, started: std::time::Instant) -> Vec<u8
     }
 
     if let Some(watch) = keyspace_watch {
+        if watch.tiered && crate::store::promote::met() {
+            let first = read_back_first(ctx, &watch);
+            return given_back(ctx, first, &routed, beside_others);
+        }
         watch.end(ctx);
     }
     // The events of the commands that announce none of their own (#160).
@@ -2594,11 +2792,15 @@ fn gate_alone_or_walk(
             .map(|gate| (Some(gate), None, None));
     }
     if walks {
-        let walk = crate::tag_locks::walk();
+        // Not past `lua-time-limit`: see `tag_locks::walk_unless`.
+        let walk = crate::tag_locks::walk_unless(slice, overrun)?;
         return crate::command_gate::enter_unless(slice, overrun)
             .map(|gate| (Some(gate), None, Some(walk)));
     }
-    crate::command_gate::enter_alone_unless(slice, overrun).map(|alone| (None, Some(alone), None))
+    // Not holding slots of the gate while scripts that run beside others
+    // hold theirs: see `tag_locks::alone_after_scripts_beside`.
+    crate::tag_locks::alone_after_scripts_beside(slice, overrun)
+        .map(|alone| (None, Some(alone), None))
 }
 
 /// The command to the clients in `MONITOR`, unless it is resuming or is an
@@ -2607,9 +2809,12 @@ fn gate_alone_or_walk(
 #[inline(never)]
 fn feed_monitors(ctx: &Ctx, name: &str) {
     // Nor when it is run again off its connection's thread: it was shown
-    // when it arrived (`deferred::run_elsewhere`).
+    // when it arrived (`deferred::run_elsewhere`). Nor once its values are
+    // read back from disk (`store::promote`).
     if !crate::commands::blocking::resuming(ctx)
         && !crate::deferred::running_elsewhere()
+        && !crate::store::promote::running_again()
+        && !waited_for_disk(ctx)
         && !crate::commands::server::is_admin_command(name)
     {
         crate::monitor::feed(
@@ -2619,6 +2824,37 @@ fn feed_monitors(ctx: &Ctx, name: &str) {
             ctx.peer_addr,
         );
     }
+}
+
+/// Why the values the connection's command waited for could not be read, if they
+/// could not (`BlockingSlot::fails`).
+fn failed_to_read(ctx: &mut Ctx) -> Option<std::io::Error> {
+    let failed = ctx.blocking.as_mut()?.failed.take()?;
+    let nth = ctx
+        .client_registry
+        .activity(ctx.client_id)
+        .map(|activity| activity.commands_run());
+    // Another's, which was refused before it got here.
+    (Some(failed.0) == nth).then_some(failed.1)
+}
+
+/// The keys `cmd` names are about to be written, for the thread that puts values
+/// on disk. With what orders the write held.
+pub(crate) fn says_it_writes(name: &str, cmd: &[&[u8]]) {
+    for pos in crate::keyspec::key_positions(name, cmd).iter() {
+        crate::write_order::writes(cmd[pos]);
+    }
+}
+
+/// Whether the connection's command is the one that waited for its values on
+/// disk (`BlockingSlot::runs_again`).
+fn waited_for_disk(ctx: &Ctx) -> bool {
+    let again = ctx.blocking.as_ref().map_or(0, |slot| slot.again);
+    again != 0
+        && ctx
+            .client_registry
+            .activity(ctx.client_id)
+            .is_some_and(|activity| activity.commands_run() == again)
 }
 
 /// With scripts locked by hash tag (`tag_locks`), for a client's command:
@@ -2725,6 +2961,11 @@ struct KeyspaceWatch {
     missed: Vec<usize>,
     /// `o` / `c` (see `replace_watch_begin`).
     replacing: Option<ReplaceWatch>,
+    /// Values may be on disk: whether the command met one is asked after it.
+    tiered: bool,
+    /// Then, what this thread's count of keys found and not found was before
+    /// the command: a run that is dropped is not counted.
+    lookups: (u64, u64),
 }
 
 impl KeyspaceWatch {
@@ -2732,7 +2973,47 @@ impl KeyspaceWatch {
     const FLAGS: u32 = crate::keyspace_events::KS_NEW
         | crate::keyspace_events::KS_KEY_MISS
         | crate::keyspace_events::KS_OVERWRITTEN
-        | crate::keyspace_events::KS_TYPE_CHANGED;
+        | crate::keyspace_events::KS_TYPE_CHANGED
+        | crate::keyspace_events::KS_TIER;
+
+    /// [`begin`](Self::begin) when values may be on disk: the answer that has
+    /// some read back first, if the command is to have them before it starts.
+    /// Out of line, off the way of a server without a storage tier.
+    #[cold]
+    #[inline(never)]
+    fn begin_tiered(
+        ctx: &mut Ctx,
+        name: &str,
+        writes_operation: bool,
+        watch: &mut Option<KeyspaceWatch>,
+    ) -> Option<Vec<u8>> {
+        if let Some(e) = failed_to_read(ctx) {
+            return Some(disk_error(&e));
+        }
+        if crate::commands::blocking::client_gone(ctx) {
+            // It only leaves the line it stood in: nothing is read for it.
+            crate::store::promote::forget_met();
+        } else if crate::store::promote::needed_first(ctx.store, *ctx.selected_db, name, &ctx.cmd) {
+            return Some(READ_BACK_FIRST.to_vec());
+        }
+        if writes_operation {
+            says_it_writes(name, &ctx.cmd);
+        }
+        let begun = Self::begin(ctx, name, writes_operation).unwrap_or(KeyspaceWatch {
+            absent: Vec::new(),
+            missed: Vec::new(),
+            replacing: None,
+            tiered: true,
+            lookups: (0, 0),
+        });
+        crate::stats::errors_from_here();
+        *watch = Some(KeyspaceWatch {
+            tiered: true,
+            lookups: crate::stats::lookups_here(),
+            ..begun
+        });
+        None
+    }
 
     /// The watch of the command `name`, if any of those classes is on and
     /// there is something to watch. Inline, as is `end`: with `m` on every
@@ -2760,6 +3041,8 @@ impl KeyspaceWatch {
                 absent: Vec::new(),
                 missed,
                 replacing: None,
+                tiered: false,
+                lookups: (0, 0),
             });
         }
         let absent = if flags() & crate::keyspace_events::KS_NEW != 0 {
@@ -2782,6 +3065,8 @@ impl KeyspaceWatch {
             absent,
             missed: Vec::new(),
             replacing,
+            tiered: false,
+            lookups: (0, 0),
         })
     }
 
@@ -2792,6 +3077,8 @@ impl KeyspaceWatch {
             absent,
             missed,
             replacing,
+            tiered: _,
+            lookups: _,
         } = self;
         if let Some(watch) = replacing {
             replace_watch_end(ctx, watch);
@@ -2857,8 +3144,9 @@ fn announce_command_events(ctx: &Ctx, name: &str, result: &[u8]) {
         return;
     }
     // A BITFIELD that changed no field and grew nothing wrote nothing, and
-    // Redis 8 announces nothing for it.
-    if name == "BITFIELD" && ctx.skip_write_side_effects {
+    // Redis 8 announces nothing for it. Nor for a BITOP whose result is empty
+    // and whose destination was not there.
+    if matches!(name, "BITFIELD" | "BITOP") && ctx.skip_write_side_effects {
         return;
     }
     for event in crate::keyspace_events::command_events(name, &ctx.cmd, result) {
@@ -3011,6 +3299,10 @@ fn changed_nothing(name: &str, cmd: &[&[u8]], result: &[u8]) -> bool {
         // A sample `IGNORE` left out, or a `TS.MADD` that added none: the
         // reply is a timestamp (an array of them), which does not say so.
         "TS.ADD" | "TS.MADD" => crate::commands::ts::ts_changed_nothing(),
+        // `BLESS SET` of a key kept out of eviction already, `BLESS CLEAR`
+        // of one that is not. `TS.DEL` of no sample: 1.3.1 and earlier
+        // cannot apply one whose range ends before it starts.
+        "BLESS" | "TS.DEL" => zero,
         _ => popped_nothing(name, result),
     }
 }
@@ -3158,6 +3450,8 @@ fn popped_nothing(name: &str, result: &[u8]) -> bool {
             | "ZPOPMIN"
             | "ZPOPMAX"
             | "ZMPOP"
+            | "ZMOVE"
+            | "ZMOVEMEMBER"
             | "SPOP"
             | "BLPOP"
             | "BRPOP"
@@ -3168,6 +3462,7 @@ fn popped_nothing(name: &str, result: &[u8]) -> bool {
             | "BZPOPMIN"
             | "BZPOPMAX"
             | "BZMPOP"
+            | "BZMOVE"
     )
 }
 
@@ -3320,6 +3615,12 @@ fn for_each_changed_key(
             changed(key);
         }
     };
+    // The compactions a sample was written to or deleted from as well.
+    if name.starts_with("TS.") {
+        for compaction in crate::commands::ts::ts_compacted() {
+            tell(&compaction);
+        }
+    }
     if keys.iter().nth(1).is_none() {
         tell(ctx.cmd[first]);
         return true;
@@ -3516,6 +3817,11 @@ fn can_leave_a_key_empty(name: &str) -> bool {
             | "SDIFFSTORE"
             | "SINTERSTORE"
             | "SUNIONSTORE"
+            | "SEXPIRE"
+            | "SPEXPIRE"
+            | "SEXPIREAT"
+            | "SPEXPIREAT"
+            | "SADDEX"
             | "ZADD"
             | "ZINCRBY"
             | "ZREM"
@@ -3525,6 +3831,9 @@ fn can_leave_a_key_empty(name: &str) -> bool {
             | "BZPOPMAX"
             | "ZMPOP"
             | "BZMPOP"
+            | "ZMOVE"
+            | "BZMOVE"
+            | "ZMOVEMEMBER"
             | "ZREMRANGEBYSCORE"
             | "ZREMRANGEBYRANK"
             | "ZREMRANGEBYLEX"
@@ -3549,7 +3858,7 @@ fn can_leave_a_key_empty(name: &str) -> bool {
 }
 
 /// Delete `key` if it holds a collection with nothing in it.
-fn drop_if_empty(ctx: &Ctx, db: usize, key: &[u8]) -> bool {
+pub(crate) fn drop_if_empty(ctx: &Ctx, db: usize, key: &[u8]) -> bool {
     let shard = crate::store::get_shard(&ctx.store[db], key);
     if !crate::read_lock!(shard)
         .get(key)
@@ -3709,8 +4018,7 @@ fn settle_written_keys(ctx: &Ctx, name: &str) {
                     || ctx.store.get(db).is_some_and(|d| {
                         crate::store::get_shard(d, ctx.cmd[1])
                             .read()
-                            .peek(ctx.cmd[1])
-                            .is_some()
+                            .is_there(ctx.cmd[1])
                     }));
             for pos in crate::keyspec::key_positions(name, &ctx.cmd).iter() {
                 let key = ctx.cmd[pos];
@@ -3827,6 +4135,7 @@ fn pops_blocking(name: &str) -> bool {
             | "BZPOPMIN"
             | "BZPOPMAX"
             | "BZMPOP"
+            | "BZMOVE"
             | "XREADGROUP"
     )
 }
@@ -3881,11 +4190,9 @@ fn side_effects(ctx: &Ctx, name: &str, result: &[u8], writes_operation: bool) {
             // except for a write the hub alone reads that goes out as it came:
             // encoded from `ctx.cmd` itself (`write_as_it_came`, #894).
             if !replication::write_as_it_came(ctx, name, &ctx.cmd) {
-                for parts in
-                    replication::script_feed::commands_for_propagation(ctx, name, &ctx.cmd, result)
-                {
-                    replication::replicate_one_write(ctx, &parts);
-                }
+                let feeds =
+                    replication::script_feed::commands_for_propagation(ctx, name, &ctx.cmd, result);
+                replication::replicate_feeds(ctx, name, &feeds);
             }
         }
 

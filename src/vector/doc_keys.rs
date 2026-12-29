@@ -108,6 +108,12 @@ impl DocKeys {
             .or_insert_with(|| crate::cluster::key_hash_slot(&crate::key_bytes::bytes_of(key)));
     }
 
+    /// Whether the document at `key` is in the index.
+    pub fn contains(&self, key: &str) -> bool {
+        let (bits, stripe) = self.place(key);
+        stripe.0.lock().contains_key(&bits)
+    }
+
     /// The document at `key` has left the index, if it was in it.
     pub fn remove(&self, key: &str) {
         let (bits, stripe) = self.place(key);

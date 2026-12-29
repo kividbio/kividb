@@ -587,6 +587,17 @@ fn encode_gossip(gossip: &[GossipEntry]) -> Vec<u8> {
     resp_array(entries)
 }
 
+/// The tokens of a node that asks after its start whether its slots are its
+/// own, and of the answer (`cluster::start_check`). An earlier version skips
+/// them.
+const SLOTS_TOKENS: [(NodeFlags, &str); 5] = [
+    (NodeFlags::ASKS_SLOTS, "asks-slots"),
+    (NodeFlags::SLOTS_YOURS, "slots-yours"),
+    (NodeFlags::SLOTS_NOT_YOURS, "slots-not-yours"),
+    (NodeFlags::SLOTS_IN_DOUBT, "slots-in-doubt"),
+    (NodeFlags::OWNS_ASKED, "owns-asked"),
+];
+
 fn format_flags(f: NodeFlags) -> String {
     let mut parts: Vec<&str> = Vec::new();
     if f.contains(NodeFlags::MASTER) {
@@ -604,6 +615,11 @@ fn format_flags(f: NodeFlags) -> String {
     // A token an earlier version skips, as it does `host=` (#742).
     if f.contains(NodeFlags::VOTE_CLAIMS) {
         parts.push("vote-claims");
+    }
+    for (flag, token) in SLOTS_TOKENS {
+        if f.contains(flag) {
+            parts.push(token);
+        }
     }
     parts.join(",")
 }
@@ -710,7 +726,11 @@ fn parse_flags(s: &str) -> NodeFlags {
             "pfail" | "fail?" => f |= NodeFlags::PFAIL,
             "fail" => f |= NodeFlags::FAIL,
             "vote-claims" => f |= NodeFlags::VOTE_CLAIMS,
-            _ => {}
+            _ => {
+                if let Some((flag, _)) = SLOTS_TOKENS.iter().find(|(_, token)| *token == tok) {
+                    f |= *flag;
+                }
+            }
         }
     }
     f
@@ -2275,6 +2295,15 @@ mod tests {
     /// The `vote-claims` token travels in a PING's flags and is skipped by
     /// the parsers an earlier version has for the rest of the string, as
     /// `host=` is (#742).
+    #[test]
+    fn the_tokens_of_a_start_travel() {
+        for (flag, token) in SLOTS_TOKENS {
+            let s = format_flags(NodeFlags::MASTER | flag);
+            assert_eq!(s, format!("master,{token}"));
+            assert_eq!(parse_flags(&s), NodeFlags::MASTER | flag);
+        }
+    }
+
     #[test]
     fn the_vote_claims_token_travels_and_is_skipped() {
         let s = flags_with_host(

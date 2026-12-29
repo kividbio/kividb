@@ -18,6 +18,8 @@
 *.kdb
 # Test fixtures are committed.
 !tests/fixtures/*.kdb
+# The files Redis wrote, for tests/redis_folder.rs.
+!tests/fixtures/redis-folders/**
 # What a server run in the repository writes beside its dump.kdb.
 dump.kdb.*
 *.pyc

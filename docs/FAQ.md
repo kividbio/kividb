@@ -11,9 +11,9 @@
 | Language | Rust | C | C | C++ | C++ |
 | Commands run on | every core (sharded) | one thread (I/O threads) | one thread (I/O threads) | every core (shared-nothing) | several threads |
 | Full-text and vector search (`FT.*`) | built in | built in (Query Engine) | separate module | built in | no |
-| Lua scripting | `lua` build | yes | yes | yes | yes |
+| Lua scripting | `lua` and `full` builds | yes | yes | yes | yes |
 
-As of October 2026. Something out of date or wrong? Please [open an issue](https://github.com/kividbio/kividb/issues/new/choose).
+As of October 2026. Something out of date or incorrect? Please [open an issue](https://github.com/kividbio/kividb/issues/new/choose).
 
 [PERFORMANCE.md](PERFORMANCE.md) has the benchmarks; [COMPATIBILITY.md](COMPATIBILITY.md)
 lists the differences from Redis.

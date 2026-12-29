@@ -1,0 +1,1222 @@
+//! The extent table: where each record on disk is, by its id.
+//!
+//! The rules are in `docs/design/tiered-storage-disk-architecture.md` (2,
+//! "Locking", and 5). A slot is 8 bytes. Slots come in chunks of 65,536, and
+//! the ids that are free in a chunk are a list through their own slots.
+//!
+//! Locks are taken in this order: the table's, a chunk's, a slot's. None is
+//! held across I/O or a call to the engine.
+
+use super::ExtentId;
+use super::sync::{AtomicU64, Level, Mutex, Order};
+use std::io;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
+
+/// The segment index in a slot that holds no location.
+const NOWHERE: u32 = (1 << 31) - 1;
+/// Set by a release while a capture runs, once there are captures.
+const MARK: u64 = 1 << 32;
+/// How many chunks each part of the directory is for.
+const PART: usize = 32;
+
+/// Where a record is: its segment, by index in the table of segments, and
+/// its offset there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    segment: u32,
+    offset: u32,
+}
+
+impl Place {
+    pub const MAX_SEGMENT: u32 = NOWHERE - 1;
+
+    /// `None` for a segment past [`Place::MAX_SEGMENT`].
+    pub fn new(segment: u32, offset: u32) -> Option<Self> {
+        (segment <= Self::MAX_SEGMENT).then_some(Place { segment, offset })
+    }
+
+    pub fn segment(self) -> u32 {
+        self.segment
+    }
+
+    pub fn offset(self) -> u32 {
+        self.offset
+    }
+}
+
+/// What a slot says. Its bits: a segment's index (31), the mark (1), an
+/// offset (32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    /// `next` is the id after it on its chunk's list, 0 at the end.
+    Free {
+        next: u32,
+    },
+    /// Taken from the list, with no location yet.
+    Reserved,
+    At(Place),
+}
+
+impl Slot {
+    fn encode(self) -> u64 {
+        let nowhere = u64::from(NOWHERE) << 33;
+        match self {
+            Slot::Free { next } => nowhere | u64::from(next),
+            Slot::Reserved => nowhere | MARK,
+            Slot::At(place) => u64::from(place.segment) << 33 | u64::from(place.offset),
+        }
+    }
+
+    fn decode(bits: u64) -> Self {
+        let (segment, low) = ((bits >> 33) as u32, bits as u32);
+        match (segment, bits & MARK != 0) {
+            (NOWHERE, true) => Slot::Reserved,
+            (NOWHERE, false) => Slot::Free { next: low },
+            (segment, _) => Slot::At(Place {
+                segment,
+                offset: low,
+            }),
+        }
+    }
+
+    /// Read and written with the slot's lock held, which orders them.
+    fn read(slot: &AtomicU64) -> Self {
+        Slot::decode(slot.load(Relaxed))
+    }
+
+    fn write(self, slot: &AtomicU64) {
+        slot.store(self.encode(), Relaxed);
+    }
+}
+
+/// The slots of a chunk, in one allocation: that is what goes back to the
+/// system when the chunk is returned.
+type Slots = Arc<Box<[AtomicU64]>>;
+
+struct Chunk<const GROUPS: usize> {
+    /// The chunk's lock.
+    free: Mutex<Free>,
+    /// The locks of the slots, each for as many as the others. They stay when
+    /// the slots go, and each has its own handle to them, `None` while the
+    /// chunk is not in the table: a look at an id takes this lock and no
+    /// other, and what it looks at cannot go meanwhile.
+    groups: [Mutex<Option<Slots>>; GROUPS],
+}
+
+/// A chunk's list of free ids.
+#[derive(Default)]
+struct Free {
+    /// 0 when there is none.
+    first: u32,
+    count: usize,
+}
+
+/// The sizes are smaller in tests: slots to a lock, locks to a chunk, and
+/// chunks at most.
+pub struct ExtentTable<
+    const GROUP: usize = 256,
+    const GROUPS: usize = 256,
+    const CHUNKS: usize = 65_536,
+> {
+    /// How many chunks there are. The table's lock.
+    chunks: Mutex<usize>,
+    /// Parts are added and never go, so a chunk's locks are found without
+    /// another one, whether its slots are there or not.
+    directory: Box<[OnceLock<Box<[Chunk<GROUPS>]>>]>,
+    /// A bit for each chunk that may have a free id. One that has is never
+    /// without its bit; `take` clears the others when it meets them.
+    with_free: Box<[AtomicU64]>,
+}
+
+impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
+    ExtentTable<GROUP, GROUPS, CHUNKS>
+{
+    /// The ids of a chunk.
+    const IDS: usize = GROUP * GROUPS;
+    const PART: usize = if CHUNKS < PART { CHUNKS } else { PART };
+    /// The slots, and their `Arc` with its two counts.
+    const CHUNK_BYTES: usize =
+        Self::IDS * size_of::<u64>() + size_of::<Box<[AtomicU64]>>() + 2 * size_of::<usize>();
+    const PART_BYTES: usize = Self::PART * size_of::<Chunk<GROUPS>>();
+
+    #[allow(clippy::new_without_default)] // It allocates.
+    pub fn new() -> Self {
+        const { assert!(Self::IDS > 1 && Self::IDS as u64 * CHUNKS as u64 <= 1 << 32) };
+        ExtentTable {
+            chunks: Mutex::new(0),
+            directory: (0..CHUNKS.div_ceil(PART))
+                .map(|_| OnceLock::new())
+                .collect(),
+            with_free: (0..CHUNKS.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        }
+    }
+
+    /// Takes a free id, of the lowest chunk that has one.
+    ///
+    /// When there is none the table has to grow, and `may_grow` is asked
+    /// whether it may allocate that many bytes. It is asked with no lock of
+    /// the table held, so it may release ids, and one that became free
+    /// meanwhile is taken instead. Its answer holds for one chunk: another
+    /// thread that uses it up makes this one ask again. It reserves nothing:
+    /// what is allocated is counted when it is.
+    ///
+    /// `OutOfMemory`, with the table as it was, when `may_grow` says no, when
+    /// every id is in use, or when there is no memory for the chunk's slots or
+    /// for a part of the directory. The few bytes that the handles to the
+    /// slots share are allocated as anywhere else: without memory for them the
+    /// process ends.
+    pub fn take(
+        &self,
+        may_grow: impl Fn(usize) -> bool,
+    ) -> io::Result<Reserved<'_, GROUP, GROUPS, CHUNKS>> {
+        let reserved = |id| Reserved { table: self, id };
+        if let Some(id) = self.lowest_with_free().and_then(|n| self.pop(n)) {
+            return Ok(reserved(id));
+        }
+        let mut allowed = None;
+        loop {
+            let chunks = {
+                let _order = Order::enter(Level::Table);
+                let mut chunks = self.chunks.lock();
+                while let Some(n) = self.lowest_with_free() {
+                    if let Some(id) = self.pop_or_clear(n) {
+                        return Ok(reserved(id));
+                    }
+                }
+                if *chunks == CHUNKS {
+                    return Err(io::ErrorKind::OutOfMemory.into());
+                }
+                if allowed == Some(*chunks) {
+                    return self.grow(&mut chunks).map(reserved);
+                }
+                *chunks
+            };
+            if !may_grow(self.growth(chunks)) {
+                return Err(io::ErrorKind::OutOfMemory.into());
+            }
+            allowed = Some(chunks);
+        }
+    }
+
+    /// Calls `f` with where the record is, while that cannot change: what
+    /// keeps the segment (a pin) is taken in `f`, before a release can clear
+    /// the slot. `f` uses no other slot and does not wait.
+    ///
+    /// `None` when the id has no location. An id kept after its release may
+    /// by then be another record's, which nothing here can tell.
+    pub fn locate<R>(&self, id: ExtentId, f: impl FnOnce(Place) -> R) -> Option<R> {
+        self.slot(id.0, |slot| match Slot::read(slot) {
+            Slot::At(place) => Some(f(place)),
+            _ => None,
+        })?
+    }
+
+    /// Frees an id, which its one owner calls once. Gives where the record
+    /// was. `None`, and nothing is changed, when the id has no location.
+    /// Allocates nothing.
+    ///
+    /// The release that leaves the top chunk all free returns it, and the free
+    /// ones right below it. That takes longer the more there are.
+    pub fn release(&self, id: ExtentId) -> Option<Place> {
+        self.free(id.0, |slot| match slot {
+            Slot::At(place) => Some(place),
+            _ => None,
+        })
+    }
+
+    /// The bytes of the table and of the chunks in it. A chunk that a release
+    /// has just taken out is not counted, though its memory goes a moment
+    /// later: up to one more chunk is allocated for each thread returning
+    /// some.
+    pub fn bytes(&self) -> usize {
+        let _order = Order::enter(Level::Table);
+        let chunks = self.chunks.lock();
+        let parts = self.directory.iter().filter(|part| part.get().is_some());
+        size_of_val(&*self.directory)
+            + size_of_val(&*self.with_free)
+            + parts.count() * Self::PART_BYTES
+            + *chunks * Self::CHUNK_BYTES
+    }
+
+    /// What a chunk above the first `chunks` ones allocates.
+    fn growth(&self, chunks: usize) -> usize {
+        let part = &self.directory[chunks / PART];
+        Self::CHUNK_BYTES
+            + if part.get().is_none() {
+                Self::PART_BYTES
+            } else {
+                0
+            }
+    }
+
+    /// The chunk's ids less the one that is never given out.
+    fn usable(n: usize) -> usize {
+        Self::IDS - usize::from(n == 0)
+    }
+
+    fn chunk(&self, n: usize) -> Option<&Chunk<GROUPS>> {
+        self.directory.get(n / PART)?.get()?.get(n % PART)
+    }
+
+    /// Runs `f` on an id's slot, with its lock held. `None` when the id's
+    /// chunk is not in the table.
+    fn slot<R>(&self, id: u32, f: impl FnOnce(&AtomicU64) -> R) -> Option<R> {
+        let (n, at) = (id as usize / Self::IDS, id as usize % Self::IDS);
+        let chunk = self.chunk(n)?;
+        let _order = Order::enter(Level::Slot);
+        let slots = chunk.groups[at / GROUP].lock();
+        Some(f(&slots.as_ref()?[at]))
+    }
+
+    fn lowest_with_free(&self) -> Option<usize> {
+        self.with_free.iter().enumerate().find_map(|(i, word)| {
+            let word = word.load(Relaxed);
+            (word != 0).then(|| i * 64 + word.trailing_zeros() as usize)
+        })
+    }
+
+    fn pop(&self, n: usize) -> Option<u32> {
+        let _order = Order::enter(Level::Chunk);
+        let mut free = self.chunk(n)?.free.lock();
+        self.pop_from(&mut free)
+    }
+
+    /// With the table's lock held. A chunk's bit is cleared only under both
+    /// locks, and after another look at its list.
+    fn pop_or_clear(&self, n: usize) -> Option<u32> {
+        let _order = Order::enter(Level::Chunk);
+        let mut free = self.chunk(n)?.free.lock();
+        let id = self.pop_from(&mut free);
+        if id.is_none() {
+            self.with_free[n / 64].fetch_and(!(1 << (n % 64)), Relaxed);
+        }
+        id
+    }
+
+    /// The first id of a chunk's list, with the chunk's lock held.
+    fn pop_from(&self, free: &mut Free) -> Option<u32> {
+        let id = free.first;
+        if id == 0 {
+            return None;
+        }
+        let next = self.slot(id, |slot| match Slot::read(slot) {
+            Slot::Free { next } => {
+                Slot::Reserved.write(slot);
+                next
+            }
+            other => unreachable!("id {id} is on a free list and {other:?}"),
+        });
+        free.first = next.expect("a chunk with free ids is in the table");
+        free.count -= 1;
+        Some(id)
+    }
+
+    /// Frees an id if `held` finds in its slot what the caller holds.
+    fn free<R>(&self, id: u32, held: impl FnOnce(Slot) -> Option<R>) -> Option<R> {
+        let n = id as usize / Self::IDS;
+        let (was, all_free) = {
+            let _order = Order::enter(Level::Chunk);
+            let mut free = self.chunk(n)?.free.lock();
+            let was = self.slot(id, |slot| {
+                let was = held(Slot::read(slot))?;
+                Slot::Free { next: free.first }.write(slot);
+                Some(was)
+            })??;
+            free.first = id;
+            free.count += 1;
+            if free.count == 1 {
+                self.with_free[n / 64].fetch_or(1 << (n % 64), Relaxed);
+            }
+            (was, free.count == Self::usable(n))
+        };
+        // The table's lock comes before a chunk's, so this looks again.
+        if all_free {
+            self.shrink();
+        }
+        Some(was)
+    }
+
+    /// Adds a chunk above the others, with the table's lock held, and takes
+    /// its first id.
+    fn grow(&self, chunks: &mut usize) -> io::Result<u32> {
+        let n = *chunks;
+        let slots = Self::new_slots(n)?;
+        let part = &self.directory[n / PART];
+        if part.get().is_none() {
+            let mut new = Vec::new();
+            new.try_reserve_exact(Self::PART)?;
+            new.extend((0..Self::PART).map(|_| Chunk {
+                free: Mutex::new(Free::default()),
+                groups: std::array::from_fn(|_| Mutex::new(None)),
+            }));
+            let _ = part.set(new.into_boxed_slice());
+        }
+        let chunk = self.chunk(n).expect("its part is there");
+        let _order = Order::enter(Level::Chunk);
+        let mut free = chunk.free.lock();
+        *free = Free {
+            first: (n * Self::IDS).max(1) as u32,
+            count: Self::usable(n),
+        };
+        for group in &chunk.groups {
+            let _order = Order::enter(Level::Slot);
+            *group.lock() = Some(slots.clone());
+        }
+        self.with_free[n / 64].fetch_or(1 << (n % 64), Relaxed);
+        *chunks += 1;
+        // Taken before another thread can empty the chunk.
+        Ok(self.pop_from(&mut free).expect("a new chunk has free ids"))
+    }
+
+    /// The slots of chunk `n`, all free and in order. Id 0 is no one's.
+    fn new_slots(n: usize) -> io::Result<Slots> {
+        let first = n * Self::IDS;
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(Self::IDS)?;
+        slots.extend((first..first + Self::IDS).map(|id| {
+            let slot = match id {
+                0 => Slot::Reserved,
+                _ if id + 1 == first + Self::IDS => Slot::Free { next: 0 },
+                _ => Slot::Free {
+                    next: id as u32 + 1,
+                },
+            };
+            AtomicU64::new(slot.encode())
+        }));
+        Ok(Arc::new(slots.into_boxed_slice()))
+    }
+
+    /// Returns the chunks at the top whose ids are all free.
+    fn shrink(&self) {
+        loop {
+            let slots = {
+                let _order = Order::enter(Level::Table);
+                let mut chunks = self.chunks.lock();
+                let Some(top) = chunks.checked_sub(1) else {
+                    return;
+                };
+                let _order = Order::enter(Level::Chunk);
+                let Some(chunk) = self.chunk(top) else {
+                    return;
+                };
+                let mut free = chunk.free.lock();
+                if free.count != Self::usable(top) {
+                    return;
+                }
+                *free = Free::default();
+                self.with_free[top / 64].fetch_and(!(1 << (top % 64)), Relaxed);
+                *chunks = top;
+                chunk.groups.each_ref().map(|group| {
+                    let _order = Order::enter(Level::Slot);
+                    group.lock().take()
+                })
+            };
+            // Their memory goes with no lock held.
+            drop(slots);
+        }
+    }
+}
+
+/// An id taken from the table, with no location yet. Dropped, it is free
+/// again.
+pub struct Reserved<'a, const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> {
+    table: &'a ExtentTable<GROUP, GROUPS, CHUNKS>,
+    id: u32,
+}
+
+impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
+    Reserved<'_, GROUP, GROUPS, CHUNKS>
+{
+    pub fn id(&self) -> ExtentId {
+        ExtentId(self.id)
+    }
+
+    /// Gives the id its location. It is the caller's from here on, until its
+    /// release.
+    pub fn place(self, at: Place) -> ExtentId {
+        let id = ExtentId(self.id);
+        self.table
+            .slot(self.id, |slot| Slot::At(at).write(slot))
+            .expect("a chunk stays while one of its ids is taken");
+        std::mem::forget(self);
+        id
+    }
+}
+
+impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Drop
+    for Reserved<'_, GROUP, GROUPS, CHUNKS>
+{
+    fn drop(&mut self) {
+        self.table
+            .free(self.id, |slot| (slot == Slot::Reserved).then_some(()));
+    }
+}
+
+#[cfg(test)]
+impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
+    ExtentTable<GROUP, GROUPS, CHUNKS>
+{
+    /// Checks the table against itself while nothing else uses it: each id is
+    /// on its chunk's list or in use, never both or neither. Gives how many
+    /// are in use, and how many chunks there are.
+    fn check(&self) -> (usize, usize) {
+        let chunks = *self.chunks.lock();
+        let mut in_use = 0;
+        for n in 0..CHUNKS {
+            let bit = self.with_free[n / 64].load(Relaxed) >> (n % 64) & 1 == 1;
+            let Some(chunk) = self.chunk(n) else {
+                assert!(n >= chunks && !bit, "chunk {n}");
+                continue;
+            };
+            let free = chunk.free.lock();
+            let mut groups = chunk.groups.iter().map(|group| group.lock().is_some());
+            assert!(groups.all(|there| there == (n < chunks)), "chunk {n}");
+            if n >= chunks {
+                assert_eq!((free.first, free.count, bit), (0, 0, false), "chunk {n}");
+                continue;
+            }
+            let ids = (n * Self::IDS) as u64..((n + 1) * Self::IDS) as u64;
+            let slot = |id| self.slot(id, Slot::read).unwrap();
+            let (mut listed, mut id) = (0, free.first);
+            while id != 0 {
+                assert!(
+                    ids.contains(&u64::from(id)),
+                    "{id} on the list of chunk {n}"
+                );
+                let Slot::Free { next } = slot(id) else {
+                    panic!("{id} is on a list and in use");
+                };
+                (listed, id) = (listed + 1, next);
+                assert!(listed <= free.count, "the list of chunk {n} is too long");
+            }
+            assert_eq!(listed, free.count, "chunk {n}");
+            let marked_free = ids
+                .filter(|&id| matches!(slot(id as u32), Slot::Free { .. }))
+                .count();
+            assert_eq!(marked_free, listed, "a free id of chunk {n} is lost");
+            assert!(bit || listed == 0, "chunk {n} has free ids and no bit");
+            in_use += Self::usable(n) - listed;
+            assert!(
+                n + 1 < chunks || listed < Self::usable(n),
+                "a free top chunk"
+            );
+        }
+        (in_use, chunks)
+    }
+}
+
+#[cfg(all(test, not(kividb_loom)))]
+mod tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
+
+    /// 8 ids to a chunk, 64 in all.
+    type Small = ExtentTable<4, 2, 8>;
+
+    fn place(n: u32) -> Place {
+        Place::new(n % 1000, n).unwrap()
+    }
+
+    fn add<const A: usize, const B: usize, const C: usize>(table: &ExtentTable<A, B, C>) -> u32 {
+        let reserved = table.take(|_| true).unwrap();
+        let at = place(reserved.id().0);
+        reserved.place(at).0
+    }
+
+    fn at<const A: usize, const B: usize, const C: usize>(
+        table: &ExtentTable<A, B, C>,
+        id: u32,
+    ) -> Option<Place> {
+        table.locate(ExtentId(id), |place| place)
+    }
+
+    fn full<T>(taken: io::Result<T>) {
+        let error = taken.err().expect("refused");
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+    }
+
+    #[test]
+    fn a_slot_has_the_accepted_bits() {
+        let at = |segment, offset| Slot::At(Place::new(segment, offset).unwrap());
+        for (slot, bits) in [
+            (at(0, 0), 0),
+            (at(1, 2), 1 << 33 | 2),
+            (at(0, u32::MAX), 0xffff_ffff),
+            (at(Place::MAX_SEGMENT, 0), 0xffff_fffc_0000_0000),
+            (at(Place::MAX_SEGMENT, u32::MAX), 0xffff_fffc_ffff_ffff),
+            (Slot::Free { next: 0 }, 0xffff_fffe_0000_0000),
+            (Slot::Free { next: u32::MAX }, 0xffff_fffe_ffff_ffff),
+            (Slot::Reserved, 0xffff_ffff_0000_0000),
+        ] {
+            assert_eq!(slot.encode(), bits, "{slot:?}");
+            assert_eq!(Slot::decode(bits), slot);
+            if let Slot::At(_) = slot {
+                assert_eq!(bits & MARK, 0);
+                assert_eq!(Slot::decode(bits | MARK), slot, "a mark keeps the location");
+            }
+        }
+        assert_eq!(Place::MAX_SEGMENT, 0x7fff_fffe);
+        assert_eq!(Place::new(Place::MAX_SEGMENT + 1, 0), None);
+        assert_eq!(Place::new(u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn an_id_without_a_location_is_not_found() {
+        let table = Small::new();
+        assert_eq!(at(&table, 1), None, "no chunk");
+        let id = add(&table);
+        assert_eq!((id, at(&table, id)), (1, Some(place(1))));
+        // Id 0, a free one, one of a chunk that is not there, and past them all.
+        for id in [0, 2, 8, 64, u32::MAX] {
+            assert_eq!(at(&table, id), None, "{id}");
+            assert_eq!(table.release(ExtentId(id)), None, "{id}");
+        }
+        let reserved = table.take(|_| true).unwrap();
+        assert_eq!(at(&table, reserved.id().0), None);
+        assert_eq!(table.release(reserved.id()), None, "it is not placed");
+        assert_eq!(table.check(), (2, 1));
+    }
+
+    #[test]
+    fn a_released_id_is_used_again() {
+        let table = Small::new();
+        let ids: Vec<u32> = (0..5).map(|_| add(&table)).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        assert_eq!(table.release(ExtentId(2)), Some(place(2)));
+        assert_eq!(table.release(ExtentId(2)), None, "released twice");
+        assert_eq!(table.release(ExtentId(4)), Some(place(4)));
+        assert_eq!(table.check(), (3, 1));
+        assert_eq!([add(&table), add(&table), add(&table)], [4, 2, 6]);
+        assert_eq!(table.check(), (6, 1));
+    }
+
+    #[test]
+    fn an_abandoned_id_is_free_again() {
+        let table = Small::new();
+        let kept = add(&table);
+        let first = table.take(|_| true).unwrap();
+        let second = table.take(|_| true).unwrap();
+        assert_eq!((first.id().0, second.id().0), (2, 3));
+        drop(first);
+        assert_eq!(table.check(), (2, 1));
+        assert_eq!(add(&table), 2);
+        drop(second);
+        // The only id of a chunk: the chunk goes with it.
+        for _ in table.check().0..7 {
+            add(&table);
+        }
+        let above = table.take(|_| true).unwrap();
+        assert_eq!((above.id().0, table.check().1), (8, 2));
+        drop(above);
+        assert_eq!(table.check(), (7, 1));
+        assert_eq!(at(&table, kept), Some(place(kept)));
+    }
+
+    #[test]
+    fn the_lowest_chunk_with_a_free_id_is_used() {
+        let table = Small::new();
+        let ids: Vec<u32> = (0..40).map(|_| add(&table)).collect();
+        assert_eq!(ids, Vec::from_iter(1..=40));
+        assert_eq!(table.check(), (40, 6));
+        for id in [33, 9, 17, 10] {
+            table.release(ExtentId(id)).unwrap();
+        }
+        let refuse = |_| panic!("asked to grow");
+        let mut again = Vec::new();
+        for _ in 0..4 {
+            again.push(table.take(refuse).unwrap().place(place(0)).0);
+        }
+        assert_eq!(again, [10, 9, 17, 33]);
+        assert_eq!(add(&table), 41);
+    }
+
+    #[test]
+    fn only_free_top_chunks_are_returned() {
+        let table = Small::new();
+        for _ in 1..32 {
+            add(&table);
+        }
+        let release = |ids: std::ops::Range<u32>| {
+            ids.for_each(|id| assert!(table.release(ExtentId(id)).is_some()));
+            table.check()
+        };
+        assert_eq!(release(8..24), (15, 4), "free, and not at the top");
+        assert_eq!(release(25..32), (8, 4), "one id keeps the top one");
+        assert_eq!(at(&table, 24), Some(place(24)));
+        assert_eq!(release(24..25), (7, 1), "the free ones below go too");
+        assert_eq!(at(&table, 24), None);
+        assert_eq!(release(1..8), (0, 0));
+        assert_eq!(add(&table), 1);
+        assert_eq!(table.check(), (1, 1));
+    }
+
+    #[test]
+    fn a_refused_growth_changes_nothing() {
+        let table = Small::new();
+        for ids in [0, 7, 15] {
+            while table.check().0 < ids {
+                add(&table);
+            }
+            let (before, bytes, asked) = (table.check(), table.bytes(), Cell::new(0));
+            for _ in 0..3 {
+                full(table.take(|_| {
+                    asked.set(asked.get() + 1);
+                    false
+                }));
+            }
+            assert_eq!(asked.get(), 3);
+            assert_eq!((table.check(), table.bytes()), (before, bytes));
+        }
+        let released = table.release(ExtentId(3));
+        assert!(released.is_some());
+        assert_eq!(table.take(|_| false).unwrap().id().0, 3);
+    }
+
+    #[test]
+    fn growth_is_asked_for_with_no_lock_held() {
+        let table = Small::new();
+        for _ in 0..7 {
+            add(&table);
+        }
+        // What an engine that frees memory might do meanwhile.
+        let release = |_: usize| {
+            assert_eq!(table.bytes(), table.bytes());
+            table.release(ExtentId(5)).is_some()
+        };
+        assert_eq!(table.take(release).unwrap().id().0, 5);
+        assert_eq!(
+            table.check(),
+            (6, 1),
+            "a freed id is taken, and nothing added"
+        );
+        add(&table);
+
+        // Others use up what was allowed: each chunk is asked for.
+        let asked = Cell::new(0);
+        let fill = |_: usize| {
+            asked.set(asked.get() + 1);
+            if asked.get() < 3 {
+                (0..8).for_each(|_| assert!(add(&table) > 0));
+            }
+            true
+        };
+        assert_eq!(table.take(fill).unwrap().id().0, 24);
+        assert_eq!(asked.get(), 3);
+    }
+
+    #[test]
+    fn every_id_can_be_in_use() {
+        let table = Small::new();
+        assert_eq!((0..63).map(|_| add(&table)).max(), Some(63));
+        for _ in 0..2 {
+            full(table.take(|_| panic!("there is no room to ask for")));
+        }
+        assert_eq!(table.check(), (63, 8));
+        table.release(ExtentId(63)).unwrap();
+        assert_eq!(add(&table), 63);
+    }
+
+    /// The last chunk of a table of the real size, without those below it.
+    #[test]
+    fn the_last_id_does_not_wrap() {
+        let table = <ExtentTable>::new();
+        *table.chunks.lock() = 65_535;
+        for id in 0xffff_0000..=u32::MAX {
+            assert_eq!(add(&table), id);
+        }
+        full(table.take(|_| true));
+        for id in [0xffff_0000, u32::MAX] {
+            assert_eq!(at(&table, id), Some(place(id)));
+        }
+        assert_eq!(table.release(ExtentId(u32::MAX)), Some(place(u32::MAX)));
+        assert_eq!(add(&table), u32::MAX);
+        for id in 0xffff_0000..=u32::MAX {
+            table.release(ExtentId(id)).unwrap();
+        }
+        assert_eq!(*table.chunks.lock(), 65_535);
+        let last = table.chunk(65_535).unwrap();
+        assert!(last.groups.iter().all(|group| group.lock().is_none()));
+        *table.chunks.lock() = 0;
+        assert_eq!(table.check(), (0, 0));
+    }
+
+    /// What it says it allocates is what the allocator counts, and growing
+    /// needs no more than what stays.
+    #[test]
+    fn its_memory_is_counted_exactly() {
+        use crate::memory_use::{allocated_by_this_thread, peak_during};
+        // No counter of its own (many threads): nothing to measure.
+        let Some(before) = allocated_by_this_thread() else {
+            return;
+        };
+        let used = || (allocated_by_this_thread().unwrap() - before) as usize;
+        let table = <ExtentTable>::new();
+        let empty = table.bytes();
+        assert_eq!(used(), empty);
+        let asked = Cell::new(0);
+        let allow = |bytes| {
+            asked.set(bytes);
+            true
+        };
+        let (id, peak) = peak_during(|| table.take(allow).unwrap().place(place(1)));
+        assert_eq!(used(), table.bytes());
+        assert_eq!(used(), empty + asked.get());
+        assert_eq!(peak, Some(asked.get() as isize));
+        let first = asked.replace(0);
+
+        let ids: Vec<ExtentId> = Vec::with_capacity(65_536);
+        let list = ids.capacity() * size_of::<ExtentId>();
+        let ids = (0..65_535).fold(ids, |mut ids, _| {
+            ids.push(table.take(allow).unwrap().place(place(1)));
+            ids
+        });
+        assert!(asked.get() < first, "the part of the directory is there");
+        assert_eq!(asked.get(), <ExtentTable>::CHUNK_BYTES);
+        assert_eq!(used(), empty + first + asked.get() + list);
+        assert_eq!(used(), table.bytes() + list);
+
+        let (_, peak) = peak_during(|| {
+            for &id in ids.iter().chain([&id]) {
+                table.release(id).unwrap();
+            }
+        });
+        assert_eq!(peak, Some(0), "a release allocates nothing");
+        drop(ids);
+        assert_eq!(used(), table.bytes());
+        assert_eq!(used(), empty + <ExtentTable>::PART_BYTES, "the chunks went");
+        drop(table);
+        assert_eq!(used(), 0);
+    }
+
+    #[test]
+    fn its_memory_is_counted_before_a_growth_or_after_it() {
+        let table = Small::new();
+        let grown = table.bytes() + Small::PART_BYTES + Small::CHUNK_BYTES;
+        std::thread::scope(|scope| {
+            let mut chunks = table.chunks.lock();
+            let bytes = scope.spawn(|| table.bytes());
+            // Until it waits for the lock.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            table.grow(&mut chunks).unwrap();
+            drop(chunks);
+            assert_eq!(bytes.join().unwrap(), grown);
+        });
+    }
+
+    #[test]
+    fn it_takes_little_more_than_its_slots() {
+        assert_eq!(size_of::<Chunk<256>>(), 24 + 256 * 16);
+        assert_eq!(<ExtentTable>::CHUNK_BYTES, 65_536 * 8 + 32);
+        assert_eq!(<ExtentTable>::new().bytes(), 2048 * 24 + 8192);
+    }
+
+    /// The table's rules, done the plain way.
+    #[derive(Default)]
+    struct Model {
+        in_use: BTreeMap<u32, Option<Place>>,
+        /// Each chunk's free ids, the next one last.
+        free: Vec<Vec<u32>>,
+    }
+
+    impl Model {
+        fn take(&mut self, may_grow: bool) -> Option<u32> {
+            if self.free.iter().all(Vec::is_empty) {
+                let n = self.free.len() as u32;
+                if n == 8 || !may_grow {
+                    return None;
+                }
+                self.free
+                    .push((n * 8..n * 8 + 8).rev().filter(|&id| id > 0).collect());
+            }
+            let id = self.free.iter_mut().find_map(Vec::pop)?;
+            self.in_use.insert(id, None);
+            Some(id)
+        }
+
+        fn release(&mut self, id: u32) {
+            self.in_use.remove(&id).unwrap();
+            self.free[id as usize / 8].push(id);
+            let last = self.in_use.keys().last();
+            self.free
+                .truncate(last.map_or(0, |id| *id as usize / 8 + 1));
+        }
+    }
+
+    #[test]
+    fn it_does_what_the_model_does() {
+        for seed in 0..200 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (table, mut model) = (Small::new(), Model::default());
+            let mut reserved = Vec::new();
+            for step in 0..600 {
+                // Fills up and empties in turns.
+                let taking = if step / 100 % 2 == 0 { 0.7 } else { 0.3 };
+                let id = rng.gen_range(0..70);
+                if rng.gen_bool(taking) {
+                    let may_grow = rng.gen_bool(0.8);
+                    let taken = table.take(|_| may_grow).ok();
+                    let id = taken.as_ref().map(|taken| taken.id().0);
+                    assert_eq!(id, model.take(may_grow), "seed {seed}, step {step}");
+                    reserved.extend(taken);
+                } else if model.in_use.get(&id).is_some_and(Option::is_some) {
+                    assert_eq!(table.release(ExtentId(id)), model.in_use[&id]);
+                    model.release(id);
+                } else {
+                    assert_eq!(table.release(ExtentId(id)), None);
+                }
+                if !reserved.is_empty() && rng.gen_bool(0.6) {
+                    let taken = reserved.swap_remove(rng.gen_range(0..reserved.len()));
+                    if rng.gen_bool(0.2) {
+                        model.release(taken.id().0);
+                    } else {
+                        let at = place(rng.r#gen());
+                        *model.in_use.get_mut(&taken.id().0).unwrap() = Some(at);
+                        taken.place(at);
+                    }
+                }
+                for id in 0..70 {
+                    let expected = model.in_use.get(&id).copied().flatten();
+                    assert_eq!(at(&table, id), expected, "seed {seed}, step {step}");
+                }
+                assert_eq!(table.check(), (model.in_use.len(), model.free.len()));
+            }
+        }
+    }
+
+    /// Threads that take, place, find and release at random, about `keep` ids
+    /// each and then none, every `phase` steps. Gives the highest id they had.
+    fn threads<const A: usize, const B: usize, const C: usize>(
+        steps: usize,
+        phase: usize,
+        keep: usize,
+    ) -> u32 {
+        let table = ExtentTable::<A, B, C>::new();
+        let empty = table.bytes();
+        // The thread each id belongs to.
+        let owners: Vec<AtomicU32> = (0..(A * B * C).min(1 << 20)).map(|_| 0.into()).collect();
+        let (refused, highest) = (AtomicUsize::new(0), AtomicU32::new(0));
+        std::thread::scope(|scope| {
+            for thread in 1..=8 {
+                let (table, owners, refused, highest) = (&table, &owners, &refused, &highest);
+                scope.spawn(move || {
+                    let mut rng = StdRng::seed_from_u64(thread.into());
+                    let mut mine: Vec<(u32, Place)> = Vec::new();
+                    for step in 0..steps {
+                        let keep = if (step / phase).is_multiple_of(2) {
+                            keep
+                        } else {
+                            0
+                        };
+                        if mine.len() <= rng.gen_range(0..=keep) {
+                            let Ok(taken) = table.take(|_| true) else {
+                                refused.fetch_add(1, SeqCst);
+                                continue;
+                            };
+                            let id = taken.id().0;
+                            highest.fetch_max(id, SeqCst);
+                            let before = owners[id as usize].swap(thread, SeqCst);
+                            assert_eq!(before, 0, "{id} was given out twice");
+                            if rng.gen_bool(0.1) {
+                                owners[id as usize].store(0, SeqCst);
+                                drop(taken);
+                            } else {
+                                let at = Place::new(thread, rng.r#gen()).unwrap();
+                                mine.push((taken.place(at).0, at));
+                            }
+                        } else if !mine.is_empty() {
+                            let i = rng.gen_range(0..mine.len());
+                            let (id, place) = mine[i];
+                            assert_eq!(at(table, id), Some(place));
+                            if rng.gen_bool(0.7) {
+                                mine.swap_remove(i);
+                                owners[id as usize].store(0, SeqCst);
+                                assert_eq!(table.release(ExtentId(id)), Some(place));
+                            }
+                        }
+                    }
+                    for (id, place) in mine {
+                        owners[id as usize].store(0, SeqCst);
+                        assert_eq!(table.release(ExtentId(id)), Some(place));
+                    }
+                });
+            }
+        });
+        assert_eq!(table.check(), (0, 0));
+        assert_eq!(table.bytes(), empty + ExtentTable::<A, B, C>::PART_BYTES);
+        assert_eq!(refused.into_inner() > 0, A * B * C < 8 * keep);
+        highest.into_inner()
+    }
+
+    #[test]
+    fn threads_share_a_small_table() {
+        assert!(threads::<2, 2, 16>(40_000, 500, 6) > 16);
+        assert_eq!(threads::<2, 2, 6>(40_000, 500, 12), 23, "all of them");
+    }
+
+    #[test]
+    fn threads_share_a_table_of_the_real_size() {
+        let highest = threads::<256, 256, 65_536>(60_000, 20_000, 60_000);
+        assert!(highest > 65_536, "{highest} is of the first chunk");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn locks_out_of_order_panic() {
+        let table = Small::new();
+        let id = ExtentId(add(&table));
+        let panics =
+            |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+        assert!(panics(&|| assert!(
+            table.locate(id, |_| table.bytes()).is_some()
+        )));
+        assert!(panics(&|| assert!(
+            table.locate(id, |_| table.release(id)).is_some()
+        )));
+        assert!(panics(&|| assert!(
+            table.locate(id, |_| at(&table, 2)).is_some()
+        )));
+        assert!(
+            !panics(&|| assert_eq!(table.check(), (1, 1))),
+            "none stays held"
+        );
+    }
+}
+
+/// The table itself, a few ids large, in every order its threads can run in:
+///
+/// `RUSTFLAGS="--cfg kividb_loom" cargo test --release --lib tier::extent`
+///
+/// `OnceLock` is the standard one, which Loom does not see into: that a chunk
+/// of the directory is found while another is added is not explored.
+#[cfg(all(test, kividb_loom))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::Arc;
+    use loom::sync::atomic::AtomicUsize;
+    use loom::thread;
+
+    fn explore(run: impl Fn() + Send + Sync + 'static) {
+        explore_up_to(None, run);
+    }
+
+    /// With at most this many preemptions, where all of them take too long.
+    fn explore_up_to(preemptions: Option<usize>, run: impl Fn() + Send + Sync + 'static) {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = preemptions;
+        model.check(run);
+    }
+
+    fn place(n: u32) -> Place {
+        Place::new(n, n).unwrap()
+    }
+
+    type Table<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> =
+        Arc<ExtentTable<GROUP, GROUPS, CHUNKS>>;
+
+    /// A table with this many ids in use, 1 and up.
+    fn table<const A: usize, const B: usize, const C: usize>(ids: u32) -> Table<A, B, C> {
+        let table = Arc::new(ExtentTable::new());
+        for id in 1..=ids {
+            assert_eq!(add(&table, id).0, id);
+        }
+        table
+    }
+
+    fn add<const A: usize, const B: usize, const C: usize>(
+        table: &ExtentTable<A, B, C>,
+        n: u32,
+    ) -> ExtentId {
+        table.take(|_| true).unwrap().place(place(n))
+    }
+
+    /// Takes an id, finds in it what it put there, and releases it.
+    fn use_one<const A: usize, const B: usize, const C: usize>(
+        table: &ExtentTable<A, B, C>,
+        n: u32,
+    ) {
+        let id = add(table, n);
+        assert_eq!(table.locate(id, |place| place), Some(place(n)));
+        assert_eq!(table.release(id), Some(place(n)));
+    }
+
+    #[test]
+    fn a_take_against_a_release() {
+        explore(|| {
+            let table = table::<2, 2, 1>(2);
+            let other = table.clone();
+            let release = thread::spawn(move || other.release(ExtentId(1)).unwrap());
+            use_one(&table, 7);
+            assert_eq!(release.join().unwrap(), place(1));
+            assert_eq!(table.check(), (1, 1));
+        });
+    }
+
+    /// The chunk's bit is cleared for its empty list while a release puts an id
+    /// there.
+    #[test]
+    fn an_id_released_as_the_list_runs_out_is_not_lost() {
+        explore(|| {
+            let table = table::<3, 1, 1>(2);
+            let other = table.clone();
+            let release = thread::spawn(move || other.release(ExtentId(1)).unwrap());
+            let taken = table.take(|_| true).ok().map(|taken| taken.place(place(7)));
+            release.join().unwrap();
+            assert_eq!(table.check().0, 1 + usize::from(taken.is_some()));
+            if taken.is_none() {
+                use_one(&table, 7);
+            }
+        });
+    }
+
+    #[test]
+    fn two_takes_of_the_last_free_id() {
+        explore(|| {
+            let table = table::<2, 1, 1>(0);
+            let other = table.clone();
+            let take = |table: &ExtentTable<2, 1, 1>| {
+                let taken = table.take(|_| true).ok();
+                taken.map(|taken| taken.place(place(1)).0)
+            };
+            let thread = thread::spawn(move || take(&other));
+            let both = (take(&table), thread.join().unwrap());
+            assert!(
+                matches!(both, (Some(1), None) | (None, Some(1))),
+                "{both:?}"
+            );
+            assert_eq!(table.check(), (1, 1));
+        });
+    }
+
+    #[test]
+    fn three_takes_grow_the_table_as_far_as_needed() {
+        explore(|| {
+            let table = table::<2, 1, 3>(1);
+            let asked = Arc::new(AtomicUsize::new(0));
+            let take = |table: Table<2, 1, 3>, asked: Arc<AtomicUsize>| {
+                move || {
+                    let allow = |_| {
+                        asked.fetch_add(1, Relaxed);
+                        true
+                    };
+                    table.take(allow).unwrap().place(place(1)).0
+                }
+            };
+            let first = thread::spawn(take(table.clone(), asked.clone()));
+            let second = thread::spawn(take(table.clone(), asked.clone()));
+            let mut ids = [first.join().unwrap(), second.join().unwrap()];
+            ids.sort_unstable();
+            assert_eq!(ids, [2, 3]);
+            assert_eq!(table.check(), (3, 2));
+            assert!(asked.load(Relaxed) >= 1);
+        });
+    }
+
+    #[test]
+    fn a_chunk_is_returned_against_a_take() {
+        explore(|| {
+            let table = table::<2, 1, 2>(2);
+            let other = table.clone();
+            let release = thread::spawn(move || other.release(ExtentId(2)).unwrap());
+            let id = add(&table, 7);
+            release.join().unwrap();
+            assert_eq!(table.locate(id, |place| place), Some(place(7)));
+            assert_eq!(table.check(), (2, 2));
+            table.release(id).unwrap();
+            assert_eq!(table.check(), (1, 1));
+        });
+    }
+
+    #[test]
+    fn a_chunk_is_returned_once_by_its_last_two_releases() {
+        explore(|| {
+            let table = table::<1, 2, 2>(3);
+            let other = table.clone();
+            let release = thread::spawn(move || other.release(ExtentId(2)).unwrap());
+            assert_eq!(table.release(ExtentId(3)), Some(place(3)));
+            release.join().unwrap();
+            assert_eq!(table.check(), (1, 1));
+            use_one(&table, 7);
+            assert_eq!(table.check(), (1, 1));
+        });
+    }
+
+    /// The owner of an id finds it while others come and go around it. An id
+    /// that is being released is found where it was or not at all, and so is
+    /// one whose chunk is returned.
+    #[test]
+    fn a_chunk_is_returned_against_a_look() {
+        explore(|| {
+            let table = table::<2, 1, 2>(2);
+            let (release, look) = (table.clone(), table.clone());
+            let release = thread::spawn(move || release.release(ExtentId(2)).unwrap());
+            let look = thread::spawn(move || look.locate(ExtentId(2), |place| place));
+            assert_eq!(table.locate(ExtentId(1), |place| place), Some(place(1)));
+            release.join().unwrap();
+            assert!(matches!(
+                look.join().unwrap(),
+                None | Some(Place {
+                    segment: 2,
+                    offset: 2
+                })
+            ));
+            assert_eq!(table.check(), (1, 1));
+        });
+    }
+
+    #[test]
+    fn its_memory_is_counted_as_it_was_at_one_time() {
+        explore(|| {
+            let table = table::<2, 1, 1>(0);
+            let empty = table.bytes();
+            let returned = empty + ExtentTable::<2, 1, 1>::PART_BYTES;
+            let grown = returned + ExtentTable::<2, 1, 1>::CHUNK_BYTES;
+            let other = table.clone();
+            let user = thread::spawn(move || use_one(&other, 7));
+            let bytes = table.bytes();
+            assert!([empty, grown, returned].contains(&bytes), "{bytes}");
+            user.join().unwrap();
+            assert_eq!(table.bytes(), returned);
+        });
+    }
+
+    /// What `locate` runs is over before a release of the id is, or never
+    /// runs: a pin taken in it is seen by whoever released the record.
+    #[test]
+    fn a_pin_is_taken_before_the_release_or_not_at_all() {
+        explore(|| {
+            let table = table::<2, 2, 1>(2);
+            let pins = Arc::new(AtomicUsize::new(0));
+            let (other, pin) = (table.clone(), pins.clone());
+            let look = thread::spawn(move || {
+                other
+                    .locate(ExtentId(1), |_| pin.fetch_add(1, Relaxed))
+                    .is_some()
+            });
+            table.release(ExtentId(1)).unwrap();
+            let seen = pins.load(Relaxed);
+            assert_eq!(look.join().unwrap(), seen == 1);
+        });
+    }
+
+    #[test]
+    fn an_id_is_placed_or_abandoned_against_its_neighbours() {
+        explore_up_to(Some(3), || {
+            let table = table::<4, 1, 1>(1);
+            let (placed, dropped) = (table.clone(), table.clone());
+            let placed = thread::spawn(move || add(&placed, 7));
+            let dropped = thread::spawn(move || drop(dropped.take(|_| true).unwrap()));
+            assert_eq!(table.release(ExtentId(1)), Some(place(1)));
+            let id = placed.join().unwrap();
+            dropped.join().unwrap();
+            assert_eq!(table.locate(id, |place| place), Some(place(7)));
+            assert_eq!(table.check(), (1, 1));
+        });
+    }
+}

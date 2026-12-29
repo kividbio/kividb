@@ -63,6 +63,8 @@ pub fn handle(ctx: &mut Ctx) -> Option<Vec<u8>> {
             Some(resp_simple("OK"))
         }
         "set-disable-deny-scripts" => Some(resp_simple("OK")),
+        #[cfg(debug_assertions)]
+        "tier" => Some(tier(ctx)),
         "help" => Some(help()),
         _ => {
             let name = &ctx.cmd[1][..ctx.cmd[1].len().min(128)];
@@ -71,6 +73,70 @@ pub fn handle(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 String::from_utf8_lossy(name)
             )))
         }
+    }
+}
+
+/// `DEBUG TIER DEMOTE key [key ...]`: how many of the keys' values went to
+/// disk. `DEBUG TIER PROMOTED`: how many came back since the server started.
+/// `DEBUG TIER RECORDS`: how many are there. In debug builds, for tests.
+#[cfg(debug_assertions)]
+fn tier(ctx: &mut Ctx) -> Vec<u8> {
+    use crate::tier::SegmentStore as _;
+    match ctx
+        .cmd
+        .get(2)
+        .map(|sub| sub.to_ascii_uppercase())
+        .as_deref()
+    {
+        Some(b"DEMOTE") => {
+            let mut went = 0;
+            for key in &ctx.cmd[3..] {
+                match crate::store::promote::demote_for_test(ctx.store, *ctx.selected_db, key) {
+                    Ok(gone) => went += gone as i64,
+                    Err(e) => return resp_error(&format!("ERR {e}")),
+                }
+            }
+            resp_integer(went)
+        }
+        // How long a read takes from now on.
+        Some(b"SLOW") if ctx.cmd.len() == 4 => {
+            if let Some(store) = crate::tier::store() {
+                store.read_in(atoi(ctx.cmd[3]).max(0) as u64);
+            }
+            resp_simple("OK")
+        }
+        // Have values go to disk by themselves while memory use is above so
+        // many bytes: `0` for all of them, `-1` for none.
+        Some(b"KEEP") if ctx.cmd.len() == 4 => {
+            crate::store::promote::open_for_test();
+            let bytes = usize::try_from(atoi(ctx.cmd[3])).unwrap_or(usize::MAX);
+            crate::store::demote::keep(ctx.store, bytes);
+            resp_simple("OK")
+        }
+        Some(b"DEMOTED") => resp_integer(crate::store::demote::demoted() as i64),
+        Some(b"BUSY") => resp_integer(crate::store::demote::busy() as i64),
+        Some(b"CLEAN") => resp_integer(crate::store::clean::count() as i64),
+        Some(b"UNWRITTEN") => resp_integer(crate::store::demote::unwritten() as i64),
+        Some(b"LEFT") => resp_integer(crate::store::demote::left() as i64),
+        // How many of the reads to come fail.
+        Some(b"FAIL") if ctx.cmd.len() == 4 => {
+            if let Some(store) = crate::tier::store() {
+                store.fail(atoi(ctx.cmd[3]).max(0) as u64);
+            }
+            resp_simple("OK")
+        }
+        Some(b"READS") => {
+            resp_integer(crate::tier::store().map_or(0, |store| store.reads() as i64))
+        }
+        Some(b"PROMOTED") => resp_integer(crate::store::promote::promoted() as i64),
+        Some(b"RECORDS") => {
+            // Those that keys name, and not those kept for values read back.
+            let kept = crate::store::clean::count() as i64;
+            resp_integer(
+                crate::tier::store().map_or(0, |store| store.stats().records as i64) - kept,
+            )
+        }
+        _ => resp_error("ERR DEBUG TIER DEMOTE key [key ...] | PROMOTED | RECORDS"),
     }
 }
 
@@ -130,6 +196,11 @@ fn object(ctx: &mut Ctx) -> Vec<u8> {
     let Some((value, _)) = map.peek_expiring(key) else {
         return resp_error("ERR no such key");
     };
+    if let crate::store::ValueRef::OnDisk(disk) = value {
+        // Read back first; the answer is not sent.
+        disk.want();
+        return resp_null_bulk();
+    }
     let encoding = crate::commands::generics::encoding_of(value);
     let word = map.access(key).unwrap_or(0);
     let value = value.to_value();

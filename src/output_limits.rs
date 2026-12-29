@@ -345,6 +345,16 @@ impl OutputLimits {
         self.trigger.store(trigger, Relaxed);
     }
 
+    /// Whether replies to a client, `subscribed` or not, are held to a limit.
+    pub fn any_for(&self, subscribed: bool) -> bool {
+        let limit = self.get(if subscribed {
+            Class::PubSub
+        } else {
+            Class::Normal
+        });
+        limit.hard != 0 || limit.soft != 0
+    }
+
     /// Whether `len` bytes of replies could be over a limit: if not, they are
     /// within every one.
     #[inline]
@@ -438,6 +448,16 @@ pub const REDISPATCH: u8 = 1;
 /// The replies gathered in this turn have room to be over a limit: each
 /// command is preceded by [`ReplyLimit::closes_after_reply`].
 pub const WATCH: u8 = 2;
+
+/// The value of a request still arriving has been cut out of it and read into
+/// a block of its own (`big_argument`): the next command to run is that
+/// request, and is given the block's bytes for its value.
+pub const ARGUMENT: u8 = 4;
+/// That command has been given it: a command after it is another.
+pub const GIVEN: u8 = 8;
+/// At the end of a turn: the buffer ends inside an argument large enough to be
+/// cut out.
+pub const CUT: u8 = 16;
 
 /// What is due at the start of a turn whose replies go into `out`: [`WATCH`]
 /// if a buffer kept from the turn before already has room for a limit.

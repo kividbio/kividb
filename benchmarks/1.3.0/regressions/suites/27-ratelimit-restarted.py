@@ -153,6 +153,8 @@ def run(ctx):
         ctx.raw["cpus"] = {"server": srv_cpus, "checks": fg_cpus, "background": bg_cpus}
         rounds = {}
         for rate in BG_RATES:
+            if not ctx.wants("checks_per_s_bg%dk" % (rate // 1000), "p99_ms_bg%dk" % (rate // 1000)):
+                continue
             one_round(load, node.port, rate, fg_cpus, bg_cpus)  # warm-up
             fgs, bgs = [], []
             for _ in range(ROUNDS):
@@ -173,6 +175,8 @@ def run(ctx):
         ctx.raw["rounds"] = rounds
         client_cpus = ",".join(map(str, fg_cpus + bg_cpus))
         for pipeline in SET_PIPELINES:
+            if not ctx.wants("set_p%d_per_s" % pipeline):
+                continue
             args = ["-t", "set", "-d", "100", "-r", str(KEYS), "-c", "50", "--threads", "2",
                     "-P", str(pipeline)]
             set_rate(node.port, client_cpus, args)  # warm-up

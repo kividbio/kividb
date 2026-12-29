@@ -1,4 +1,4 @@
-# Metrics redis_exporter reports for Redis 8.10.3 and not for KiviDB, because KiviDB's INFO has
+# Metrics redis_exporter reports for Redis 8.12.2 and not for KiviDB, because KiviDB's INFO has
 # no field for them (yet). exporter_compat.py counts one of these as a skip on KiviDB, not a fail;
 # the check "Known gaps: up to date" fails once KiviDB reports one, so remove it from here then.
 # Measured on the default build.

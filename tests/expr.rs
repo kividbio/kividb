@@ -464,9 +464,9 @@ fn test_conditional_discount() {
 // ── Parse edge cases ──────────────────────────────────────────────────────────
 
 #[test]
-fn test_empty_expr_returns_none() {
-    assert!(parse("").is_none());
-    assert!(parse("   ").is_none());
+fn test_empty_expr_is_refused() {
+    assert!(parse("").is_err());
+    assert!(parse("   ").is_err());
 }
 
 #[test]

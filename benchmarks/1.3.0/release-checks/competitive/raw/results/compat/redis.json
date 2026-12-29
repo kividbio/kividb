@@ -1,0 +1,127 @@
+{
+ "label": "redis",
+ "server": {
+  "redis_version": "8.12.2",
+  "gcc_version": "11.4.0"
+ },
+ "modules": "ERR 'list' object has no attribute 'get'",
+ "families": [
+  {
+   "family": "strings",
+   "ok": true,
+   "evidence": "b'v'"
+  },
+  {
+   "family": "hash field expiry (HEXPIRE)",
+   "ok": true,
+   "evidence": "[1]"
+  },
+  {
+   "family": "streams + consumer groups",
+   "ok": true,
+   "evidence": "[[b'c:x', [(b'1797459731259-0', {b'a': b'1'})]]]"
+  },
+  {
+   "family": "Lua scripting (EVAL)",
+   "ok": true,
+   "evidence": "b'OK'"
+  },
+  {
+   "family": "functions (FUNCTION LOAD / FCALL)",
+   "ok": true,
+   "evidence": "1"
+  },
+  {
+   "family": "pub/sub (PUBLISH)",
+   "ok": true,
+   "evidence": "0"
+  },
+  {
+   "family": "client-side caching (CLIENT TRACKING, RESP3)",
+   "ok": true,
+   "evidence": "b'OK'"
+  },
+  {
+   "family": "JSON (JSON.SET / JSON.GET)",
+   "ok": true,
+   "evidence": "b'[1]'"
+  },
+  {
+   "family": "search: text index (FT.CREATE / FT.SEARCH)",
+   "ok": true,
+   "evidence": "[1, b'cdoc:1', [b't', b'hello world', b'n', b'5', b'g', b'red']]"
+  },
+  {
+   "family": "search: vector index (FT.SEARCH KNN)",
+   "ok": true,
+   "evidence": "[1, b'cvec:1', [b'__v_score', b'-1.19209289551e-07', b'v', b'\\xcd\\xcc\\xcc=\\xcd\\xccL>']]"
+  },
+  {
+   "family": "search: aggregation (FT.AGGREGATE)",
+   "ok": true,
+   "evidence": "[1, [b'g', b'red', b'n', b'1']]"
+  },
+  {
+   "family": "vector sets (VADD / VSIM)",
+   "ok": true,
+   "evidence": "[b'e1']"
+  },
+  {
+   "family": "time series (TS.CREATE / TS.RANGE)",
+   "ok": true,
+   "evidence": "[[1000, b'1']]"
+  },
+  {
+   "family": "Bloom filter (BF.ADD)",
+   "ok": true,
+   "evidence": "1"
+  },
+  {
+   "family": "cuckoo filter (CF.ADD)",
+   "ok": true,
+   "evidence": "1"
+  },
+  {
+   "family": "count-min sketch (CMS)",
+   "ok": true,
+   "evidence": "[1]"
+  },
+  {
+   "family": "top-k (TOPK)",
+   "ok": true,
+   "evidence": "[None]"
+  },
+  {
+   "family": "t-digest (TDIGEST)",
+   "ok": true,
+   "evidence": "b'OK'"
+  },
+  {
+   "family": "geo (GEOADD / GEOSEARCH)",
+   "ok": true,
+   "evidence": "[b'p']"
+  },
+  {
+   "family": "HyperLogLog",
+   "ok": true,
+   "evidence": "1"
+  },
+  {
+   "family": "WAIT / replication command",
+   "ok": true,
+   "evidence": "0"
+  },
+  {
+   "family": "ACL",
+   "ok": true,
+   "evidence": "b'default'"
+  },
+  {
+   "family": "cluster mode (CLUSTER INFO)",
+   "ok": false,
+   "evidence": "CLUSTER -> ERR This instance has cluster support disabled"
+  }
+ ],
+ "passed": 22,
+ "of": 23
+}

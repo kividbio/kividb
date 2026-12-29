@@ -133,7 +133,9 @@ engines_resolve_redis() {
     rm -f "$dir/redis-$REDIS_VERSION.tar.gz"; return 1
   fi
   tar -xzf "$dir/redis-$REDIS_VERSION.tar.gz" -C "$dir" || return 1
-  make -C "$dir/redis-$REDIS_VERSION" -j"$(nproc)" BUILD_TLS=no >"$dir/redis-build.log" 2>&1 || { engines_log "Redis build failed: $dir/redis-build.log"; return 1; }
+  # In src: the tarball also holds the bundled modules, which `make` at its top
+  # builds too, with tools this machine lacks. The server has vector sets built in.
+  make -C "$dir/redis-$REDIS_VERSION/src" -j"$(nproc)" BUILD_TLS=no >"$dir/redis-build.log" 2>&1 || { engines_log "Redis build failed: $dir/redis-build.log"; return 1; }
   echo "$got" > "$dir/redis-$REDIS_VERSION/SOURCE_SHA256"
   bin=$dir/redis-$REDIS_VERSION/src/redis-server
   engines_redis_ok "$bin" && echo "$bin"

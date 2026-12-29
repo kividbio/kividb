@@ -87,6 +87,9 @@ pub struct BlockingWait {
     /// `BlockingCtl::freeing` by `BlockingSlot::take_parked`).
     /// Boxed: rare, and the wait is kept small.
     offload: Option<Box<crate::deferred::Offload>>,
+    /// Nor this: values the command needs, being read back from disk
+    /// ([`hold_for_disk`]). It is dispatched again once they are there.
+    disk: Option<Box<crate::store::promote::Reads>>,
 }
 
 /// Command state captured at park time and handed back verbatim on resume,
@@ -143,6 +146,19 @@ pub enum BlockState {
         deadline: Option<std::time::Instant>,
         ticket: std::sync::Arc<crate::wait_table::Ticket>,
     },
+    /// A search across a cluster that waits for what the other masters
+    /// answer, or for slots on the move (`cluster::search`).
+    Search(Box<crate::cluster::search::Pending>),
+}
+
+impl BlockState {
+    /// The client of a command that waits for [`BlockingWait::only_a_moment`]
+    /// has shut its side for writing.
+    pub fn client_shut(&self) {
+        if let BlockState::Search(pending) = self {
+            pending.client_shut();
+        }
+    }
 }
 
 /// `CLIENT UNBLOCK id [TIMEOUT | ERROR]`: how the blocked client is to be
@@ -413,6 +429,16 @@ pub struct BlockingCtl {
     pub resume: Option<Delivery>,
     /// State the handler stashed at park time, returned to it on resume.
     pub state: Option<BlockState>,
+    /// The command that waited for values on disk, by its number on this
+    /// connection ([`BlockingSlot::runs_again`]): it was shown to `MONITOR`
+    /// when it came.
+    pub again: u64,
+    /// The values read back for the command of this number, held until another
+    /// waits, or the turn ends.
+    pub pins: (u64, crate::store::promote::Pins),
+    /// The values it waited for could not be read ([`BlockingSlot::fails`]):
+    /// its dispatch again answers so. With its number, as `again`.
+    pub failed: Option<Box<(u64, std::io::Error)>>,
     /// Set with `resume` when the client of the command being resumed went
     /// while it waited: see [`client_gone`]. Only read on a resume.
     pub gone: bool,
@@ -431,6 +457,16 @@ pub struct BlockingCtl {
     /// (`deferred::free_weighed`, #762): not a wait, so not in `parked`,
     /// which says the command has not run.
     pub(crate) freeing: Option<Box<crate::deferred::Freeing>>,
+    /// The room in a graph's backlog that a write that has run waits for
+    /// before its reply (`vector::backlog::waiting_for_room`): as `freeing`.
+    pub(crate) room: Option<crate::vector::backlog::Room>,
+    /// The value a `GET` that has run left for its connection to write from
+    /// where it is, after the reply, which is the line in front of it
+    /// (`big_reply`): as `freeing`.
+    pub(crate) value: Option<crate::types::SharedBytes>,
+    /// The block the running command's value is in, if its connection has
+    /// one for it (`big_argument`): for `SET` to keep, instead of a copy.
+    pub(crate) argument: Option<crate::types::SharedBytes>,
 }
 
 /// The connection loop's end of the parking mechanism.
@@ -531,6 +567,12 @@ impl BlockingSlot {
         &mut self.ctl
     }
 
+    /// The block the next command's value is in: see `BlockingCtl::argument`.
+    #[cold]
+    pub fn give_argument(&mut self, block: crate::types::SharedBytes) {
+        self.ctl.argument = Some(block);
+    }
+
     /// Collect what the dispatch about to run wakes, for this connection.
     #[inline(never)]
     fn collect(&mut self) {
@@ -616,6 +658,14 @@ impl BlockingSlot {
             if let Some(freeing) = self.ctl.freeing.take() {
                 return Some(BlockingWait::offload(crate::deferred::Offload::Free(
                     *freeing,
+                )));
+            }
+            if let Some(room) = self.ctl.room.take() {
+                return Some(BlockingWait::offload(crate::deferred::Offload::Room(room)));
+            }
+            if let Some(value) = self.ctl.value.take() {
+                return Some(BlockingWait::offload(crate::deferred::Offload::Value(
+                    value,
                 )));
             }
         }
@@ -748,6 +798,19 @@ impl BlockingSlot {
         self.ctl.tag_turns = Some(turns);
     }
 
+    /// The next dispatch is the command just sent back, the connection's
+    /// `nth`, run again with its values read back from disk
+    /// ([`hold_for_disk`]).
+    pub fn holds(&mut self, pins: crate::store::promote::Pins) {
+        self.ctl.pins.1.join(pins);
+    }
+
+    /// The next dispatch is the command just sent back, the connection's
+    /// `nth`: see [`Self::holds`] for what was read back for it.
+    pub fn runs_again(&mut self, nth: u64) {
+        self.ctl.again = nth;
+    }
+
     /// Clear the resume flag after the guard has fired.
     pub fn clear_resume(&mut self) {
         self.in_resume = false;
@@ -775,6 +838,13 @@ impl BlockingSlot {
             self.looked.extend(ticket.take_looked());
         }
         self.pending = Some((None, state, true));
+    }
+
+    /// [`Self::runs_again`], but what the command needs could not be read: the
+    /// next dispatch answers it with that, and is counted as any other.
+    pub fn fails(&mut self, nth: u64, e: std::io::Error) {
+        self.ctl.again = nth;
+        self.ctl.failed = Some(Box::new((nth, e)));
     }
 
     /// The client went before the dispatch that resumes its command, which a
@@ -850,6 +920,7 @@ pub fn park_with_state(
                 #[cfg(feature = "lua")]
                 tags: None,
                 offload: None,
+                disk: None,
             });
             ParkOutcome::Parked
         }
@@ -881,6 +952,7 @@ pub fn hold_for_pause(ctx: &mut crate::commands::ctx::Ctx) -> Vec<u8> {
             #[cfg(feature = "lua")]
             tags: None,
             offload: None,
+            disk: None,
         });
     }
     crate::pause::HELD_IN_GATE.to_vec()
@@ -907,8 +979,68 @@ pub fn hold_for_tags(ctx: &mut crate::commands::ctx::Ctx, busy: crate::tag_locks
             held_by_pause: false,
             tags: Some(busy),
             offload: None,
+            disk: None,
         });
     }
+}
+
+/// The reply of a client's command that needs values that are on disk, and
+/// has changed nothing (`store::promote`): it does not run now. Its
+/// connection waits for them, asleep, while its thread serves others, and
+/// dispatches it again, as one that found a script on its hash tags
+/// ([`hold_for_tags`]). `None` for a dispatch that cannot park, or whose
+/// client has gone: it only leaves the line it stood in.
+#[cold]
+pub fn hold_for_disk(ctx: &mut crate::commands::ctx::Ctx) -> Option<Vec<u8>> {
+    if client_gone(ctx) || !ctx.blocking.as_ref().is_some_and(|slot| slot.awaitable) {
+        return None;
+    }
+    let reads = crate::store::promote::begin(ctx.store)
+        .for_command(&ctx.cmd)
+        .with_the_others(ctx.store, *ctx.selected_db, &ctx.cmd);
+    hold_for(ctx, reads)
+}
+
+/// [`hold_for_disk`] for a command that needs `wanted` bytes of room, or none if
+/// it only finds memory use over `maxmemory`, while values go to disk
+/// (`store::demote`). `None` too once it has waited as long as it may.
+#[cold]
+pub fn hold_for_room(ctx: &mut crate::commands::ctx::Ctx, wanted: usize) -> Option<Vec<u8>> {
+    if client_gone(ctx) || !ctx.blocking.as_ref().is_some_and(|slot| slot.awaitable) {
+        return None;
+    }
+    let activity = ctx.client_registry.activity(ctx.client_id)?;
+    let until = crate::store::demote::deadline(&activity, wanted)?;
+    let reads = crate::store::promote::nothing()
+        .for_command(&ctx.cmd)
+        .and_room(wanted, until);
+    hold_for(ctx, reads)
+}
+
+fn hold_for(
+    ctx: &mut crate::commands::ctx::Ctx,
+    reads: crate::store::promote::Reads,
+) -> Option<Vec<u8>> {
+    let activity = ctx.client_registry.activity(ctx.client_id);
+    let nth = activity.map_or(0, |activity| activity.commands_run());
+    let slot = ctx.blocking.as_mut()?;
+    if slot.pins.0 != nth {
+        // The last one's: it has run.
+        slot.pins = (nth, Default::default());
+    }
+    // Over a wait the dropped run may have parked with.
+    slot.parked = Some(BlockingWait {
+        rxs: Vec::new(),
+        timeout: None,
+        state: None,
+        role_epoch: 0,
+        held_by_pause: false,
+        #[cfg(feature = "lua")]
+        tags: None,
+        offload: None,
+        disk: Some(Box::new(reads)),
+    });
+    Some(crate::pause::HELD_IN_GATE.to_vec())
 }
 
 thread_local! {
@@ -1236,12 +1368,45 @@ impl BlockingWait {
             #[cfg(feature = "lua")]
             tags: None,
             offload: Some(Box::new(offload)),
+            disk: None,
         }
+    }
+
+    /// The values a command needs, being read back ([`hold_for_disk`]).
+    pub fn take_disk(&mut self) -> Option<crate::store::promote::Reads> {
+        self.disk.take().map(|disk| *disk)
     }
 
     /// The work the command left for its connection ([`Self::offload`]).
     pub fn take_offload(&mut self) -> Option<crate::deferred::Offload> {
         self.offload.take().map(|offload| *offload)
+    }
+
+    /// The value a `GET` left to be written after its reply (`big_reply`).
+    pub fn take_value(&mut self) -> Option<crate::types::SharedBytes> {
+        let offload = self.offload.take()?;
+        match *offload {
+            crate::deferred::Offload::Value(value) => Some(value),
+            _ => {
+                self.offload = Some(offload);
+                None
+            }
+        }
+    }
+
+    /// The search, or the write waiting for room, that the command left
+    /// (`deferred::beside`), if that is what it left.
+    pub fn take_beside(&mut self) -> Option<crate::deferred::Offload> {
+        if !crate::deferred::is_beside(self.offload.as_deref()?) {
+            return None;
+        }
+        self.take_offload()
+    }
+
+    /// Whether the command is to be run again elsewhere, and so has taken no
+    /// time here.
+    pub fn runs_again(&self) -> bool {
+        self.offload.as_deref().is_some_and(|o| o.runs_again())
     }
 
     /// Take the state stashed at park time, so the loop can hand it to the
@@ -1285,6 +1450,16 @@ impl BlockingWait {
         )
     }
 
+    /// Whether this is the wait of a command that does not block
+    /// ([`BlockState::Search`]): the client is not listed or counted as
+    /// blocked, `CLIENT UNBLOCK` does not find it, a change of this node's
+    /// role does not end it, and a client that has only shut its side for
+    /// writing is sent the reply. Asked before
+    /// [`take_state`](Self::take_state).
+    pub fn only_a_moment(&self) -> bool {
+        matches!(self.state, Some(BlockState::Search(_)))
+    }
+
     /// Whether parking this from a resume dispatch is intended rather than a
     /// handler that forgot its resume check. Each such park awaits a new
     /// signal, so it cannot spin.
@@ -1296,6 +1471,7 @@ impl BlockingWait {
                     | BlockState::TsRead { .. }
                     | BlockState::GroupRead { .. }
                     | BlockState::StreamIds { .. }
+                    | BlockState::Search(_)
             )
         )
     }
@@ -1377,6 +1553,7 @@ mod tests {
                 #[cfg(feature = "lua")]
                 tags: None,
                 offload: None,
+                disk: None,
             }
             .wait(),
         )

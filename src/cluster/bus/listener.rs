@@ -9,10 +9,11 @@
 use crate::cluster::ClusterState;
 use crate::cluster::bus::message::{BusMessage, GossipEntry, decode, encode, exceeds_buffer_limit};
 use crate::cluster::node::{ClientIps, ClusterNode, NodeFlags, NodeId, node_id_str};
+use crate::cluster::start_check::Word;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
 /// Start the bus listener on `port` at each address of `bind`, as Redis
@@ -186,7 +187,7 @@ async fn handle_bus_connection(
                     if let Some(bytes) = reply
                         && !crate::cluster::bus::heartbeat::test_bus_muted()
                     {
-                        sock.write_all(&bytes).await?;
+                        crate::server::write_whole(&mut sock, &bytes).await?;
                         state.stats_messages_sent.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -309,7 +310,7 @@ pub fn process_message(
             state.save_soon();
 
             // Reply with our own PONG so the peer learns OUR id.
-            Some(encode(&our_pong(state, None)))
+            Some(encode(&our_pong(state, None, None)))
         }
         BusMessage::Ping {
             sender_id,
@@ -335,6 +336,7 @@ pub fn process_message(
                 if sender_flags.contains(NodeFlags::MASTER) {
                     state.note_says_master(sender_id);
                 }
+                let word = word_at_start(state, sender_flags, sender_master_id, &gossip);
                 apply_heartbeat(
                     state,
                     sender_id,
@@ -351,10 +353,16 @@ pub fn process_message(
                     gossip,
                     &slot_claims,
                 );
+                if let Some(word) = word {
+                    state.note_word_at_start(sender_id, false, word);
+                }
             }
             // Made after the PING is taken in: if the sender says it is a
             // replica and still owns slots here, the PONG says which.
-            Some(encode(&our_pong(state, member.then_some(sender_id))))
+            // Likewise if it asks whether the slots it claims are its own.
+            let asked = (member && sender_flags.contains(NodeFlags::ASKS_SLOTS))
+                .then(|| state.whose_slots(sender_id, &slot_claims));
+            Some(encode(&our_pong(state, member.then_some(sender_id), asked)))
         }
         BusMessage::Pong {
             sender_id,
@@ -379,6 +387,7 @@ pub fn process_message(
                 if sender_flags.contains(NodeFlags::MASTER) {
                     state.note_says_master(sender_id);
                 }
+                let word = word_at_start(state, sender_flags, sender_master_id, &gossip);
                 apply_heartbeat(
                     state,
                     sender_id,
@@ -399,6 +408,9 @@ pub fn process_message(
                 // never relayed, so never another node's stale view.
                 state.note_held_as_owner(sender_id, held_as_owner);
                 state.note_pong_heard(sender_id);
+                if let Some(word) = word {
+                    state.note_word_at_start(sender_id, true, word);
+                }
             }
             None
         }
@@ -607,6 +619,20 @@ pub fn process_message(
     }
 }
 
+/// What a heartbeat's `gossip` says that bears on this node's slots, while
+/// this node, just started, does not know yet that they are its own
+/// (`cluster::start_check`).
+fn word_at_start(
+    state: &ClusterState,
+    flags: NodeFlags,
+    master_id: Option<NodeId>,
+    gossip: &[GossipEntry],
+) -> Option<Word> {
+    state
+        .checking_its_slots()
+        .then(|| Word::of(state.myself(), flags, master_id, gossip))
+}
+
 /// Accept the PONG that answers our own `MEET`: the one case where a message
 /// from a node we do not know yet is taken at its word. The node is saved
 /// before it is a member (`ClusterState::admit_met_node`): this blocks on
@@ -705,10 +731,18 @@ fn apply_heartbeat(
     // The master the sender replicated here, if this heartbeat is the one
     // that makes it a master here: its claims of that master's slots at
     // that master's own epoch are a takeover at a colliding epoch (#743).
+    //
+    // Unless it is at an epoch the sender has already said it is a replica
+    // at: a takeover is above it. That is a heartbeat the sender made while
+    // it was still a master, before it gave its slots to its replica at the
+    // tie, and it came after the one that says it follows that replica (its
+    // PING and its answer to ours are on two connections). Taken for a
+    // takeover, it would have the replica give the slots back and follow
+    // the sender, each of the two then a replica of the other.
     let former_master = if sender_flags.contains(NodeFlags::MASTER) {
         state.nodes.read().get(&sender_id).and_then(|n| {
-            n.flags
-                .contains(NodeFlags::REPLICA)
+            let since_a_replica = n.said_replica_at.is_none_or(|at| config_epoch > at);
+            (n.flags.contains(NodeFlags::REPLICA) && since_a_replica)
                 .then_some(n.master_id)
                 .flatten()
         })
@@ -995,6 +1029,9 @@ fn upsert_node(
                 if master_id.is_some() {
                     entry.master_id = master_id;
                 }
+                if direct_contact {
+                    entry.said_replica_at = entry.said_replica_at.max(Some(config_epoch));
+                }
             }
         }
 
@@ -1066,14 +1103,33 @@ fn merge_gossip_entry(
 /// still be won (`ClusterState::owner_report_for`). That is a node
 /// restarted before the save of its promotion was done: see
 /// `ClusterState::promotion_to_complete`.
-fn our_pong(state: &ClusterState, to: Option<NodeId>) -> BusMessage {
+///
+/// `asked`: what this node knows of the slots of `to`, if it asked after a
+/// start (`ClusterState::whose_slots`). The PONG says it, and its gossip
+/// names the nodes that own them, whichever others it names.
+fn our_pong(
+    state: &ClusterState,
+    to: Option<NodeId>,
+    asked: Option<(NodeFlags, Vec<NodeId>)>,
+) -> BusMessage {
     let nodes = state.nodes.read();
     let me = nodes
         .get(&state.myself())
         .cloned()
         .unwrap_or_else(|| ClusterNode::new(state.myself(), String::new(), 0, 0));
 
-    let gossip = sample_gossip(&nodes, state.myself(), GOSSIP_SAMPLE);
+    let mut gossip = sample_gossip(&nodes, state.myself(), GOSSIP_SAMPLE);
+    let (word, owners) = asked.unwrap_or((NodeFlags::empty(), Vec::new()));
+    for owner in owners {
+        if !gossip.iter().any(|g| g.id == owner)
+            && let Some(n) = nodes.get(&owner)
+        {
+            gossip.push(gossip_entry(n));
+        }
+        for g in gossip.iter_mut().filter(|g| g.id == owner) {
+            g.flags |= NodeFlags::OWNS_ASKED;
+        }
+    }
     let to_is_replica = me.flags.contains(NodeFlags::MASTER)
         && to.is_some_and(|id| {
             nodes
@@ -1093,7 +1149,9 @@ fn our_pong(state: &ClusterState, to: Option<NodeId>) -> BusMessage {
         sender_cluster_port: me.cluster_port,
         sender_config_epoch: me.config_epoch,
         // A token an earlier version skips: see `ClusterState::note_vote_claims`.
-        sender_flags: me.flags & (NodeFlags::MASTER | NodeFlags::REPLICA) | NodeFlags::VOTE_CLAIMS,
+        sender_flags: me.flags & (NodeFlags::MASTER | NodeFlags::REPLICA)
+            | NodeFlags::VOTE_CLAIMS
+            | word,
         sender_master_id: me.master_id,
         sender_hostname: me.hostname.clone(),
         sender_announced_client_port: me.announced_client_port,
@@ -1102,6 +1160,22 @@ fn our_pong(state: &ClusterState, to: Option<NodeId>) -> BusMessage {
         gossip,
         slot_claims: state.my_slot_claims(),
         held_as_owner,
+    }
+}
+
+/// What a heartbeat's gossip says of `n`.
+fn gossip_entry(n: &ClusterNode) -> GossipEntry {
+    GossipEntry {
+        id: n.id,
+        ip: n.ip.clone(),
+        client_port: n.client_port,
+        cluster_port: n.cluster_port,
+        config_epoch: n.config_epoch,
+        flags: n.flags
+            & (NodeFlags::MASTER | NodeFlags::REPLICA | NodeFlags::PFAIL | NodeFlags::FAIL),
+        master_id: n.master_id,
+        hostname: n.hostname.clone(),
+        announced_client_port: n.announced_client_port,
     }
 }
 
@@ -1124,19 +1198,7 @@ pub(super) fn sample_gossip(
     myself: NodeId,
     limit: usize,
 ) -> Vec<crate::cluster::bus::GossipEntry> {
-    let entry = |n: &ClusterNode| crate::cluster::bus::GossipEntry {
-        id: n.id,
-        ip: n.ip.clone(),
-        client_port: n.client_port,
-        cluster_port: n.cluster_port,
-        config_epoch: n.config_epoch,
-        flags: n.flags
-            & (NodeFlags::MASTER | NodeFlags::REPLICA | NodeFlags::PFAIL | NodeFlags::FAIL),
-        master_id: n.master_id,
-        hostname: n.hostname.clone(),
-        announced_client_port: n.announced_client_port,
-    };
-
+    let entry = gossip_entry;
     let mut out = Vec::new();
     let mut healthy: Vec<&ClusterNode> = Vec::new();
     for n in nodes.values() {
@@ -1402,6 +1464,68 @@ mod tests {
         assert_eq!(cs.slot_owner(50), Some(r));
     }
 
+    /// A heartbeat the old master made before it gave its slots to its
+    /// replica at the tie, and that comes after the one that says it is a
+    /// replica, takes nothing back: not at the replica, which stays a
+    /// master, nor at another node.
+    #[test]
+    fn a_late_heartbeat_of_the_old_master_is_not_a_takeover() {
+        // At the replica that took over, at the epoch 7 its master a had.
+        let cs = ClusterState::new_enabled(None, 15000);
+        let a = member(&cs, None, 3, &[(0, 99)]);
+        cs.set_replica_of(a).unwrap();
+        cs.promote_self(a, 7, None, false).unwrap();
+        let me = cs.myself();
+        process_message(
+            &cs,
+            heartbeat(a, NodeFlags::REPLICA, Some(me), 7, &[]),
+            peer(),
+        );
+        process_message(
+            &cs,
+            heartbeat(a, NodeFlags::MASTER, None, 7, &[(0, 99)]),
+            peer(),
+        );
+        assert_eq!(cs.slot_owner(50), Some(me));
+        assert_eq!(cs.my_master_id(), None);
+
+        // At another node.
+        let cs = ClusterState::new_enabled(None, 15000);
+        cs.claim_slot_range(200, 299).unwrap();
+        set_my_epoch(&cs, 2);
+        let a = member(&cs, None, 3, &[(0, 99)]);
+        let r = member(&cs, Some(a), 0, &[]);
+        for (id, flags, master, claims) in [
+            (r, NodeFlags::MASTER, None, vec![(0, 99)]),
+            (a, NodeFlags::REPLICA, Some(r), vec![]),
+            (a, NodeFlags::MASTER, None, vec![(0, 99)]),
+        ] {
+            process_message(&cs, heartbeat(id, flags, master, 7, &claims), peer());
+            assert_eq!(cs.slot_owner(50), Some(r));
+        }
+
+        // A takeover of r by a, at an epoch r took unannounced but to this
+        // node, is one: above the epoch a said it was a replica at, whatever
+        // gossip has raised a's to.
+        process_message(
+            &cs,
+            heartbeat(a, NodeFlags::REPLICA, Some(r), 7, &[]),
+            peer(),
+        );
+        process_message(
+            &cs,
+            heartbeat(r, NodeFlags::MASTER, None, 8, &[(0, 99)]),
+            peer(),
+        );
+        cs.nodes.write().get_mut(&a).unwrap().config_epoch = 8;
+        process_message(
+            &cs,
+            heartbeat(a, NodeFlags::MASTER, None, 8, &[(0, 99)]),
+            peer(),
+        );
+        assert_eq!(cs.slot_owner(50), Some(a));
+    }
+
     /// A master that refuses a vote because it knows a newer owner of slots
     /// the candidate claims answers with an `UPDATE` naming that owner, its
     /// epoch and its slots; the vote is not spent (#742). A request whose
@@ -1536,7 +1660,7 @@ mod tests {
         // An earlier version's heartbeat, after a downgrade: forgotten.
         process_message(&cs, heartbeat(x, NodeFlags::MASTER, None, 1, &[]), peer());
         assert!(!cs.decides_on_claims(&x));
-        let BusMessage::Pong { sender_flags, .. } = our_pong(&cs, None) else {
+        let BusMessage::Pong { sender_flags, .. } = our_pong(&cs, None, None) else {
             panic!()
         };
         assert!(sender_flags.contains(NodeFlags::VOTE_CLAIMS));

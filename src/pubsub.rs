@@ -857,6 +857,7 @@ impl Subscriptions {
             // commands do not go through the eviction a write does.
             if crate::commands::handler::check_memory_limit()
                 && crate::eviction::policy() == crate::eviction::Policy::NoEviction
+                && !crate::store::demote::makes_room()
             {
                 return b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_vec();
             }

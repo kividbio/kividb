@@ -349,8 +349,11 @@ fn blocked_subscribed_and_monitoring_clients_are_kept() {
         let V::Str(line) = monitor.read() else {
             panic!("{io}: MONITOR");
         };
+        // Or the `BLPOP`, sent first and read only once `MONITOR` was on.
         assert!(
-            line.contains("\"PING\"") || line.contains("LPUSH"),
+            ["\"PING\"", "LPUSH", "BLPOP"]
+                .iter()
+                .any(|command| line.contains(command)),
             "{io}: {line}"
         );
         // The client that was blocked is a client like any other once it

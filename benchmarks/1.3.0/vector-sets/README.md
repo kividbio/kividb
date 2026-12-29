@@ -98,6 +98,9 @@ From `cargo test --release --lib vector::quant::tests::kernel_timings -- --ignor
 
 - **Memory:** NOQUANT takes the same bytes as master. Q8 takes 3.6-3.8x less than f32 at 768-1536 dimensions
   (2.5-2.7x at 128, where per-element overhead weighs more). BIN takes 15-22x less.
+  These runs were made before #710: a set of 4,096 elements or more also holds an
+  HNSW graph now, so 50,000 768-d vectors take 1,255 B each as Q8 (2.5x less than
+  f32) and 551.9 B as BIN (5.7x less); `../regressions` suite 09 records them.
 - **Q8 recall:** KiviDB's Q8 recall@10 equals Redis's Q8 `TRUTH` recall at every point (0.956-0.975), as both
   quantize with the same formulas. Stored values can differ from Redis's in the last bit, since KiviDB computes the
   norm in f64 and Redis in f32; over 54,000 `VSIM` scores against Redis 8.10.3, the largest difference was 5.6e-7.

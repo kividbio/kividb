@@ -1,0 +1,43 @@
+# client queue as it ran (SRV=<engine-ip>), in this order; the lines were run one at a time by queue.sh
+R=r1 ./growth.sh kividb-1.3.0 100 1000000,5000000,10000000,25000000,50000000
+R=r1 ./growth.sh kividb-1.3.0 1024 1000000,5000000,10000000,25000000,50000000
+R=r1 ./growth.sh kividb-1.2.2 100 1000000,5000000,10000000,25000000,50000000
+R=r1 ./growth.sh kividb-1.2.2 1024 1000000,5000000,10000000,25000000,50000000
+R=r1 ./snapshot.sh kividb-1.3.0
+R=r1 ./snapshot.sh kividb-1.2.2
+R=r1 ./evict.sh kividb-1.3.0
+R=r1 ./evict.sh kividb-1.2.2
+R=r1 PROBE=300 ./defrag.sh kividb-1.3.0 5000000 100
+R=r1 PROBE=300 ./defrag.sh kividb-1.2.2 5000000 100
+R=r2 ./growth.sh kividb-1.2.2 100 1000000,5000000,10000000,25000000,50000000
+R=r2 ./growth.sh kividb-1.2.2 1024 1000000,5000000,10000000,25000000,50000000
+R=r2 ./growth.sh kividb-1.3.0 100 1000000,5000000,10000000,25000000,50000000
+R=r2 ./growth.sh kividb-1.3.0 1024 1000000,5000000,10000000,25000000,50000000
+R=r2 ./snapshot.sh kividb-1.2.2
+R=r2 ./snapshot.sh kividb-1.3.0
+R=r2 ./evict.sh kividb-1.2.2
+R=r2 ./evict.sh kividb-1.3.0
+R=r2 PROBE=300 ./defrag.sh kividb-1.2.2 5000000 100
+R=r2 PROBE=300 ./defrag.sh kividb-1.3.0 5000000 100
+R=r3 ./growth.sh kividb-1.3.0 100 1000000,5000000,10000000,25000000,50000000
+R=r3 ./growth.sh kividb-1.3.0 1024 1000000,5000000,10000000,25000000,50000000
+R=r3 ./growth.sh kividb-1.2.2 100 1000000,5000000,10000000,25000000,50000000
+R=r3 ./growth.sh kividb-1.2.2 1024 1000000,5000000,10000000,25000000,50000000
+R=r3 ./snapshot.sh kividb-1.3.0
+R=r3 ./snapshot.sh kividb-1.2.2
+R=r3 ./evict.sh kividb-1.3.0
+R=r3 ./evict.sh kividb-1.2.2
+R=r3 PROBE=300 ./defrag.sh kividb-1.3.0 5000000 100
+R=r3 PROBE=300 ./defrag.sh kividb-1.2.2 5000000 100
+R=r1 REPS=3 ./loadtime.sh kividb-1.3.0 kividb-1.2.2
+R=r4 ./snapshot.sh kividb-1.2.2
+R=r4 ./snapshot.sh kividb-1.3.0
+R=r4 ./growth.sh kividb-1.2.2 100 1000000,5000000,10000000,25000000,50000000
+R=r4 ./growth.sh kividb-1.3.0 100 1000000,5000000,10000000,25000000,50000000
+OUT=/var/tmp/mem-t32 R=t32 ARGS="--threads 32" ./snapshot.sh kividb-1.3.0
+OUT=/var/tmp/mem-t32 R=t32 ARGS="--threads 32" ./growth.sh kividb-1.3.0 100 1000000,5000000,10000000,25000000,50000000
+STOP
+# then, on the engine VM (memtier beside the engine, see NOTES.md), warefeats memory cells:
+./warefeats.sh <engine-private-ip> 25 full kividb-1.3.0-run1 kividb-1.2.2-run1
+./warefeats.sh <engine-private-ip> 25 full kividb-1.2.2-run2 kividb-1.3.0-run2
+./warefeats.sh <engine-private-ip> 25 full kividb-1.3.0-run3 kividb-1.2.2-run3

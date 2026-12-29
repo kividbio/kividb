@@ -1,7 +1,7 @@
 name: Client smoke suite
-# scripts/client_smoke: the same 99 commands through nine Redis clients (redis-py, valkey-glide,
+# scripts/client_smoke: the same 103 commands through nine Redis clients (redis-py, valkey-glide,
 # ioredis, node-redis, Jedis, Lettuce, go-redis, StackExchange.Redis, redis-rs), over RESP2 and RESP3,
-# against Redis 8.10.3 and against KiviDB. It fails when a client gets another answer from KiviDB
+# against Redis 8.12.2 and against KiviDB. It fails when a client gets another answer from KiviDB
 # than from Redis, outside the cases listed in scripts/client_smoke/reported.json. The matrix is in
 # the job summary. The suite begins with FLUSHALL; here both servers are fresh containers.
 #
@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      REDIS_IMAGE: redis:8.10.3@sha256:1f88291b4c57bdf249f02eb085a8669889b2d2954e91d4de5118a5da6b78dd53
+      REDIS_IMAGE: redis:8.12.2@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

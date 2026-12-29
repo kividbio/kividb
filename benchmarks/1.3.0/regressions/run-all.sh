@@ -4,6 +4,8 @@
 #   run-all.sh --candidate <path-to-kividb | tag> [--label NAME] [--only 01,04]
 #              [--engines v1_2_2,candidate,redis] [--record] [--candidate-commit SHA]
 #              [--candidate-full <path-to-kividb built with lua,tls | tag>] [--min-cpus-only]
+#              [--previous <tag | path>] [--previous-full <path>] [--previous-tag vX.Y.Z]
+#              [--previous-commit SHA] [--pair-until <epoch seconds>]
 #   FULL=1 run-all.sh ...      also the long configurations (17.5M keys with EX)
 #
 # A suite that declares Suite(..., min_cpus=N) is not run on a machine with
@@ -14,6 +16,15 @@
 #
 # Configurations that need scripts (Config(lua=True)) run v1.2.2's `full`
 # build and the --candidate-full binary; without it they are skipped.
+#
+# --previous: the release before the candidate's. The configurations with a
+# failed row, and the two that always do (lib/compare.py PAIR_ALWAYS), then run
+# again, it and the candidate in turn, five rounds each, and compare.py judges
+# those rows a second time between the two (README.md, "Judged again beside the
+# previous release"). A tag is its release tarball; for a build of it given as
+# paths, say which with --previous-tag. --pair-until: no pair is started or left
+# running past that time; one that is not finished clears nothing and makes the
+# run INVALID.
 #
 # Each suite runs against v1.2.2 (the release tarball, SHA-256 checked), the
 # candidate and Redis 8.10.x, one server at a time on this machine, each
@@ -33,6 +44,7 @@ export REGRESS_LIB=$here/lib
 # shellcheck source=lib/engines.sh
 source "$here/lib/engines.sh"
 
+PREVIOUS= PREVIOUS_FULL= PREVIOUS_TAG= PREVIOUS_COMMIT= PAIR_UNTIL=
 CANDIDATE= CANDIDATE_FULL= LABEL= ONLY= ENGINES=v1_2_2,candidate,redis RECORD= CAND_COMMIT= MIN_ONLY=0
 REFERENCE_TAG=${REFERENCE_TAG:-v1.2.2}
 SUITE_TIMEOUT=${SUITE_TIMEOUT:-1800}
@@ -46,11 +58,25 @@ while [ $# -gt 0 ]; do
     --record) RECORD=--record; shift ;;
     --candidate-commit) CAND_COMMIT=$2; shift 2 ;;
     --min-cpus-only) MIN_ONLY=1; shift ;;
-    -h | --help) sed -n '2,29p' "$0"; exit 0 ;;
+    --previous) PREVIOUS=$2; shift 2 ;;
+    --previous-full) PREVIOUS_FULL=$2; shift 2 ;;
+    --previous-tag) PREVIOUS_TAG=$2; shift 2 ;;
+    --previous-commit) PREVIOUS_COMMIT=$2; shift 2 ;;
+    --pair-until) PAIR_UNTIL=$2; shift 2 ;;
+    -h | --help) sed -n '2,40p' "$0"; exit 0 ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$CANDIDATE" ] || { echo "--candidate <path|tag> is required" >&2; exit 2; }
+if [ -n "$PREVIOUS" ]; then
+  [ -z "$RECORD" ] || { echo "--record and --previous do not go together: a baseline is recorded from the first judgement" >&2; exit 2; }
+  [ -f "$PREVIOUS" ] || PREVIOUS_TAG=$PREVIOUS
+  [ -n "$PREVIOUS_TAG" ] || { echo "--previous <path> needs --previous-tag" >&2; exit 2; }
+  if [ -f "$PREVIOUS" ] && [ -z "$PREVIOUS_FULL" ] && [ -n "$CANDIDATE_FULL" ]; then
+    echo "--previous <path> needs --previous-full beside --candidate-full" >&2; exit 2
+  fi
+  case ${PAIR_UNTIL:-0} in *[!0-9]*) echo "--pair-until takes seconds since the epoch" >&2; exit 2 ;; esac
+fi
 [ "$(uname -s)" = Linux ] || { echo "Linux only (VmRSS, io_uring)" >&2; exit 2; }
 for e in ${ENGINES//,/ }; do
   case $e in v1_2_2 | candidate | redis) ;; *) echo "unknown engine $e" >&2; exit 2 ;; esac
@@ -95,6 +121,12 @@ if [ -n "$CANDIDATE_FULL" ]; then
   FULLBIN[candidate]=$(engines_resolve_candidate "$CANDIDATE_FULL" "$REGRESS_CACHE/releases" full)
 fi
 BIN[redis]=$(engines_resolve_redis "$REGRESS_CACHE/redis")
+if [ -n "$PREVIOUS" ]; then
+  BIN[previous]=$(engines_resolve_candidate "$PREVIOUS" "$REGRESS_CACHE/releases")
+  if [ -n "$CANDIDATE_FULL" ]; then
+    FULLBIN[previous]=$(engines_resolve_candidate "${PREVIOUS_FULL:-$PREVIOUS}" "$REGRESS_CACHE/releases" full)
+  fi
+fi
 KIND[v1_2_2]=kividb KIND[candidate]=kividb KIND[redis]=redis
 # redis-cli and redis-benchmark of the same build, for the suites that drive them.
 export REGRESS_REDIS_SERVER=${BIN[redis]}
@@ -150,7 +182,7 @@ vm_size() {
 }
 
 # Assigned empty: under set -u an unassigned associative array is "unbound".
-declare -A SECS=() NEEDS_MORE=() BELOW_MIN=() SUITE_MIN=()
+declare -A CSECS=() SECS=() NEEDS_MORE=() BELOW_MIN=() SUITE_MIN=()
 SKIPPED=()
 # The CPUs this run may use: the affinity count (nproc), capped by a cgroup
 # CPU quota (cpu.max "<quota> <period>", floored). env.json records this one.
@@ -213,12 +245,13 @@ for f in "${SUITES[@]}"; do
       SKIPPED+=("$suite/$name")
       continue
     fi
-    "$PYTHON" -c 'import json,sys;c=json.loads(sys.argv[1]);print(json.dumps({"suite":sys.argv[2],"config":c["name"],"engines":c["engines"]}))' \
+    "$PYTHON" -c 'import json,sys;c=json.loads(sys.argv[1]);print(json.dumps({"suite":sys.argv[2],"config":c["name"],"engines":c["engines"],"lua":bool(c.get("lua"))}))' \
       "$cfg" "$suite" >>"$EXPECTED"
     for e in $engs; do
       want_engine "$e" || continue
       echo "--- $suite $name $e"
       ran=$((ran + 1))
+      e0=$(date +%s)
       bin=${BIN[$e]}
       [ "$lua" = 1 ] && [ -n "${FULLBIN[$e]:-}" ] && bin=${FULLBIN[$e]}
       srv=()
@@ -240,6 +273,7 @@ for f in "${SUITES[@]}"; do
       [ $rc -eq 0 ] || fail "$suite $name $e: suite exited $rc"
       tail -c 65536 "$ENGINE_LOG" >"$WORK/raw/logs/$suite-$name-$e.log" 2>/dev/null || true
       engine_stop
+      CSECS[$suite/$name/$e]=$(($(date +%s) - e0))
     done
   done <<<"$cfgs"
   SECS[$suite]=$(($(date +%s) - s0))
@@ -345,6 +379,117 @@ json.dump(env, open(out, "w"), indent=1)
 EOF
 }
 
+# ── Again beside the previous release ────────────────────────────────────
+# What compare.py plans from the results so far, a configuration at a time, its
+# rounds together: a machine drifts over hours, and a pair must not.
+pair_left() { if [ "${PAIR_UNTIL:-0}" -gt 0 ]; then echo $((PAIR_UNTIL - $(date +%s))); else echo 999999; fi; }
+pair_run() { # build bin suite config io threads self_hosted rows out -> 0 if the suite ran
+  local build=$1 bin=$2 suite=$3 name=$4 io=$5 threads=$6 selfh=$7 rows=$8 out=$9 rc=0 left
+  local srv=()
+  left=$(pair_left)
+  [ "$left" -gt 0 ] || return 1
+  if [ "$selfh" = 1 ]; then
+    ENGINE_LOG=/dev/null
+  else
+    engine_start kividb "$bin" "$io" "$threads" || return 1
+    srv=(--port "$ENGINE_PORT" --pid "$ENGINE_PID")
+  fi
+  left=$(pair_left)  # again: the server took its time to start
+  if [ "$left" -le 0 ]; then engine_stop; return 1; fi
+  # --engine candidate for both: a suite may do something else for v1.2.2.
+  REGRESS_ROWS=$rows timeout $((left < SUITE_TIMEOUT ? left : SUITE_TIMEOUT)) "$PYTHON" "$here/suites/$suite.py" \
+    --config "$name" --engine candidate --kind kividb "${srv[@]}" --bin "$bin" --out "$out" </dev/null &
+  CHILD=$!
+  wait "$CHILD" || rc=$?
+  CHILD=
+  reap_nodes
+  [ $rc -eq 0 ] || tail -c 65536 "$ENGINE_LOG" >"$WORK/raw/logs/paired-$build-$suite-$name.log" 2>/dev/null || true
+  engine_stop
+  # The time covers the whole round: one that ended past it does not count.
+  [ "$(pair_left)" -gt 0 ] || return 1
+  return $rc
+}
+if [ -n "$PREVIOUS" ]; then
+  echo "=== again beside $PREVIOUS_TAG"
+  p0=$(date +%s)
+  : >"$WORK/stopped.tsv"
+  "$PYTHON" "$here/lib/compare.py" "$OUT" --baseline "$here/baseline.json" --plan-pairs >"$WORK/plan.tsv"
+  PAIR_N=$("$PYTHON" -c 'import sys; sys.path.insert(0, sys.argv[1]); import compare; print(compare.PAIR_ROUNDS)' "$here/lib")
+  # The ones that always run come first, then the quickest: what time is left
+  # judges as many rows as it can.
+  while IFS=$'\t' read -r config rows why; do
+    key=1
+    [ "$why" != always ] || key=0
+    printf '%s\t%s\t%s\t%s\n' "$key" "${CSECS[$config/candidate]:-0}" "$config" "$rows"
+  done <"$WORK/plan.tsv" | sort -n -k1,1 -k2,2 >"$WORK/order.tsv"
+  while IFS=$'\t' read -r _ took config rows <&3; do
+    suite=${config%%/*} name=${config#*/}
+    [ "$rows" != "*" ] || rows=
+    IFS=$'\t' read -r io threads selfh lua < <("$PYTHON" "$here/suites/$suite.py" --configs </dev/null | "$PYTHON" -c '
+import json, sys
+c = next(c for c in map(json.loads, sys.stdin) if c["name"] == sys.argv[1])
+print(c["io"], c["threads"], int(c.get("self_hosted", False)), int(c.get("lua", False)), sep="\t")' "$name")
+    pb=${BIN[previous]} cb=${BIN[candidate]}
+    if [ "$lua" = 1 ]; then pb=${FULLBIN[previous]} cb=${FULLBIN[candidate]}; fi
+    echo "--- $config: ${rows:-every row}; $(pair_left) s left"
+    # Not begun when a round would not fit, going by the first run's time.
+    if [ "$(pair_left)" -lt $((2 * took)) ]; then
+      printf '%s\tno time left: not begun\n' "$config" >>"$WORK/stopped.tsv"
+      echo "!!! $config: no time left" >&2
+      continue
+    fi
+    for ((r = 1; r <= PAIR_N; r++)); do
+      r0=$(date +%s)
+      order="previous candidate"
+      [ $((r % 2)) = 1 ] || order="candidate previous"
+      for b in $order; do
+        bin=$pb
+        [ "$b" = previous ] || bin=$cb
+        po=$WORK/pair/$suite-$name-$b-$r
+        mkdir -p "$po"
+        if ! pair_run "$b" "$bin" "$suite" "$name" "$io" "$threads" "$selfh" "$rows" "$po" >"$po/log" 2>&1; then
+          tail -3 "$po/log" >&2 || true
+          why="round $r of the $b build failed"
+          [ "$(pair_left)" -gt 0 ] || why="time ran out in round $r of $PAIR_N"
+          printf '%s\t%s\n' "$config" "$why" >>"$WORK/stopped.tsv"
+          echo "!!! $config: $why" >&2
+          break 2
+        fi
+        "$PYTHON" -c '
+import json, sys
+for l in open(sys.argv[1]):
+    print(json.dumps(dict(json.loads(l), round=int(sys.argv[2]), build=sys.argv[3])))' \
+          "$po/results.jsonl" "$r" "$b" >>"$WORK/raw/paired.jsonl"
+      done
+      each=$(($(date +%s) - r0))
+      if [ "$r" -lt "$PAIR_N" ] && [ "$(pair_left)" -lt $((each * (PAIR_N - r))) ]; then
+        printf '%s\tno time left for the last %s rounds, of %s s each\n' "$config" $((PAIR_N - r)) "$each" >>"$WORK/stopped.tsv"
+        echo "!!! $config: no time left after round $r" >&2
+        break
+      fi
+    done
+  done 3<"$WORK/order.tsv"
+  "$PYTHON" - "$OUT/env.json" "$PREVIOUS_TAG" "$PREVIOUS_COMMIT" "$PREVIOUS" "$(($(date +%s) - p0))" \
+    "${PAIR_UNTIL:-0}" "$WORK/stopped.tsv" "${BIN[previous]}" "${FULLBIN[previous]:-}" <<'EOF'
+import hashlib, json, os, re, sys
+path, tag, commit, given, secs, until, stopped, b, bfull = sys.argv[1:10]
+def about(p):
+    data = open(os.path.realpath(p), "rb").read()
+    m = re.search(rb"rustc version ([0-9][0-9A-Za-z.\-]*)", data)
+    return {"path": p, "sha256": hashlib.sha256(data).hexdigest(), "rustc": m.group(1).decode() if m else None}
+env = json.load(open(path))
+env["paired"] = {
+    "previous_tag": tag, "previous_commit": commit or None,
+    "previous_build": "built from its tag" if os.path.isfile(given) else "its release tarball",
+    "seconds": int(secs), "until": int(until) or None,
+    "engines": {k: about(p) for k, p in (("previous", b), ("previous_full", bfull)) if p},
+    "stopped": [dict(zip(("config", "why"), l.rstrip("\n").split("\t"))) for l in open(stopped)]}
+json.dump(env, open(path, "w"), indent=1)
+EOF
+  if [ -f "$WORK/raw/paired.jsonl" ]; then cp "$WORK/raw/paired.jsonl" "$OUT/"; fi
+  echo "=== beside $PREVIOUS_TAG took $(($(date +%s) - p0)) s"
+fi
+
 # One small tarball of the raw files; the summaries next to it.
 cp "$OUT/env.json" "$WORK/raw/"
 [ -f "$OUT/results.jsonl" ] && cp "$OUT/results.jsonl" "$WORK/raw/"
@@ -356,6 +501,6 @@ set +e
 cmp=$?
 set -e
 [ $cmp -ne 0 ] && status=$cmp
-rm -f "$OUT/results.jsonl"  # it is inside raw.tar.gz
+rm -f "$OUT/results.jsonl" "$OUT/paired.jsonl"  # they are inside raw.tar.gz
 echo "results: $OUT"
 exit $status

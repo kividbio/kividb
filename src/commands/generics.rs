@@ -196,6 +196,12 @@ pub(crate) fn encoding_of(value: ValueRef<'_>) -> &'static str {
         ValueRef::List(list) => list.read().encoding().name(),
         // The form it is really kept in (#297).
         ValueRef::Set(set) => set.read().encoding().name(),
+        // With member TTLs, an array or a block is a `listpackex`, as Redis
+        // 8.12 names it.
+        ValueRef::SetEx(set) => match set.read().members.encoding() {
+            crate::member_set::Encoding::Hashtable => "hashtable",
+            _ => "listpackex",
+        },
         // The form it is really kept in: a block, or a table and a tree.
         ValueRef::SortedSet(zset) => zset.read().encoding().name(),
         // The form it is really kept in: a block, or a table. With a field
@@ -342,7 +348,6 @@ fn sort_patterns<'a>(cmd: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> + 'a
 
 /// Whether `SORT` or `SORT_RO` `cmd` reads keys it does not name: it has a
 /// `BY` or `GET` pattern with a `*` (`tag_locks::walks`).
-#[cfg(feature = "lua")]
 pub(crate) fn sort_reads_keys_it_does_not_name(cmd: &[&[u8]]) -> bool {
     sort_pattern_outside(cmd, |_| false).is_some()
 }
@@ -439,6 +444,49 @@ fn sort_pattern_value(ctx: &Ctx, pat: &[u8], elem: &[u8]) -> Option<Vec<u8>> {
             _ => None,
         };
     }
+}
+
+/// Whether `key`'s value is on disk and an index may want it under the name or
+/// in the database it is about to get: it is read back before anything
+/// changes, and the command runs again (`store::promote`).
+fn an_index_needs(ctx: &Ctx, db: usize, key: &[u8]) -> bool {
+    !ctx.index_store.none() && read_lock!(store::get_shard(&ctx.store[db], key)).want(key)
+}
+
+/// What `RENAME` took from one key, put under `dst` in the same database:
+/// the value, its time to live, and whether the key is kept out of eviction
+/// (`BLESS`), as in Redis; what `dst` had of them goes. A value on disk stays
+/// there. Returns whether it is a time series.
+fn put_renamed(store: &store::Store, db: usize, taken: store::Taken, dst: &[u8]) -> bool {
+    let expires = taken.expires();
+    let blessed = taken.blessed();
+    let src: Box<[u8]> = taken.key().into();
+    let shard = store::get_shard(&store[db], dst);
+    let mut series = false;
+    let replaced = match taken.into_on_disk() {
+        Ok(at) => {
+            let at = store::promote::handed_over(at, (&src, db), (dst, db));
+            let mut map = write_lock!(shard);
+            let replaced = map.insert_on_disk(dst, at, expires);
+            if map.is_blessed(dst).unwrap_or(false) != blessed {
+                map.set_blessed(dst, blessed);
+            }
+            replaced
+        }
+        Err(taken) => {
+            let value = taken.into_value();
+            series = matches!(value, KiviDBValue::TimeSeries(_));
+            let mut map = write_lock!(shard);
+            let replaced = map.insert_expiring(dst, value, expires);
+            if map.is_blessed(dst).unwrap_or(false) != blessed {
+                map.set_blessed(dst, blessed);
+            }
+            replaced
+        }
+    };
+    // With the shard unlocked.
+    drop(replaced);
+    series
 }
 
 pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
@@ -762,7 +810,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             let db_ref = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db_ref, key);
-            let expires = match read_lock!(shard).get_expiring(key) {
+            let expires = match read_lock!(shard).look(key) {
                 None => {
                     crate::stats::record_miss();
                     return Some(resp_integer(-2)); // key does not exist
@@ -812,8 +860,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
             let map = read_lock!(shard);
-            match map.get(key) {
-                Some(v) => {
+            match map.look(key) {
+                Some((v, _)) => {
                     crate::stats::record_hit();
                     Some(resp_simple(v.type_name()))
                 }
@@ -937,7 +985,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
-            let expires = match read_lock!(shard).get_expiring(key) {
+            let expires = match read_lock!(shard).look(key) {
                 None => {
                     crate::stats::record_miss();
                     return Some(resp_integer(-2));
@@ -979,31 +1027,18 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 });
             }
 
+            if an_index_needs(ctx, db, &src) {
+                return Some(resp_null_bulk());
+            }
             // The number src's document has in each index, for dst's to
             // keep its place (`vector::renamed`).
             crate::vector::renaming(ctx.index_store, db, &src);
-            // Read + remove from src, with its time to live
-            let (value, expiry) = {
-                let shard = store::get_shard(db_ref, &src);
-                let mut map = write_lock!(shard);
-                match map.remove(src.as_slice()) {
-                    Some(v) => {
-                        let expiry = v.expires();
-                        (v.into_value(), expiry)
-                    }
-                    None => return Some(resp_error("ERR no such key")),
-                }
+            // Remove from src, with its time to live
+            let removed = write_lock!(store::get_shard(db_ref, &src)).remove(src.as_slice());
+            let Some(taken) = removed else {
+                return Some(resp_error("ERR no such key"));
             };
-
-            // Write to dst, the time to live going with the value: the one
-            // dst had, if any, goes.
-            let series = matches!(value, KiviDBValue::TimeSeries(_));
-            {
-                let shard = store::get_shard(db_ref, &dst);
-                let mut map = write_lock!(shard);
-                map.insert_expiring(&*dst, value, expiry);
-            }
-            if series {
+            if put_renamed(ctx.store, db, taken, &dst) {
                 crate::commands::ts::renamed(ctx, &src, &dst);
             }
             notify(ctx.pubsub, db, KS_GENERIC, "rename_from", &src);
@@ -1024,14 +1059,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let db_ref = &ctx.store[db];
 
             // Check src exists
-            let (src_value, expiry) = {
-                let shard = store::get_shard(db_ref, &src);
-                let map = read_lock!(shard);
-                match map.get_expiring(src.as_slice()) {
-                    Some((v, expiry)) => (v.to_value(), expiry),
-                    None => return Some(resp_error("ERR no such key")),
-                }
-            };
+            if !read_lock!(store::get_shard(db_ref, &src)).contains_key(&src) {
+                return Some(resp_error("ERR no such key"));
+            }
 
             // Check dst does NOT exist
             {
@@ -1042,19 +1072,17 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 }
             }
 
+            if an_index_needs(ctx, db, &src) {
+                return Some(resp_null_bulk());
+            }
             // Remove src, write dst; the number src's document has in each
             // index goes to dst's (`vector::renamed`).
             crate::vector::renaming(ctx.index_store, db, &src);
-            {
-                let shard = store::get_shard(db_ref, &src);
-                write_lock!(shard).remove(src.as_slice());
-            }
-            let series = matches!(src_value, KiviDBValue::TimeSeries(_));
-            {
-                let shard = store::get_shard(db_ref, &dst);
-                write_lock!(shard).insert_expiring(&*dst, src_value, expiry);
-            }
-            if series {
+            let removed = write_lock!(store::get_shard(db_ref, &src)).remove(src.as_slice());
+            let Some(taken) = removed else {
+                return Some(resp_error("ERR no such key"));
+            };
+            if put_renamed(ctx.store, db, taken, &dst) {
                 crate::commands::ts::renamed(ctx, &src, &dst);
             }
             notify(ctx.pubsub, db, KS_GENERIC, "rename_from", &src);
@@ -1113,16 +1141,19 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
 
             // Read source value, and its time to live
-            let (value, expiry) = {
+            let (value, expiry, blessed) = {
                 let db_ref = &ctx.store[src_db];
                 let shard = store::get_shard(db_ref, &src_key);
                 let map = read_lock!(shard);
                 match map.get_expiring(src_key.as_slice()) {
+                    // Read back first; the answer is not sent.
+                    Some((ValueRef::OnDisk(_), _)) => return Some(resp_integer(0)),
                     // A copy of its own, not another name for the same
                     // value. See `deep_clone`.
                     Some((v, expiry)) => {
                         crate::stats::record_hit();
-                        (v.deep_clone(), expiry)
+                        let blessed = map.is_blessed(src_key.as_slice()).unwrap_or(false);
+                        (v.deep_clone(), expiry, blessed)
                     }
                     None => {
                         crate::stats::record_miss();
@@ -1147,9 +1178,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // Write to destination, with the source's time to live (the
             // key replaced may have had one: the copy has the source's, or
             // none).
+            // The copy is kept out of eviction if the source is (`BLESS`),
+            // and only then, as in Redis.
             {
                 let shard = store::get_shard(dst_db_ref, &dst_key);
-                write_lock!(shard).insert_expiring(&*dst_key, value, expiry);
+                let mut map = write_lock!(shard);
+                map.insert_expiring(&*dst_key, value, expiry);
+                if map.is_blessed(dst_key.as_slice()).unwrap_or(false) != blessed {
+                    map.set_blessed(dst_key.as_slice(), blessed);
+                }
             }
             notify(ctx.pubsub, dst_db, KS_GENERIC, "copy_to", &dst_key);
             Some(resp_integer(1))
@@ -1267,12 +1304,19 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             {
                 return Some(resp_integer(0));
             }
+            if an_index_needs(ctx, src_db, &key) {
+                return Some(resp_null_bulk());
+            }
             let Some(taken) = write_lock!(src_shard).remove(&key) else {
                 return Some(resp_integer(0));
             };
             // The entry itself moves: the key's value, time to live and
             // access word go with it, as its object does in Redis. If the
             // target has been given the key meanwhile, it goes back.
+            // Its record, if it is on disk, stays as it was written.
+            let taken = taken.with_record(|at| {
+                store::promote::handed_over(at, (&key, src_db), (&key, target_db))
+            });
             let moved = write_lock!(dst_shard).put_back(taken);
             match moved {
                 Ok(written_over) => {
@@ -1280,6 +1324,9 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     Some(resp_integer(1))
                 }
                 Err(taken) => {
+                    let taken = taken.with_record(|at| {
+                        store::promote::handed_over(at, (&key, target_db), (&key, src_db))
+                    });
                     let back = write_lock!(src_shard).put_back(taken);
                     drop(back);
                     Some(resp_integer(0))
@@ -1317,16 +1364,46 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 return Some(resp_simple("OK"));
             }
 
+            // Each database's indexes cover the other's documents after it.
+            if store::promote::on() && !ctx.apply_replication {
+                // The lock is let go before the shards are read.
+                let indexes: Vec<_> = ctx.index_store.read().values().cloned().collect();
+                let covers = |def: &crate::vector::IndexDef| match def.db_index {
+                    db if db == db1 => Some(db2),
+                    db if db == db2 => Some(db1),
+                    _ => None,
+                };
+                let after: Vec<_> = indexes
+                    .iter()
+                    .filter_map(|def| Some((&ctx.store[covers(def)?], def)))
+                    .collect();
+                if let Err(e) = crate::vector::documents_fit(&after) {
+                    return Some(resp_error(&e));
+                }
+            }
+
             // Swap all shards between db1 and db2
             // We lock each shard pair in ascending index order to avoid deadlock
             let db1_ref = &ctx.store[db1];
             let db2_ref = &ctx.store[db2];
 
+            // With values on disk each pair stays locked until the databases'
+            // identities have changed places too: a read of one, which holds
+            // its shard, finds the two in step.
+            let tiered = store::promote::on();
+            let mut held = Vec::new();
             for (shard1, shard2) in db1_ref.iter().zip(db2_ref.iter()) {
                 let mut map1 = write_lock!(shard1);
                 let mut map2 = write_lock!(shard2);
                 std::mem::swap(&mut *map1, &mut *map2);
+                if tiered {
+                    held.push((map1, map2));
+                }
             }
+            if tiered {
+                store::promote::swap_identities(db1, db2);
+            }
+            drop(held);
 
             Some(resp_simple("OK"))
         }
@@ -1434,6 +1511,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let shard = store::get_shard(db, key);
             let map = read_lock!(shard);
             let value = match map.get(key) {
+                // Read back first; the answer is not sent.
+                Some(ValueRef::OnDisk(_)) => return Some(resp_null_bulk()),
                 Some(v) => {
                     crate::stats::record_hit();
                     v.to_value()
@@ -1541,8 +1620,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // the size its payload declares, before that is allocated
             // (room for it was made before the command took its key:
             // `sketch::room`).
+            let longest = longest_compressed(stream);
             let (value, no_room) = crate::sketch::room::loading_for_client(ctx, || {
-                crate::snapshot::restore_payload_checked(payload)
+                crate::snapshot::lzf::at_most(longest, || {
+                    crate::snapshot::restore_payload_checked(payload)
+                })
             });
             let value = match value {
                 Ok(v) => v,
@@ -1732,6 +1814,16 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // ── Collect elements ───────────────────────────────────────────────
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
+            // A set with member TTLs whose members are due is settled first
+            // where this node removes them: the members removed, and their
+            // `SREM` sent, ahead of this command.
+            let due = matches!(
+                read_lock!(shard).get(key),
+                Some(ValueRef::SetEx(s)) if super::set_card::due_first(ctx, s)
+            );
+            if due {
+                super::set_card::expire_members(ctx, &[key]);
+            }
             let map = read_lock!(shard);
             let missing = !map.contains_key(key);
 
@@ -1743,6 +1835,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 let len = match map.get(key) {
                     Some(ValueRef::List(l)) => l.read().len(),
                     Some(ValueRef::Set(s)) => s.read().len(),
+                    Some(ValueRef::SetEx(s)) => s.read().len(),
                     Some(ValueRef::SortedSet(z)) => z.read().len(),
                     _ => 0,
                 };
@@ -1760,6 +1853,19 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 None => vec![], // ← don't return, just give empty vec
                 Some(ValueRef::List(l)) => l.read().iter().map(|e| e.to_shared()).collect(),
                 Some(ValueRef::Set(s)) => s.read().iter().map(|m| m.to_shared()).collect(),
+                // A reply leaves out the members due that this node does
+                // not show, as in Redis 8.12. `STORE` takes every member, as
+                // a replica or an AOF replay applying it finds the set.
+                Some(ValueRef::SetEx(s)) => {
+                    let inner = s.read();
+                    let now = crate::types::field_now();
+                    inner
+                        .members
+                        .iter()
+                        .filter(|m| store_dst.is_some() || !inner.hides(m, now))
+                        .map(|m| m.to_shared())
+                        .collect()
+                }
                 Some(ValueRef::SortedSet(z)) => {
                     z.read().iter().map(|(m, _)| m.to_shared()).collect()
                 }
@@ -1934,6 +2040,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out
             };
 
+            // A value a pattern names is on disk: read back before anything is
+            // stored. This answer is not sent.
+            if store::promote::met() {
+                return Some(resp_null_bulk());
+            }
+
             // ── STORE → write result as List, return count ─────────────────────
             if let Some(ref dst) = store_dst {
                 let new_list: crate::types::ListValues = raw_output
@@ -1991,7 +2103,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
-            let exp = match read_lock!(shard).get_expiring(key) {
+            let exp = match read_lock!(shard).look(key) {
                 None => {
                     crate::stats::record_miss();
                     return Some(resp_integer(-2));
@@ -2027,7 +2139,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             let db = &ctx.store[*ctx.selected_db];
             let shard = store::get_shard(db, key);
-            let exp = match read_lock!(shard).get_expiring(key) {
+            let exp = match read_lock!(shard).look(key) {
                 None => {
                     crate::stats::record_miss();
                     return Some(resp_integer(-2));
@@ -2088,7 +2200,29 @@ pub(crate) fn restore_wanted(ctx: &Ctx) {
         }
     }
     if crate::snapshot::payload_may_hold_sketch(payload) {
-        let _ = crate::snapshot::restore_payload_checked(payload);
+        let _ = crate::snapshot::lzf::at_most(longest_compressed(applying_stream(ctx)), || {
+            crate::snapshot::restore_payload_checked(payload)
+        });
+    }
+}
+
+/// How long a compressed string in a `RESTORE` or `FUNCTION RESTORE`
+/// payload may be once decompressed: as long as a client can write one, from a client; a master's
+/// stream or the AOF (`stream`) is applied as it is.
+pub(crate) fn longest_compressed(stream: bool) -> usize {
+    if stream {
+        usize::MAX
+    } else {
+        crate::snapshot::lzf::CLIENT_MAX_LEN
+    }
+}
+
+#[cfg(test)]
+mod restore_limit_tests {
+    #[test]
+    fn a_client_s_payload_is_held_to_a_client_s_string_length() {
+        assert_eq!(super::longest_compressed(false), 512 << 20);
+        assert_eq!(super::longest_compressed(true), usize::MAX);
     }
 }
 

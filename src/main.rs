@@ -8,13 +8,14 @@ use std::net::SocketAddr;
 use std::{sync::Arc, time::Instant};
 #[allow(unused_imports)]
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 
 // First, so its logging macros are in scope in every module after it.
 #[macro_use]
 pub mod loglevel;
 mod acl;
 mod aof;
+pub mod big_argument;
+pub mod big_reply;
 mod cli_directives;
 pub mod client_registry;
 pub mod cluster;
@@ -65,6 +66,8 @@ pub mod replication;
 mod resize_background;
 mod resp;
 mod script_clock;
+#[cfg(all(feature = "lua", target_os = "linux"))]
+mod script_home;
 mod server;
 mod shared_bytes;
 pub mod shutdown;
@@ -77,6 +80,8 @@ mod store;
 pub mod tag_locks;
 #[cfg(test)]
 mod test_hooks;
+#[allow(dead_code, unused_imports)] // The engine's side of it is being built.
+mod tier;
 pub mod tracking;
 pub mod types;
 mod update_check;
@@ -439,7 +444,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Before the threads that serve start: none of their memory is faulted
     // in as huge pages.
-    crate::memory_use::disable_thp(cfg.disable_thp);
+    let thp = crate::memory_use::disable_thp(cfg.disable_thp);
+    #[cfg(target_os = "linux")]
+    log_info!("{}", thp.reason());
+    #[cfg(not(target_os = "linux"))]
+    let _ = thp;
     if let Err(e) = crate::node_tls::init(&cfg) {
         log_fatal!("TLS between nodes: {e}");
         std::process::exit(1);
@@ -468,16 +477,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         config::ParallelScripts::No
     });
+    tag_locks::set_connections_move(config.lua_connection_affinity);
     vector::flat_int8::set_enabled(config.search_flat_int8);
     eviction::configure(&config);
     compaction::configure(&config);
     give_back::set_enabled(config.allocator_give_back);
     snapshot::SNAPSHOT_DATABASES.store(config.databases, std::sync::atomic::Ordering::Relaxed);
     snapshot::SNAPSHOT_CLUSTER.store(config.cluster_enabled, std::sync::atomic::Ordering::Relaxed);
-    keyspace_events::KS_FLAGS.store(
-        keyspace_events::parse_ks_flags(&config.notify_keyspace_events),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    keyspace_events::set_classes(keyspace_events::parse_ks_flags(
+        &config.notify_keyspace_events,
+    ));
     let started_at = Instant::now();
     if let Some(l) = log::parse_level(&config.loglevel) {
         LOG_LEVEL.store(l, std::sync::atomic::Ordering::Relaxed);
@@ -517,6 +526,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // there were another process's.
         aof::remove_cut_short_dumps();
     }
+    vector::beside::configure(threads);
     // io_uring's workers hold open files of their own, kept from clients.
     #[cfg(target_os = "linux")]
     let uring = match config.io_model {
@@ -738,12 +748,53 @@ fn start_configured_replication(
     starter.repl_state.become_slave();
 }
 
+/// Whether this node starts as a master that links the compactions it loaded
+/// as 1.1 kept them, before it serves a client: not a replica by
+/// `replicaof`, nor by its cluster config, and without a saved resync point.
+/// A replica takes its links from its master's stream or full sync, and
+/// links what it holds itself once it is promoted. A node with a saved point
+/// keeps it, to be continued by a master it is pointed at: it links once it
+/// is promoted, or after its first write of its own as a master.
+fn starts_as_master(
+    config: &Config,
+    cluster_state: &cluster::ClusterState,
+    repl_state: &crate::replication::ReplState,
+) -> bool {
+    config.replicaof_addr().is_none()
+        && cluster_state.my_master_id().is_none()
+        && !repl_state
+            .has_resync_point
+            .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Give `repl_state` what links the compactions the node holds as 1.1 kept
+/// them (`snapshot::link_compactions`), and on a node that starts as a
+/// master (`master`) link them now, with the write stream and the AOF in
+/// place and writes held. Called once, at startup, before a client is
+/// served.
+fn link_compactions(
+    store: &store::Store,
+    repl_state: &Arc<crate::replication::ReplState>,
+    hub_tx: &crate::replication::HubTx,
+    master: bool,
+) {
+    repl_state.install_compaction_linker(crate::replication::CompactionLinker::new(
+        store.clone(),
+        hub_tx.clone(),
+        repl_state,
+    ));
+    if master {
+        repl_state.link_compactions_now();
+    }
+}
+
 fn run_tokio(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std::error::Error>> {
     let threads = config.resolve_threads();
     if let Some(line) = crate::cpus::not_pinned_here(config.worker_cpu_affinity, true) {
         log_info!("Worker CPUs    : {line}");
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    commands::helpers::serve_in_turn(&mut runtime, threads)
         .worker_threads(threads)
         .thread_keep_alive(commands::helpers::RUNTIME_THREAD_KEEP_ALIVE)
         .enable_all()
@@ -1002,7 +1053,14 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                 "Replication: Loaded dataset is offset {offset} of this node's stream {repl_id} \
                  — replicas stopped cleanly with it can be continued"
             );
-            repl_state.resume_as_master(repl_id, offset, &hub_tx);
+            // Without the AOF, nothing this process writes moves the dump
+            // on: the point is true of the dataset only until its first
+            // write. Taken now, before anything is served, so that a start
+            // after a crash does not resume from it a second time.
+            if !config.aof {
+                crate::replication::consume_saved_point();
+            }
+            repl_state.resume_saved_stream(repl_id, offset, &hub_tx);
         } else if config.replicaof_addr().is_none()
             && cluster_state.my_master_id().is_none()
             && store
@@ -1152,10 +1210,16 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     // sleeps, which on a one-CPU machine is the worker's own time. Under
     // BullMQ on one CPU it was about a sixth of every script call, and more
     // than half of the server's system time.
-    let (aof_tx, tokio_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (aof_tx, tokio_rx) = aof::queue();
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));
+    link_compactions(
+        &store,
+        &repl_state,
+        &hub_tx,
+        starts_as_master(&config, &cluster_state, &repl_state),
+    );
     // The keys active expiry deletes are logged from here on.
     drop(starting);
     let aof_writer = aof::start_aof_writer(tokio_rx);
@@ -1254,7 +1318,14 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
             .map(|_| std::sync::atomic::AtomicUsize::new(0))
             .collect(),
     );
-    type Passed = (std::net::TcpStream, String, crate::client_registry::Slot);
+    // A client a worker has served, when another is to go on serving it
+    // (`server_uring::Moving`), is passed the same way.
+    type Passed = (
+        std::net::TcpStream,
+        String,
+        crate::client_registry::Slot,
+        Option<Box<server_uring::Moving>>,
+    );
     let (inboxes, mut inbox_ends): (Vec<_>, Vec<_>) = (0..threads)
         .map(|_| {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Passed>();
@@ -1323,6 +1394,8 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     server_uring::worker_runtime().start(async move {
+                        #[cfg(feature = "lua")]
+                        crate::script_home::this_is(worker, threads);
                         // A socket of this worker's at each address. Port 0:
                         // none, until `CONFIG SET port` opens one, which moves
                         // them.
@@ -1360,13 +1433,15 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                             }
                         }
                         let loads_of_clients = Arc::clone(&loads);
+                        let inboxes_of_clients = Arc::clone(&inboxes);
                         let admitting = Arc::clone(&client_registry);
                         // Starts a client on this worker. Its place in the
                         // worker's count was taken by whoever chose the worker.
                         let start_client = std::rc::Rc::new(
                             move |stream: tokio_uring::net::TcpStream,
                                   peer_addr_str: String,
-                                  slot: crate::client_registry::Slot| {
+                                  slot: crate::client_registry::Slot,
+                                  moved: Option<Box<server_uring::Moving>>| {
                             let store = Arc::clone(&store);
                             let lastsave = Arc::clone(&lastsave);
                             let aof_tx = aof_tx.clone();
@@ -1391,11 +1466,13 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                             let tracking_table = Arc::clone(&tracking_table);
 
                             let counted = Counted(Arc::clone(&loads_of_clients), worker);
+                            let inboxes = Arc::clone(&inboxes_of_clients);
                             tokio_uring::spawn(async move {
-                                let _counted = counted;
-                                let _slot = slot;
-                                if let Err(e) = server_uring::handle_client(
+                                let counted = counted;
+                                let slot = slot;
+                                match server_uring::handle_client(
                                     stream,
+                                    moved,
                                     store,
                                     lastsave,
                                     aof_tx,
@@ -1423,11 +1500,26 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                                 )
                                 .await
                                 {
-                                    let s = e.to_string();
-                                    if !s.contains("unexpected end of file")
-                                        && !s.contains("Connection reset")
-                                    {
-                                        log_verbose!("Connection error: {e}");
+                                    Ok(None) => {}
+                                    // Another worker goes on with it: counted
+                                    // there from here on, its place among the
+                                    // clients kept.
+                                    Ok(Some((stream, peer_addr, moving))) => {
+                                        #[cfg(feature = "lua")]
+                                        crate::script_home::on_its_way().await;
+                                        let to = moving.to;
+                                        counted.0[to].fetch_add(1, Ordering::Relaxed);
+                                        drop(counted);
+                                        // The workers run until the process ends.
+                                        let _ = inboxes[to].send((stream, peer_addr, slot, Some(moving)));
+                                    }
+                                    Err(e) => {
+                                        let s = e.to_string();
+                                        if !s.contains("unexpected end of file")
+                                            && !s.contains("Connection reset")
+                                        {
+                                            log_verbose!("Connection error: {e}");
+                                        }
                                     }
                                 }
                             });
@@ -1437,11 +1529,14 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                             // What other workers pass to this one.
                             let start_client = std::rc::Rc::clone(&start_client);
                             tokio_uring::spawn(async move {
-                                while let Some((stream, peer_addr_str, slot)) = inbox.recv().await {
+                                while let Some((stream, peer_addr_str, slot, moved)) =
+                                    inbox.recv().await
+                                {
                                     start_client(
                                         tokio_uring::net::TcpStream::from_std(stream),
                                         peer_addr_str,
                                         slot,
+                                        moved,
                                     );
                                 }
                             });
@@ -1524,9 +1619,9 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                                             let passed = unsafe { std::net::TcpStream::from_raw_fd(copy) };
                                             loads[worker].fetch_sub(1, Ordering::Relaxed);
                                             loads[least].fetch_add(1, Ordering::Relaxed);
-                                            match inboxes[least].send((passed, peer_addr_str, slot)) {
+                                            match inboxes[least].send((passed, peer_addr_str, slot, None)) {
                                                 Ok(()) => continue,
-                                                Err(tokio::sync::mpsc::error::SendError((_, peer, back))) => {
+                                                Err(tokio::sync::mpsc::error::SendError((_, peer, back, _))) => {
                                                     // That worker has gone: it stays here.
                                                     loads[least].fetch_sub(1, Ordering::Relaxed);
                                                     loads[worker].fetch_add(1, Ordering::Relaxed);
@@ -1536,7 +1631,7 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                                             }
                                         }
                                     }
-                                    start_client(stream, peer_addr_str, slot);
+                                    start_client(stream, peer_addr_str, slot, None);
                                 }
                             }
                         };
@@ -1610,7 +1705,8 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
 
         let server = crate::listen::server_of(&config);
         crate::cpus::spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
+            let mut runtime = tokio::runtime::Builder::new_multi_thread();
+            commands::helpers::serve_in_turn(&mut runtime, 2)
                 .worker_threads(2)
                 .enable_all()
                 .build()
@@ -1764,7 +1860,7 @@ async fn async_main_tokio(
         config.pubsub_backpressure,
     );
     // Unbounded: a bounded AOF queue drops durability records under load.
-    let (aof_tx, aof_rx) = mpsc::unbounded_channel();
+    let (aof_tx, aof_rx) = aof::queue();
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));
@@ -1904,7 +2000,14 @@ async fn async_main_tokio(
                 "Replication: Loaded dataset is offset {offset} of this node's stream {repl_id} \
                  — replicas stopped cleanly with it can be continued"
             );
-            repl_state.resume_as_master(repl_id, offset, &hub_tx);
+            // Without the AOF, nothing this process writes moves the dump
+            // on: the point is true of the dataset only until its first
+            // write. Taken now, before anything is served, so that a start
+            // after a crash does not resume from it a second time.
+            if !config.aof {
+                crate::replication::consume_saved_point();
+            }
+            repl_state.resume_saved_stream(repl_id, offset, &hub_tx);
         } else if config.replicaof_addr().is_none()
             && cluster_state.my_master_id().is_none()
             && store
@@ -1913,6 +2016,12 @@ async fn async_main_tokio(
         {
             repl_state.fingerprint_at_start(&store, &hub_tx);
         }
+        link_compactions(
+            &store,
+            &repl_state,
+            &hub_tx,
+            starts_as_master(&config, &cluster_state, &repl_state),
+        );
         if !loaded.index_names.is_empty() {
             vector::SNAPSHOT_INDEX_REBUILD.store(true, std::sync::atomic::Ordering::Release);
             let mut listening = String::new();
@@ -2221,7 +2330,7 @@ async fn async_main_tokio(
                         let cluster_state = Arc::clone(&cluster_state);
                         let monitor_registry = Arc::clone(&monitor_registry);
                         let tracking_table = Arc::clone(&tracking_table);
-                        tokio::spawn(async move {
+                        tokio::spawn(server::Connection(async move {
                             let _slot = slot;
                             if let Err(e) = server::handle_client(
                                 socket,
@@ -2259,7 +2368,7 @@ async fn async_main_tokio(
                                 }
                                 log_verbose!("Connection error: {e}");
                             }
-                        });
+                        }));
                         false
                         }
                     }
@@ -2324,7 +2433,7 @@ async fn async_main_tokio(
                         let cluster_state = Arc::clone(&cluster_state);
                         let monitor_registry = Arc::clone(&monitor_registry);
                         let tracking_table = Arc::clone(&tracking_table);
-                        tokio::spawn(async move {
+                        tokio::spawn(server::Connection(async move {
                             let _slot = slot;
                             if let Err(e) = server::handle_client(
                                 socket,
@@ -2362,7 +2471,7 @@ async fn async_main_tokio(
                                 }
                                 log_verbose!("Connection error: {e}");
                             }
-                        });
+                        }));
                         false
                         }
                     }

@@ -27,7 +27,7 @@ TypeError: (response was "Map")`. Searches and counts come back empty. No test p
 KiviDB.
 
 Making this store work would mean answering in valkey-search's formats, which is not Redis compatibility, so
-it is not filed as a KiviDB bug. The JUnit files and the per-test comparison are in
+it is not filed as a KiviDB issue. The JUnit files and the per-test comparison are in
 [`benchmarks/haystack-valkey-compat/`](../../benchmarks/haystack-valkey-compat/).
 
 ## What to use instead

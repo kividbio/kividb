@@ -13,6 +13,8 @@ use std::net::TcpStream;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 struct Conn {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -154,7 +156,9 @@ fn deleted(i: usize) -> bool {
 
 #[test]
 fn values_move_off_half_empty_slabs_and_read_back() {
-    let port = 16_950;
+    // A free port: under nextest the other tests' servers run at once,
+    // on ports they draw from the same range.
+    let port = common::free_port();
     start_server(port);
     let mut c = Conn::connect(port);
     // Off while the slabs are made half empty, and small enough to start.

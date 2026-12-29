@@ -1,4 +1,5 @@
 pub mod backlog;
+pub mod beside;
 pub mod doc_keys;
 pub mod filter;
 pub mod flat;
@@ -744,8 +745,9 @@ pub struct IndexDef {
     /// `FILTER <expr>`: index-time filter expression restricting which
     /// documents are included in this index.
     pub filter: Option<String>,
-    /// Parsed AST of [`IndexDef::filter`].
-    pub filter_expr: Option<Arc<crate::commands::expr::Expr>>,
+    /// Parsed AST of [`IndexDef::filter`]. The inner `None` is a filter that
+    /// does not read ([`unreadable_filter`]): it accepts no document.
+    pub filter_expr: Option<Arc<Option<crate::commands::expr::Expr>>>,
     /// Keeps [`FILTERED_ANYWHERE`] in sync with the number of live filtered indexes.
     #[allow(dead_code)]
     filter_count: Option<Arc<FilterCount>>,
@@ -770,6 +772,10 @@ pub struct IndexDef {
     /// not be indexed (a GEO field that holds no point, #1004), and the
     /// indexing failures counted, for FT.INFO.
     pub refusals: Arc<Refusals>,
+    /// Made with `SKIPINITIALSCAN`: a document its prefixes cover may be one
+    /// it has not met (see [`IndexDef::lacks`]). Not kept in a snapshot: a
+    /// load indexes every document.
+    pub skipped_scan: bool,
     /// Whether the schema has a GEO field: the only kind that refuses a
     /// document. Without one, a write pays one branch for refusals.
     pub has_geo: bool,
@@ -817,6 +823,11 @@ pub struct Refusals {
     failures: std::sync::atomic::AtomicU64,
     /// The last failure's error and key.
     last: parking_lot::Mutex<Option<(String, String)>>,
+    /// Whether a walk of the index has met a document it could not read from disk,
+    /// if only for a while: there may be some the index lacks.
+    any_unread: std::sync::atomic::AtomicBool,
+    /// Those it could not read at all ([`Refusals::unread`]).
+    unread: parking_lot::Mutex<ahash::AHashSet<String>>,
 }
 
 impl Refusals {
@@ -889,6 +900,20 @@ impl Refusals {
         *self.last.lock() = Some((why, key.to_string()));
     }
 
+    /// The document at `key` could not be read from disk when the index was made,
+    /// for `why`: a failure, and one the index has not met until its next write
+    /// ([`IndexDef::lacks`]).
+    fn unread(&self, key: &str, why: String) {
+        self.unread.lock().insert(key.to_string());
+        self.fail(key, why);
+    }
+
+    /// Whether the document at `key` was [`Refusals::unread`], which it is no
+    /// longer.
+    fn read_at_last(&self, key: &str) -> bool {
+        self.any_unread.load(std::sync::atomic::Ordering::Acquire) && self.unread.lock().remove(key)
+    }
+
     /// The document at `key` is indexed, or gone: no longer left out.
     pub fn admit(&self, key: &str) {
         if self.is_empty() {
@@ -957,6 +982,32 @@ impl IndexDef {
             FieldType::Text => !f.options.noindex,
             _ => false,
         })
+    }
+
+    /// Whether there may be documents the index has not met ([`IndexDef::lacks`]).
+    #[inline]
+    pub fn may_lack(&self) -> bool {
+        self.skipped_scan
+            || self
+                .refusals
+                .any_unread
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the document at `key` is one the index has not met: there
+    /// before an `FT.CREATE ... SKIPINITIALSCAN`, or not to be read from disk
+    /// when the index was made, and not written since. No
+    /// query finds it, and its first write indexes the whole of it. A
+    /// document whose write is queued counts as not met until the queue is
+    /// applied ([`postings::PostingsLock::read`] applies it).
+    #[inline]
+    pub fn lacks(&self, key: &str) -> bool {
+        self.may_lack()
+            && if self.gives_ids() {
+                self.postings.peek().id(key).is_none()
+            } else {
+                !self.docs.contains(key)
+            }
     }
 
     /// How many documents the index holds: the ids it has given out, or
@@ -1228,13 +1279,79 @@ pub struct Indexes {
     /// found no index: `any` stays true while there are any. Changed, and
     /// read, with `map` held to change.
     raising: AtomicUsize,
+    /// The drops of indexes that ran here lately, in a cluster, oldest first:
+    /// when, of what, and the drop's id. Taken last.
+    dropped: parking_lot::Mutex<std::collections::VecDeque<(std::time::Instant, String, u64)>>,
 }
+
+/// For how long a drop that ran here is held against a definition from a node
+/// that has not heard of it: longer than another master takes to hear.
+const DROP_HOLDS: std::time::Duration = std::time::Duration::from_secs(20);
+/// The same for [`DROP_UNKNOWN`], of which nobody can say that it has heard.
+const DROP_UNKNOWN_HOLDS: std::time::Duration = std::time::Duration::from_secs(2);
+/// For how long a node can say that it has heard of a drop. A node that heard
+/// of it later holds it for longer, by the time it was under way.
+const DROP_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
+const DROPS_MOST: usize = 10_000;
+/// How many drops of one index are held against a definition, and how many a
+/// node says it has heard of.
+const DROPS_HELD: usize = 32;
+const DROPS_SAID: usize = 64;
+/// The id of a drop that came without one (from an earlier release).
+pub const DROP_UNKNOWN: u64 = 0;
 
 #[derive(Default)]
 #[repr(align(128))]
 struct OwnLine(AtomicBool);
 
 impl Indexes {
+    /// The drop `id` of `name` (`FT.DROPINDEX`) runs here: the same id on every
+    /// master. See [`Self::dropped_unheard`].
+    pub fn note_dropped(&self, name: &str, id: u64) {
+        let mut dropped = self.dropped.lock();
+        while dropped.len() >= DROPS_MOST
+            || dropped
+                .front()
+                .is_some_and(|(at, _, _)| at.elapsed() >= DROP_KEPT)
+        {
+            dropped.pop_front();
+        }
+        dropped.push_back((std::time::Instant::now(), name.to_string(), id));
+    }
+
+    /// The drops of `name` that ran here lately. Read with the indexes held: an
+    /// index of that name there is was created after them.
+    pub fn drops_of(&self, name: &str) -> Vec<u64> {
+        self.dropped
+            .lock()
+            .iter()
+            .rev()
+            .filter(|(_, other, id)| other == name && *id != DROP_UNKNOWN)
+            .take(DROPS_SAID)
+            .map(|(_, _, id)| *id)
+            .collect()
+    }
+
+    /// Whether a drop of `name` ran here lately that is not one of `heard`.
+    /// Another master gives this node the definition of an index it lacks
+    /// (`cluster::ddl::give`), and says which drops it has heard of
+    /// ([`Self::drops_of`]). If it has heard of them all, its index was created
+    /// after them; if not, it may be the one dropped. Asked, and `note_dropped`
+    /// told, with the indexes held to change, so that the one or the other is
+    /// first.
+    pub fn dropped_unheard(&self, name: &str, heard: &[u64]) -> bool {
+        self.dropped
+            .lock()
+            .iter()
+            .rev()
+            .filter(|(_, other, _)| other == name)
+            .take(DROPS_HELD)
+            .any(|(at, _, id)| match *id {
+                DROP_UNKNOWN => at.elapsed() < DROP_UNKNOWN_HOLDS,
+                id => at.elapsed() < DROP_HOLDS && !heard.contains(&id),
+            })
+    }
+
     /// The indexes, shared.
     #[inline]
     pub fn read(&self) -> parking_lot::RwLockReadGuard<'_, AHashMap<String, IndexDef>> {
@@ -1514,10 +1631,10 @@ impl IndexSchema {
         let filter_expr = self
             .filter
             .as_deref()
-            .and_then(|s| crate::commands::expr::parse_strict(s).ok())
-            .map(Arc::new);
+            .map(|s| Arc::new(crate::commands::expr::parse_stored(s).ok()));
         let filter_count = filter_expr.as_ref().map(|_| FilterCount::new());
         IndexDef {
+            skipped_scan: false,
             has_geo,
             has_shape,
             name: self.name,
@@ -1637,13 +1754,45 @@ pub fn backfill_text_fields(db: &crate::store::Db, def: &IndexDef, fields: &[Str
     });
 }
 
+/// Index, whole, the documents that `before`, the definition of an index
+/// made with `SKIPINITIALSCAN`, had not met ([`IndexDef::lacks`]), in `def`,
+/// the same index with the fields an `FT.ALTER` added.
+pub fn index_unmet(db: &crate::store::Db, before: &IndexDef, def: &IndexDef) {
+    walk_documents(db, def, |key, inner| {
+        if before.lacks(key) {
+            index_whole(def, key, &inner);
+        }
+    });
+}
+
+/// Index the document at `key`, all of it.
+fn index_whole(def: &IndexDef, key: &str, inner: &DocFields<'_>) {
+    let fields: Vec<(String, Arc<[u8]>)> = inner
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = std::str::from_utf8(name).ok()?;
+            Some((name.to_owned(), Arc::from(&*value)))
+        })
+        .collect();
+    index_fields(def, key, &fields, Write::Whole, &[]);
+}
+
 /// Start keeping postings for TAG and NUMERIC fields added to an index
 /// (`FT.ALTER`), and fill them in from the documents it covers — all of its
 /// postings, which is as cheap as only the new ones. With `scan` false
 /// (`SKIPINITIALSCAN`), documents are only given ids, so that `NOT` and `*`
 /// still know every document, and the index how many it holds: with no
 /// field `added`, for an index that gave its documents no ids until now.
-pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaField], scan: bool) {
+/// `before`: the definition before, of an index made with `SKIPINITIALSCAN`;
+/// without a scan, the documents it had not met ([`IndexDef::lacks`]) are
+/// given none.
+pub fn backfill_postings(
+    db: &crate::store::Db,
+    def: &IndexDef,
+    added: &[SchemaField],
+    scan: bool,
+    before: Option<&IndexDef>,
+) {
     def.postings.write().add_fields(added);
     let json = matches!(def.on, IndexOn::Json);
     walk_documents(db, def, |key, inner| {
@@ -1667,6 +1816,9 @@ pub fn backfill_postings(db: &crate::store::Db, def: &IndexDef, added: &[SchemaF
         // A document the index left out stays out: no postings, and no id
         // for `*` to find it by, with SKIPINITIALSCAN too.
         if def.refusals.refused(key) {
+            return;
+        }
+        if !scan && before.is_some_and(|before| before.lacks(key)) {
             return;
         }
         // Parsed before the postings' lock is taken.
@@ -1734,8 +1886,112 @@ pub fn walk_documents(
     }
 }
 
+/// Whether an index on `on` holds values of this kind.
+fn holds(on: &IndexOn, kind: crate::store::Kind) -> bool {
+    match on {
+        IndexOn::Hash => kind == crate::store::Kind::Hash,
+        IndexOn::Json => kind == crate::store::Kind::Json,
+    }
+}
+
+/// Whether the documents on disk that `indexes` cover, each in the database it is
+/// given with, fit in memory under `maxmemory`: an index keeps those it covers
+/// there, and its walk reads them back. The error of the command that would have
+/// it do so. Asked by a client's command only: a replica and a replay do as was
+/// done.
+pub fn documents_fit(indexes: &[(&crate::store::Db, &IndexDef)]) -> Result<(), String> {
+    let limit = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed);
+    if limit == 0 || !crate::store::promote::on() {
+        return Ok(());
+    }
+    // First: what goes to disk meanwhile is counted twice, not left out.
+    let used = crate::memory_use::counted();
+    let mut records = 0;
+    for (n, (db, _)) in indexes.iter().enumerate() {
+        let same = |other: &crate::store::Db| std::ptr::eq(other, *db);
+        // Each database once, for all its indexes: a document two of them cover
+        // is one.
+        if indexes[..n].iter().any(|(before, _)| same(before)) {
+            continue;
+        }
+        let its = indexes.iter().filter(|(other, _)| same(other));
+        let its: Vec<&IndexDef> = its.map(|(_, def)| *def).collect();
+        for shard in db.iter() {
+            for (key, value) in shard.read().iter() {
+                if let crate::store::ValueRef::OnDisk(disk) = value {
+                    let at = disk.at();
+                    let covers = |def: &&IndexDef| holds(&def.on, at.kind) && def.covers(key);
+                    if its.iter().any(covers) {
+                        records += at.len as usize;
+                    }
+                }
+            }
+        }
+    }
+    // In memory a document takes about half as much again.
+    let needed = records + records / 2;
+    if records == 0 || used.saturating_add(needed) <= limit {
+        return Ok(());
+    }
+    Err(format!(
+        "OOM the documents of the index are kept in memory: those on disk would take about \
+         {needed} bytes more than are in use, past 'maxmemory'"
+    ))
+}
+
+/// How often the walk of an index asks again for a document that could not be read
+/// from disk.
+const READS_AGAIN: u32 = 5;
+
 /// [`walk_documents`]'s walk.
 fn walk_keys(db: &crate::store::Db, def: &IndexDef, mut visit: impl FnMut(&str, DocFields<'_>)) {
+    let mut unread: Vec<crate::store::Key> = Vec::new();
+    // Whether it was looked at: not if it could not be read from disk.
+    let mut look_at = |key: &crate::store::Key| -> std::io::Result<()> {
+        let shard = crate::store::get_shard(db, key);
+        let _order = crate::write_order::lock_key_for_walk(def.db_index, key);
+        // It stays in memory from here on: the index is there already, which
+        // covers it (`store::demote`).
+        if crate::store::promote::on() {
+            let on_disk = match shard.read().look(key) {
+                Some((crate::store::ValueRef::OnDisk(disk), _)) => Some(disk.at().kind),
+                _ => None,
+            };
+            match on_disk {
+                Some(kind) if holds(&def.on, kind) => {
+                    let read = crate::store::promote::read_back(db, def.db_index, key);
+                    if read.is_err() {
+                        // Before the key's order is let go of: a write of some of
+                        // its fields is to index the whole of it.
+                        let any = &def.refusals.any_unread;
+                        any.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    read?;
+                }
+                // No document: it stays there.
+                Some(_) => return Ok(()),
+                None => {}
+            }
+        }
+        let map = shard.read();
+        let read = || {
+            let value = map.peek(key)?;
+            doc_fields(&def.on, &def.fields, value)
+        };
+        if let Some(inner) = read() {
+            crate::aof::failpoint("index-walk-read");
+            let name = crate::key_bytes::text_of(key);
+            visit(&name, inner);
+            // One that a walk before this could not read: `visit` may index some
+            // of its fields only.
+            if def.refusals.read_at_last(&name)
+                && let Some(inner) = read()
+            {
+                index_whole(def, &name, &inner);
+            }
+        }
+        Ok(())
+    };
     for shard in db.iter() {
         // The keys themselves, for their order and for reading them; the
         // visit is given the document's name (`key_bytes::text_of`).
@@ -1746,17 +2002,29 @@ fn walk_keys(db: &crate::store::Db, def: &IndexDef, mut visit: impl FnMut(&str, 
             .map(crate::store::Key::new)
             .collect();
         for key in keys {
-            let _order = crate::write_order::lock_key_for_walk(def.db_index, &key);
-            let map = shard.read();
-            let Some(inner) = map
-                .peek(&key)
-                .and_then(|value| doc_fields(&def.on, &def.fields, value))
-            else {
-                continue;
-            };
-            crate::aof::failpoint("index-walk-read");
-            visit(&crate::key_bytes::text_of(&key), inner);
+            if look_at(&key).is_err() {
+                unread.push(key);
+            }
         }
+    }
+    // Again, all of them after a while, a few times.
+    for tried in 1..=READS_AGAIN {
+        if unread.is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20 << tried));
+        unread.retain(|key| match look_at(key) {
+            Ok(()) => false,
+            Err(e) if tried == READS_AGAIN => {
+                // Left out, and `FT.INFO` says so.
+                let why = format!("the document could not be read from disk: {e}");
+                let name = crate::key_bytes::text_of(key);
+                crate::log_warn!("Search index {}: {name}: {why}", def.name);
+                def.refusals.unread(&name, why);
+                false
+            }
+            Err(_) => true,
+        });
     }
 }
 
@@ -2398,6 +2666,70 @@ impl HnswIndex {
         }
     }
 
+    /// The links of node `id` at `layer` as a snapshot keeps them, appended
+    /// to `out`: only to nodes below `count`, and to live ones. A snapshot
+    /// keeps no deleted node, so each link to one is kept as a link to one
+    /// of its stand-ins (see [`SavedLinks`]): the first that is not `id`
+    /// and not linked yet, or none. A graph read back walks where this one
+    /// walks through deleted nodes (see [`HnswIndex::delete`]), with no
+    /// more links than this one has. `saved` is kept across the nodes of
+    /// one graph written. The caller holds the graph for reading.
+    pub fn saved_links(
+        &self,
+        nodes: &HnswNodes,
+        id: usize,
+        layer: usize,
+        count: usize,
+        saved: &mut SavedLinks,
+        out: &mut Vec<u32>,
+    ) {
+        let start = out.len();
+        let mut raw = std::mem::take(&mut saved.raw);
+        raw.clear();
+        self.links(nodes, id, layer, &mut raw);
+        let usable = |x: u32| (x as usize) < count && x as usize != id;
+        let Some(slots) = self.slots() else {
+            saved.raw = raw;
+            return;
+        };
+        saved.read_live(slots, count);
+        if layer == 0 && saved.at_zero.len() < count {
+            saved.at_zero.resize(count, UNSEEN);
+        }
+        let mut dead = std::mem::take(&mut saved.dead);
+        dead.clear();
+        for &x in raw.iter().filter(|&&x| usable(x)) {
+            if saved.is_live(x) {
+                out.push(x);
+            } else {
+                // Asked for ahead: the entries of the deleted nodes a node
+                // links to lie anywhere, and are read one after the other.
+                if layer == 0 {
+                    slots::prefetch(saved.at_zero[x as usize..].as_ptr().cast());
+                }
+                dead.push(x);
+            }
+        }
+        let mut ats = std::mem::take(&mut saved.ats);
+        ats.clear();
+        for &d in &dead {
+            let (from, len) = saved.stand_ins(self, nodes, d, layer, count);
+            slots::prefetch(saved.all[from as usize..].as_ptr().cast());
+            ats.push((from, len));
+        }
+        for &(from, len) in &ats {
+            if let Some(&x) = saved.all[from as usize..(from + len) as usize]
+                .iter()
+                .find(|&&x| x as usize != id && !out[start..].contains(&x))
+            {
+                out.push(x);
+            }
+        }
+        saved.raw = raw;
+        saved.dead = dead;
+        saved.ats = ats;
+    }
+
     /// The compaction's new graph this graph's writes are made to as well,
     /// if one is being built.
     fn shadow(&self) -> Option<Arc<HnswIndex>> {
@@ -2451,17 +2783,23 @@ impl HnswIndex {
         self.slots.get().map_or(0, |s| s.bytes())
     }
 
-    /// Delete node `id`: its slot is emptied and kept for the next insert.
-    /// Under the graph's write lock.
+    /// Delete node `id`: it leaves the results, and its slot is kept for the
+    /// next insert. Under the graph's write lock.
+    ///
+    /// Its vector, level and links stay until the slot is filled again (or
+    /// a compaction rebuilds the graph): a search walks through it as
+    /// through any node and never returns it. Nodes whose links lead
+    /// through deleted ones, as those inserted beside a group of documents
+    /// that later leave, are reached that way.
     fn delete(&self, nodes: &mut HnswNodes, id: usize) {
         if !self.is_live(id) {
             return;
         }
         let Some(s) = self.slots.get() else { return };
         s.flag(id).store(0, Release);
-        s.write_links(id, std::iter::empty());
         if let Some(node) = nodes.get_mut(id) {
-            *node = HnswNode::empty();
+            node.key = String::new();
+            *node.doc.get_mut() = postings::NO_DOC;
         }
         self.free.lock().push(id as u32);
         self.tombstone_count.fetch_add(1, Relaxed);
@@ -2488,6 +2826,173 @@ impl HnswIndex {
         } else {
             tomb as f64 / total as f64
         }
+    }
+}
+
+/// Deleted nodes [`SavedLinks`] looks through from each deleted node.
+const LOOKED_THROUGH: usize = 256;
+
+/// Stand-ins kept for each deleted node: enough that a node linking to it,
+/// which may be one of them, and its other links leave one over.
+const STAND_INS: usize = 8;
+
+/// What [`HnswIndex::saved_links`] finds for the deleted nodes of one graph
+/// written, by layer: each one's stand-ins, the first live nodes met from
+/// it at that layer, at most [`STAND_INS`] (see `look_through`). Each
+/// deleted node is looked through once a layer, however many links lead to
+/// it, so a snapshot's cost grows with the deleted nodes, not with the
+/// links to them.
+#[derive(Default)]
+pub struct SavedLinks {
+    /// Where in `all` the stand-ins of each deleted node at layer 0 are, by
+    /// id: the first and how many, or `UNSEEN`. A slot each, made once a
+    /// graph written meets a link to a deleted node: an array index where
+    /// each live node's links are written.
+    at_zero: Vec<(u32, u32)>,
+    /// The same above layer 0, by layer and id: few nodes have those layers.
+    above: AHashMap<(u32, u32), (u32, u32)>,
+    /// Which of the nodes below the count written are live, a bit each,
+    /// read from the slots once a graph: a node is deleted only under the
+    /// graph's write lock, which the writer of a snapshot holds off, so a
+    /// node live here stays so. A bit is in the cache where the slots'
+    /// flags, read a link at a time, are not.
+    live: Vec<u64>,
+    all: Vec<u32>,
+    raw: Vec<u32>,
+    dead: Vec<u32>,
+    ats: Vec<(u32, u32)>,
+    seen: ahash::AHashSet<u32>,
+    queue: std::collections::VecDeque<u32>,
+    next: Vec<u32>,
+}
+
+/// A deleted node at layer 0 not looked through yet ([`SavedLinks`]).
+const UNSEEN: (u32, u32) = (u32::MAX, 0);
+
+impl SavedLinks {
+    /// Whether node `x` (below the count written) is live: see `live`.
+    #[inline]
+    fn is_live(&self, x: u32) -> bool {
+        self.live
+            .get(x as usize / 64)
+            .is_some_and(|w| (w >> (x % 64)) & 1 == 1)
+    }
+
+    /// `live` for the nodes below `count`, made the first time.
+    fn read_live(&mut self, slots: &slots::Slots, count: usize) {
+        if !self.live.is_empty() || count == 0 {
+            return;
+        }
+        self.live = vec![0; count.div_ceil(64)];
+        for id in (0..count).filter(|&id| slots.has(id) && slots.is_live(id)) {
+            self.live[id / 64] |= 1 << (id % 64);
+        }
+    }
+
+    /// Where in `all` the stand-ins of deleted node `dead` at `layer` are,
+    /// among the nodes below `count` (`dead` is one of them): the first and
+    /// how many.
+    fn stand_ins(
+        &mut self,
+        index: &HnswIndex,
+        nodes: &HnswNodes,
+        dead: u32,
+        layer: usize,
+        count: usize,
+    ) -> (u32, u32) {
+        if layer == 0 {
+            if self.at_zero.len() < count {
+                self.at_zero.resize(count, UNSEEN);
+            }
+            match self.at_zero[dead as usize] {
+                UNSEEN => {
+                    let at = self.look_through(index, nodes, dead, layer, count);
+                    self.at_zero[dead as usize] = at;
+                    at
+                }
+                at => at,
+            }
+        } else {
+            let key = (layer as u32, dead);
+            match self.above.get(&key) {
+                Some(&at) => at,
+                None => {
+                    let at = self.look_through(index, nodes, dead, layer, count);
+                    self.above.insert(key, at);
+                    at
+                }
+            }
+        }
+    }
+
+    /// The first [`STAND_INS`] live nodes met from `dead`, put in `all`:
+    /// its own live links in the order it keeps them (nearest first, as an
+    /// insert writes them), then, breadth first, those of the deleted nodes
+    /// it links to, until [`LOOKED_THROUGH`] deleted nodes are looked
+    /// through. No vector is read: under the graph's read lock, which a
+    /// write waits on, a snapshot reads only the links. Most deleted nodes
+    /// have enough live links of their own, and are done with no walk.
+    fn look_through(
+        &mut self,
+        index: &HnswIndex,
+        nodes: &HnswNodes,
+        dead: u32,
+        layer: usize,
+        count: usize,
+    ) -> (u32, u32) {
+        let from = self.all.len();
+        let enough = |all: &Vec<u32>| all.len() - from >= STAND_INS;
+        self.next.clear();
+        index.links(nodes, dead as usize, layer, &mut self.next);
+        self.queue.clear();
+        for &x in &self.next {
+            if x as usize >= count || x == dead || self.all[from..].contains(&x) {
+                continue;
+            }
+            if self.is_live(x) {
+                self.all.push(x);
+                if enough(&self.all) {
+                    return (from as u32, STAND_INS as u32);
+                }
+            } else if !self.queue.contains(&x) {
+                self.queue.push_back(x);
+            }
+        }
+        if self.queue.is_empty() {
+            return (from as u32, (self.all.len() - from) as u32);
+        }
+        // Too few: on through the deleted nodes it links to.
+        self.seen.clear();
+        self.seen.insert(dead);
+        self.seen.extend(self.next.iter().copied());
+        let mut looked = 1;
+        'walk: while let Some(d) = self.queue.pop_front() {
+            looked += 1;
+            if looked > LOOKED_THROUGH {
+                break;
+            }
+            self.next.clear();
+            index.links(nodes, d as usize, layer, &mut self.next);
+            for &x in &self.next {
+                if x as usize >= count || !self.seen.insert(x) {
+                    continue;
+                }
+                if self.is_live(x) {
+                    self.all.push(x);
+                    if enough(&self.all) {
+                        break 'walk;
+                    }
+                } else {
+                    self.queue.push_back(x);
+                }
+            }
+        }
+        // A walk that went far leaves a large table, which each `clear`
+        // would sweep whole.
+        if self.seen.capacity() > 4 * LOOKED_THROUGH {
+            self.seen = ahash::AHashSet::new();
+        }
+        (from as u32, (self.all.len() - from) as u32)
     }
 }
 
@@ -2927,7 +3432,7 @@ pub fn reindex_key_naming(
         // not written.
         let there = store
             .get(db)
-            .is_some_and(|d| crate::store::get_shard(d, key).read().peek(key).is_some());
+            .is_some_and(|d| crate::store::get_shard(d, key).read().is_there(key));
         if there {
             note_replayed(index_store, db, key, IndexOn::Hash, |def| {
                 moves(def, &[], how, named)
@@ -3058,6 +3563,33 @@ fn read_hash_fields(
     }
 }
 
+/// The fields a write gave, each with the last value it gave it, which is the one
+/// the hash has (`HSET k f 1 f 2`): if it named one more than once, else `None`.
+fn last_of_each(fields: &[(String, Arc<[u8]>)]) -> Option<Vec<(String, Arc<[u8]>)>> {
+    let again = if fields.len() <= 16 {
+        let mut pairs = fields.iter().enumerate();
+        pairs.any(|(n, (name, _))| fields[..n].iter().any(|(before, _)| before == name))
+    } else {
+        let mut seen = ahash::AHashSet::with_capacity(fields.len());
+        fields.iter().any(|(name, _)| !seen.insert(name.as_str()))
+    };
+    if !again {
+        return None;
+    }
+    let mut at: AHashMap<&str, usize> = AHashMap::with_capacity(fields.len());
+    let mut out: Vec<(String, Arc<[u8]>)> = Vec::with_capacity(fields.len());
+    for (name, value) in fields {
+        match at.get(name.as_str()) {
+            Some(&n) => out[n].1 = Arc::clone(value),
+            None => {
+                at.insert(name, out.len());
+                out.push((name.clone(), Arc::clone(value)));
+            }
+        }
+    }
+    Some(out)
+}
+
 fn maybe_index_in(
     index_store: &IndexStore,
     db_store: Option<&crate::store::Store>,
@@ -3080,6 +3612,7 @@ fn maybe_index_in(
     let key_text = crate::key_bytes::text_of(key);
     let mut full_fields: Option<Vec<(String, Arc<[u8]>)>> = None;
     let mut full_loaded = false;
+    let last = std::cell::OnceCell::new();
 
     for (name, def) in store.iter() {
         if is_alias(name, def)
@@ -3088,6 +3621,25 @@ fn maybe_index_in(
             || !def.covers(key)
         {
             continue;
+        }
+        let fields = last
+            .get_or_init(|| last_of_each(fields))
+            .as_deref()
+            .unwrap_or(fields);
+        // Some fields of a document the index has not met: all of them are
+        // indexed, not only those written.
+        if how == Write::Fields
+            && def.lacks(&key_text)
+            && let Some(s) = db_store
+        {
+            if !full_loaded {
+                full_fields = read_hash_fields(s, db, key);
+                full_loaded = true;
+            }
+            if let Some(all_fields) = &full_fields {
+                index_fields(def, &key_text, all_fields, Write::Whole, &[]);
+                continue;
+            }
         }
         if def.filter_expr.is_some()
             && how == Write::Fields
@@ -3416,26 +3968,26 @@ fn index_fields(
             let Some(live) = def.indexes.get(&f.name) else {
                 continue;
             };
-            let blob = fields
-                .iter()
-                .find(|(n, _)| n == &f.name)
-                .map(|(_, b)| &**b)
-                .filter(|b| data_type.fits(b, dim));
+            let given = fields.iter().find(|(n, _)| n == &f.name);
+            let blob = given.map(|(_, b)| &**b).filter(|b| data_type.fits(b, dim));
             let Some(blob) = blob else {
-                // The document holds no vector there (any more).
-                if whole {
+                // The document holds no vector there (any more): not the field,
+                // or a value of another length, which is none.
+                if whole || given.is_some() {
                     unindex_vector(live, key);
                 }
                 continue;
             };
             let idx = match live {
                 LiveIndex::Flat(idx) => {
+                    beside::note_flat_write();
                     // Decoded into its slot.
                     idx.insert_with(key, dim, doc, |slot| data_type.decode_into(blob, slot));
                     continue;
                 }
                 LiveIndex::Hnsw(idx) => idx,
             };
+            beside::note_write();
             let Some(vec) = data_type.decode(blob, dim) else {
                 continue;
             };
@@ -3548,13 +4100,38 @@ fn bytes_to_expr_value(bytes: &[u8], json: bool) -> crate::commands::expr::Value
     }
 }
 
+/// What the log says of an index whose `FILTER`, from a snapshot, the log or
+/// another node, does not read.
+pub(crate) fn unreadable_filter(index: &str, why: &str) -> String {
+    format!(
+        "The FILTER of the search index `{index}` cannot be read ({why}). The index is kept, and \
+         holds no document: drop it with FT.DROPINDEX and create it again"
+    )
+}
+
+/// [`crate::commands::expr::eval_index_filter`] for `def`, whose `FILTER` is
+/// `expr`.
+fn accepted(
+    def: &IndexDef,
+    expr: &Option<crate::commands::expr::Expr>,
+    lookup: &dyn Fn(&str) -> crate::commands::expr::Value,
+) -> bool {
+    expr.as_ref().is_some_and(|expr| {
+        crate::commands::expr::eval_index_filter(expr, lookup, &|name| {
+            def.fields
+                .iter()
+                .any(|f| f.attribute() == name && matches!(f.field_type, FieldType::Numeric))
+        })
+    })
+}
+
 /// Whether `doc` satisfies `def.filter_expr` (always `true` when no `FILTER` is set).
 pub fn matches_filter_doc(def: &IndexDef, key: &str, doc: &DocFields<'_>) -> bool {
-    let Some(expr) = &def.filter_expr else {
+    let Some(expr) = def.filter_expr.as_deref() else {
         return true;
     };
     let json = matches!(def.on, IndexOn::Json);
-    crate::commands::expr::eval_index_filter(expr, &|name| {
+    accepted(def, expr, &|name| {
         if name == "__key" {
             return crate::commands::expr::Value::Str(key.to_owned());
         }
@@ -3571,12 +4148,16 @@ pub fn matches_filter_doc(def: &IndexDef, key: &str, doc: &DocFields<'_>) -> boo
     })
 }
 
-fn matches_filter_pairs(def: &IndexDef, key: &str, fields: &[(String, Arc<[u8]>)]) -> bool {
-    let Some(expr) = &def.filter_expr else {
+pub(crate) fn matches_filter_pairs(
+    def: &IndexDef,
+    key: &str,
+    fields: &[(String, Arc<[u8]>)],
+) -> bool {
+    let Some(expr) = def.filter_expr.as_deref() else {
         return true;
     };
     let json = matches!(def.on, IndexOn::Json);
-    crate::commands::expr::eval_index_filter(expr, &|name| {
+    accepted(def, expr, &|name| {
         if name == "__key" {
             return crate::commands::expr::Value::Str(key.to_owned());
         }
@@ -4414,6 +4995,7 @@ fn insert_unit(
         level,
         doc,
         &mut neighbors_per_layer,
+        metric,
     );
     index.key_to_id.write().insert(key, new_id);
     index.live_count.fetch_add(1, Relaxed);
@@ -4535,6 +5117,7 @@ fn enter_empty(
         level,
         doc,
         &mut links,
+        metric,
     );
     index.key_to_id.write().insert(key, new_id);
     index.live_count.fetch_add(1, Relaxed);
@@ -4577,6 +5160,7 @@ fn publish(
     level: usize,
     doc: u32,
     links: &mut [Vec<u32>],
+    metric: &DistanceMetric,
 ) -> usize {
     let reuse = index.free.lock().pop();
     if let Some(id) = reuse {
@@ -4588,6 +5172,7 @@ fn publish(
         let layer0 = &links[0];
         parking_lot::RwLockReadGuard::unlocked(nodes, || {
             let mut graph = index.nodes.write();
+            hand_over(slots, metric, id);
             // SAFETY: the graph is held for writing, so no one reads the
             // slot; it was deleted, so no one writes it.
             unsafe { slots.write_vector(id, vector) };
@@ -4611,6 +5196,43 @@ fn publish(
             slots.flag(id).store(1, Release);
             HnswNode::new(key, level, upper, doc)
         })
+    }
+}
+
+/// Before the slot `id` of a deleted node is filled again, under the
+/// graph's write lock: each node it links to at layer 0 that links back to
+/// it links instead to the deleted node's nearest neighbour that it does
+/// not link to yet. A walk that went on from the deleted node (see
+/// [`HnswIndex::delete`]) goes on from that neighbour, rather than from the
+/// new node, which may be anywhere.
+fn hand_over(slots: &slots::Slots, metric: &DistanceMetric, id: usize) {
+    let mut old: Vec<u32> = Vec::new();
+    slots.read_links(id, &mut old);
+    if old.is_empty() {
+        return;
+    }
+    let measure = slots.measure(metric);
+    let of = slots.vector(id);
+    let mut near: Vec<(f32, u32)> = old
+        .iter()
+        .filter(|&&x| x as usize != id && slots.has(x as usize))
+        .map(|&x| (measure.dist(of, slots.vector(x as usize)), x))
+        .collect();
+    near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut list: Vec<u32> = Vec::new();
+    for &(_, n) in &near {
+        list.clear();
+        slots.read_links(n as usize, &mut list);
+        let Some(at) = list.iter().position(|&x| x as usize == id) else {
+            continue;
+        };
+        match near.iter().find(|&&(_, c)| c != n && !list.contains(&c)) {
+            Some(&(_, c)) => list[at] = c,
+            None => {
+                list.remove(at);
+            }
+        }
+        slots.write_links(n as usize, list.iter().copied());
     }
 }
 
@@ -4750,6 +5372,48 @@ const EXPANSIONS_PER_YIELD: usize = 4;
 const PREFETCH_FIRST: usize = 4;
 const PREFETCH_NEXT: usize = 8;
 
+/// Deleted nodes a search walks through, per `ef` (see
+/// [`HnswIndex::delete`]); past them it expands live nodes only. Without a
+/// bound, a graph most of whose nodes are deleted (a compaction not done
+/// yet) is walked whole by every search, which keeps too few live nodes to
+/// stop sooner.
+const DELETED_HOPS_PER_EF: usize = 4;
+
+/// The fewest deleted nodes a search walks through, whatever its `ef`: the
+/// descent through the upper layers searches with an `ef` of 1.
+const DELETED_HOPS_MIN: usize = 256;
+
+/// The deleted nodes a search with `ef` walks through at most.
+fn deleted_hops(ef: usize) -> usize {
+    ef.saturating_mul(DELETED_HOPS_PER_EF).max(DELETED_HOPS_MIN)
+}
+
+/// The fewest deleted nodes a filtered search walks through. A filtered
+/// walk goes on until it holds `ef` of the nodes let in, so it meets many
+/// more deleted nodes than an unfiltered one, and each one walked through
+/// costs the distances to its links: with 15% of 100,000 32-d vectors
+/// deleted and a filter letting in a tenth, 256 of them cost the filtered
+/// KNN some 40% of its throughput, 64 cost none measurable.
+const FILTERED_DELETED_HOPS_MIN: usize = 64;
+
+/// The deleted nodes a filtered search with `ef` walks through at most.
+fn filtered_deleted_hops(ef: usize) -> usize {
+    ef.max(FILTERED_DELETED_HOPS_MIN)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Deleted nodes this thread's walks of one layer (`search_layer`)
+    /// queued to walk through, for the tests of [`deleted_hops`].
+    static DELETED_QUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Deleted nodes this thread's filtered walks of layer 0 queued to walk
+    /// through, for the tests of [`filtered_deleted_hops`].
+    static FILTERED_DELETED_QUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The node and level this thread's last graph search descended from.
+    static DESCENT_FROM: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Search one layer of the graph from `ep`, the graph held for reading.
 /// Returns up to `ef` candidates as (distance, node_id), sorted ascending.
 ///
@@ -4776,7 +5440,7 @@ fn search_layer(
 ) -> Vec<(f32, u32)> {
     use std::cmp::Reverse;
     let ep_id = ep as usize;
-    if !slots.has(ep_id) || !slots.is_live(ep_id) {
+    if !slots.has(ep_id) {
         return vec![];
     }
     let measure = slots.measure(metric);
@@ -4788,10 +5452,17 @@ fn search_layer(
         let bufs = &mut *guard;
         bufs.clear(nodes.count());
 
+        // A deleted node is walked through (its links are kept until its
+        // slot is filled again) and never kept: see `HnswIndex::delete`.
+        // Up to `deleted_left` of them, so that a graph most of whose nodes
+        // are deleted is not walked whole while the search keeps too few.
+        let mut deleted_left = deleted_hops(ef);
         let of_ep = DistKey::of(ep_dist);
         bufs.visited.insert(ep);
         bufs.candidates.push(Reverse((of_ep, ep)));
-        bufs.dynamic.push((of_ep, ep));
+        if slots.is_live(ep_id) {
+            bufs.dynamic.push((of_ep, ep));
+        }
 
         let mut expanded = 0usize;
         while let Some(Reverse((c_dist, c_id))) = bufs.candidates.pop() {
@@ -4865,10 +5536,18 @@ fn search_layer(
                     .map(|(d, _)| d.get())
                     .unwrap_or(f32::MAX);
                 if nb_dist < worst || bufs.dynamic.len() < ef {
+                    // Expanded either way, kept only if live: the nodes
+                    // past a deleted one are reached through it.
+                    let of = DistKey::of(nb_dist);
                     if !slots.is_live(nb_id as usize) {
+                        if deleted_left > 0 {
+                            deleted_left -= 1;
+                            #[cfg(test)]
+                            DELETED_QUEUED.set(DELETED_QUEUED.get() + 1);
+                            bufs.candidates.push(Reverse((of, nb_id)));
+                        }
                         continue;
                     }
-                    let of = DistKey::of(nb_dist);
                     bufs.candidates.push(Reverse((of, nb_id)));
                     bufs.dynamic.push((of, nb_id));
                     if bufs.dynamic.len() > ef {
@@ -4993,8 +5672,9 @@ fn knn_graph(
     let mut nodes = index.nodes.read();
     let reused = index.reused.load(Acquire);
 
-    // Handle tombstoned entry point
-    if !index.is_live(ep_id) {
+    // A deleted entry point keeps its level and links (see
+    // `HnswIndex::delete`): the walk starts from it all the same.
+    if !slots.has(ep_id) {
         let k2id = index.key_to_id.read();
         match k2id.values().next().copied() {
             Some(id) => ep_id = id,
@@ -5017,6 +5697,8 @@ fn knn_graph(
 
     // Large graph: HNSW traversal
     let ep_level = nodes.get(ep_id).map_or(0, |n| n.level);
+    #[cfg(test)]
+    DESCENT_FROM.set(Some((ep_id, ep_level)));
     let mut curr_ep = ep_id as u32;
 
     for lc in (1..=ep_level).rev() {
@@ -5057,7 +5739,11 @@ fn knn_graph(
 /// `query` is as the graph holds vectors: of unit length for a cosine (see
 /// [`PreparedQuery::vector`]). After `budget` distances the search gives up
 /// and returns `None`: a filter that lets few nodes in makes the walk long,
-/// and measuring the few it lets in is then the cheaper way.
+/// and measuring the few it lets in is then the cheaper way. It returns
+/// `None` as well when it holds fewer than `k` of the nodes let in and
+/// passed by deleted nodes past its allowance of them
+/// ([`filtered_deleted_hops`]): the nodes let in that it did not reach may
+/// lie beyond them.
 ///
 /// When `deadline` has passed, the search stops with the nearest of the
 /// nodes let in so far, and the second value is true: a query's `TIMEOUT`
@@ -5133,12 +5819,15 @@ fn admitting_graph(
     let mut ep_id = (*index.entry_point.read())?;
     let mut nodes = index.nodes.read();
     let reused = index.reused.load(Acquire);
-    if !index.is_live(ep_id) {
+    // A deleted entry point is walked from, as in `knn_graph`.
+    if !slots.has(ep_id) {
         ep_id = index.key_to_id.read().values().next().copied()?;
     }
 
     // Down to layer 1, nearest first, as an unfiltered search goes.
     let ep_level = nodes.get(ep_id).map_or(0, |n| n.level);
+    #[cfg(test)]
+    DESCENT_FROM.set(Some((ep_id, ep_level)));
     let mut curr = ep_id as u32;
     for lc in (1..=ep_level).rev() {
         let found = search_layer(index, slots, &mut nodes, query, curr, 1, lc, metric);
@@ -5150,20 +5839,26 @@ fn admitting_graph(
     // Layer 0, keeping only what is let in.
     let (first, next) = (PREFETCH_FIRST, PREFETCH_NEXT);
     let mut spent = 0usize;
+    let mut deleted_left = filtered_deleted_hops(ef);
     let mut visited = slots::Visited::default();
     visited.reset(nodes.count());
     let mut candidates: BinaryHeap<Reverse<(OrderedFloat<f32>, u32)>> = BinaryHeap::new();
     let mut results: BinaryHeap<(OrderedFloat<f32>, u32)> = BinaryHeap::new();
     let mut neighbors: Vec<u32> = Vec::with_capacity(64);
 
-    if !index.is_live(curr as usize) {
+    // The node the descent ends on may be deleted: as the entry point, or
+    // by a writer let in while the descent yielded its read lock. Its
+    // vector and links stay until its slot is filled again, so the walk
+    // starts from it all the same, and does not let it in.
+    if !slots.has(curr as usize) {
         return Some((Vec::new(), false));
     }
     let d = OrderedFloat(slots.dist(metric, query, slots.vector(curr as usize)));
     spent += 1;
     visited.insert(curr);
     candidates.push(Reverse((d, curr)));
-    if let Some(n) = nodes.get(curr as usize)
+    if slots.is_live(curr as usize)
+        && let Some(n) = nodes.get(curr as usize)
         && admit(n)
     {
         results.push((d, curr));
@@ -5176,6 +5871,8 @@ fn admitting_graph(
 
     let mut expanded = 0usize;
     let mut cut = false;
+    // Whether a deleted node was passed by for want of `deleted_left`.
+    let mut passed_by = false;
     while let Some(Reverse((d, id))) = candidates.pop() {
         if d.0 > bound && results.len() >= ef {
             break;
@@ -5208,15 +5905,29 @@ fn admitting_graph(
                 slots.prefetch(neighbors[i + 1] as usize, next);
             }
             let nb = neighbors[i];
-            if !slots.is_live(nb as usize) {
+            // A deleted node is walked through, never let in (see
+            // `HnswIndex::delete`). It is not charged to `budget`, which
+            // weighs the walk against measuring the documents let in, but
+            // to `deleted_left` (see `filtered_deleted_hops`).
+            let live = slots.is_live(nb as usize);
+            if live {
+                spent += 1;
+                if spent > budget {
+                    return None;
+                }
+            } else if deleted_left == 0 {
+                passed_by = true;
                 continue;
-            }
-            spent += 1;
-            if spent > budget {
-                return None;
             }
             let dist = slots.dist(metric, query, slots.vector(nb as usize));
             if results.len() < ef || dist < bound {
+                if !live {
+                    deleted_left -= 1;
+                    #[cfg(test)]
+                    FILTERED_DELETED_QUEUED.set(FILTERED_DELETED_QUEUED.get() + 1);
+                    candidates.push(Reverse((OrderedFloat(dist), nb)));
+                    continue;
+                }
                 candidates.push(Reverse((OrderedFloat(dist), nb)));
                 if let Some(n) = nodes.get(nb as usize)
                     && admit(n)
@@ -5233,6 +5944,12 @@ fn admitting_graph(
         }
     }
 
+    // The walk passed by deleted nodes it had no allowance left for, and
+    // holds fewer than `k` of the nodes let in: those may lie past them.
+    // The caller measures the documents let in instead.
+    if passed_by && !cut && results.len() < k {
+        return None;
+    }
     let mut found: Vec<(f32, u32)> = results.into_iter().map(|(d, id)| (d.0, id)).collect();
     found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     if index.reused.load(Acquire) != reused {
@@ -5451,27 +6168,128 @@ pub fn spawn_compaction_worker(
             // Serial processing: one compaction at a time across all indexes.
             // If parallel compaction is ever needed (multiple busy indexes),
             // the fix is a thread pool here — not a tokio runtime.
-            while let Ok(req) = rx.recv() {
-                match compact_hnsw(&index_store, &db_store, &req.index_name, &req.field_name) {
-                    Ok(n) => {
-                        log_info!(
-                            "HNSW compaction complete for '{}' field '{}': {n} live vectors",
-                            req.index_name,
-                            req.field_name
-                        );
-                    }
-                    Err(e) => {
-                        log_warn!(
-                            "HNSW compaction skipped for '{}' field '{}': {e}",
-                            req.index_name,
-                            req.field_name
-                        );
-                    }
+            use std::sync::mpsc::RecvTimeoutError;
+            loop {
+                match rx.recv_timeout(COMPACTION_SWEEP) {
+                    Ok(req) => compact_logged(&index_store, &db_store, &req),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    // Channel closed — shutdown.
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                for req in past_threshold(&index_store) {
+                    compact_logged(&index_store, &db_store, &req);
                 }
             }
-            // Channel closed — shutdown.
         })
         .expect("failed to spawn HNSW compaction worker");
+}
+
+/// How often the compaction worker looks for a graph past the compaction
+/// threshold itself. Documents leave a graph by expiry, by a write that
+/// takes them out of the index's filter, and by other paths that send no
+/// request (as `DEL` does, see [`maybe_request_compaction`]); the look is
+/// a read of the index store and two counters a graph, off the paths that
+/// delete.
+const COMPACTION_SWEEP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// [`compact_hnsw`] for `req`, logged.
+fn compact_logged(
+    index_store: &IndexStore,
+    db_store: &crate::store::Store,
+    req: &CompactionRequest,
+) {
+    match compact_hnsw(index_store, db_store, &req.index_name, &req.field_name) {
+        Ok(n) => {
+            log_info!(
+                "HNSW compaction complete for '{}' field '{}': {n} live vectors",
+                req.index_name,
+                req.field_name
+            );
+        }
+        Err(e) => {
+            log_warn!(
+                "HNSW compaction skipped for '{}' field '{}': {e}",
+                req.index_name,
+                req.field_name
+            );
+        }
+    }
+}
+
+/// The graphs of `index_store` past the thresholds a `DEL` asks for a
+/// compaction at ([`wants_compaction`]). None while a load defers indexing.
+fn past_threshold(index_store: &IndexStore) -> Vec<CompactionRequest> {
+    if indexing_deferred() {
+        return Vec::new();
+    }
+    graphs_past_threshold(index_store)
+}
+
+/// [`past_threshold`] whatever a load defers.
+fn graphs_past_threshold(index_store: &IndexStore) -> Vec<CompactionRequest> {
+    if index_store.none() {
+        return Vec::new();
+    }
+    let store = index_store.read();
+    let mut out = Vec::new();
+    for (name, def) in store.iter() {
+        if is_alias(name, def) {
+            continue;
+        }
+        for (field_name, live) in def.indexes.iter() {
+            if let LiveIndex::Hnsw(idx) = live
+                && wants_compaction(idx)
+            {
+                out.push(CompactionRequest {
+                    index_name: name.clone(),
+                    field_name: field_name.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Keeps compactions off the graphs of an index that is on its way out, until
+/// it is dropped.
+pub(crate) struct NotCompacted(Vec<Arc<HnswIndex>>);
+
+impl Drop for NotCompacted {
+    fn drop(&mut self) {
+        for graph in &self.0 {
+            graph.compaction_in_progress.store(false, Release);
+        }
+    }
+}
+
+/// [`NotCompacted`] of the index `name`, whose documents are about to be
+/// deleted, and the index with them (`FT.DROPINDEX ... DD`). A compaction
+/// started part way would build a graph that nothing will search, on a CPU
+/// the searches and the deletes want, and have every delete made twice. A
+/// graph that is being compacted already is left to it.
+pub(crate) fn leaves_uncompacted(index_store: &IndexStore, name: &str) -> NotCompacted {
+    let store = index_store.read();
+    let graphs = store.get(name).into_iter().flat_map(|def| {
+        def.indexes.values().filter_map(|live| match live {
+            LiveIndex::Hnsw(graph) => Some(Arc::clone(graph)),
+            LiveIndex::Flat(_) => None,
+        })
+    });
+    let ours = graphs.filter(|graph| {
+        let being = &graph.compaction_in_progress;
+        being
+            .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, Acquire)
+            .is_ok()
+    });
+    NotCompacted(ours.collect())
+}
+
+/// Whether graph `idx` is past the compaction thresholds and no compaction
+/// of it is under way.
+fn wants_compaction(idx: &HnswIndex) -> bool {
+    idx.tombstone_count.load(Relaxed) >= COMPACTION_MIN_TOMBSTONES
+        && idx.tombstone_ratio() >= COMPACTION_THRESHOLD
+        && !idx.compaction_in_progress.load(Relaxed)
 }
 
 /// Check tombstone ratio for any indexes touched by this key delete and,
@@ -5480,15 +6298,14 @@ pub fn spawn_compaction_worker(
 /// Called immediately after `maybe_unindex` from the command handlers.
 /// `try_send` never blocks — if the channel is full (32 pending requests)
 /// or no receiver exists yet (during startup), we silently drop. The next
-/// delete will re-check and re-queue.
+/// delete will re-check and re-queue, and the worker finds the graph on its
+/// own look ([`COMPACTION_SWEEP`]).
 pub fn maybe_request_compaction(
     index_store: &IndexStore,
     compaction_tx: &CompactionTx,
     deleted_key: &(impl AsRef<[u8]> + ?Sized),
 ) {
     let deleted_key = deleted_key.as_ref();
-    use std::sync::atomic::Ordering::Relaxed;
-
     if index_store.none() {
         return;
     }
@@ -5513,14 +6330,7 @@ pub fn maybe_request_compaction(
                 LiveIndex::Hnsw(i) => i,
                 _ => continue,
             };
-            let tomb = idx.tombstone_count.load(Relaxed);
-            if tomb < COMPACTION_MIN_TOMBSTONES {
-                continue;
-            }
-            if idx.tombstone_ratio() < COMPACTION_THRESHOLD {
-                continue;
-            }
-            if idx.compaction_in_progress.load(Relaxed) {
+            if !wants_compaction(idx) {
                 continue;
             }
             let _ = compaction_tx.try_send(CompactionRequest {
@@ -6138,15 +6948,8 @@ mod compaction_catch_up_tests {
         }
     }
 
-    /// A key written over, and one deleted, while a compaction rebuilds the
-    /// graph (after it copied them, before the new graph replaces the old)
-    /// are found as they are now in the new graph: the catch-up pass used
-    /// to skip every key the rebuild had copied.
-    #[test]
-    fn writes_during_the_rebuild_are_in_the_compacted_graph() {
-        let store = crate::store::new_store(1);
-        let indexes = new_index_store();
-        let def = IndexSchema {
+    fn schema() -> IndexSchema {
+        IndexSchema {
             name: "cmp".into(),
             db_index: 0,
             on: IndexOn::Hash,
@@ -6174,7 +6977,43 @@ mod compaction_catch_up_tests {
             nofreqs: false,
             filter: None,
         }
-        .into_def();
+    }
+
+    /// An index on its way out with its documents is not compacted, and can be
+    /// again if it is not dropped after all.
+    #[test]
+    fn an_index_that_is_leaving_is_not_compacted() {
+        let store = crate::store::new_store(1);
+        let indexes = new_index_store();
+        indexes.write().insert("cmp".into(), schema().into_def());
+        for i in 0..300 {
+            hset(&store, &indexes, &format!("cmp:{i}"), &point(i));
+        }
+        let leaving = leaves_uncompacted(&indexes, "cmp");
+        for i in 0..200 {
+            del(&store, &indexes, &format!("cmp:{i}"));
+        }
+        assert!(graphs_past_threshold(&indexes).is_empty());
+        assert!(compact_hnsw(&indexes, &store, "cmp", "v").is_err());
+        drop(leaving);
+        assert_eq!(graphs_past_threshold(&indexes).len(), 1);
+        assert!(compact_hnsw(&indexes, &store, "cmp", "v").is_ok());
+        // One being compacted already is left to it.
+        let graph = graph(&indexes);
+        graph.compaction_in_progress.store(true, Release);
+        drop(leaves_uncompacted(&indexes, "cmp"));
+        assert!(graph.compaction_in_progress.load(Relaxed));
+    }
+
+    /// A key written over, and one deleted, while a compaction rebuilds the
+    /// graph (after it copied them, before the new graph replaces the old)
+    /// are found as they are now in the new graph: the catch-up pass used
+    /// to skip every key the rebuild had copied.
+    #[test]
+    fn writes_during_the_rebuild_are_in_the_compacted_graph() {
+        let store = crate::store::new_store(1);
+        let indexes = new_index_store();
+        let def = schema().into_def();
         indexes.write().insert("cmp".into(), def);
         for i in 0..600 {
             hset(&store, &indexes, &format!("cmp:{i}"), &point(i));
@@ -6200,5 +7039,616 @@ mod compaction_catch_up_tests {
             "a deleted key stayed"
         );
         assert_eq!(g.live_count.load(Relaxed), 599);
+    }
+}
+
+#[cfg(test)]
+mod removal_reach_tests {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+
+    /// 1,200 random 4-d vectors, then 150 within 0.001 of one point, then
+    /// six more at that point: the six are linked mostly through the 150.
+    fn group(round: u64) -> (Arc<HnswIndex>, Vec<Vec<f32>>, rand::rngs::StdRng) {
+        group_in(&DistanceMetric::L2, round)
+    }
+
+    /// [`group`] in a graph of `metric`. For an inner product the vectors
+    /// are of unit length, so that each is its own nearest.
+    fn group_in(
+        metric: &DistanceMetric,
+        round: u64,
+    ) -> (Arc<HnswIndex>, Vec<Vec<f32>>, rand::rngs::StdRng) {
+        let shape = |v: Vec<f32>| match metric {
+            DistanceMetric::InnerProduct => normalize_to_unit(v),
+            _ => v,
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(round);
+        let index = Arc::new(HnswIndex::new(16, 200));
+        for i in 0..1200 {
+            let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+            hnsw_insert(&index, format!("r{i}"), shape(v), metric);
+        }
+        let p: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+        for i in 0..150 {
+            let v: Vec<f32> = p
+                .iter()
+                .map(|c| c + rng.gen_range(-0.001f32..0.001))
+                .collect();
+            hnsw_insert(&index, format!("c{i}"), shape(v), metric);
+        }
+        let six: Vec<Vec<f32>> = (0..6)
+            .map(|i| shape(p.iter().map(|c| c + 0.0001 * (i + 1) as f32).collect()))
+            .collect();
+        for (i, v) in six.iter().enumerate() {
+            hnsw_insert(&index, format!("s{i}"), v.clone(), metric);
+        }
+        (index, six, rng)
+    }
+
+    /// Each of the six finds itself and the other five, and none of the 150.
+    fn six_found(index: &HnswIndex, six: &[Vec<f32>], round: u64) {
+        six_found_in(index, six, round, &DistanceMetric::L2);
+    }
+
+    /// [`six_found`] in a graph of `metric`.
+    fn six_found_in(index: &HnswIndex, six: &[Vec<f32>], round: u64, metric: &DistanceMetric) {
+        for (i, v) in six.iter().enumerate() {
+            let hits = knn_hnsw(index, v, 10, 4000, metric);
+            let own = format!("s{i}");
+            assert!(
+                hits.iter().any(|h| h.key == own),
+                "round {round}: {own} not among {:?}",
+                hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>()
+            );
+            let found = hits.iter().filter(|h| h.key.starts_with('s')).count();
+            assert_eq!(found, 6, "round {round} {metric:?}: {found} of the six");
+            // None of the 150 where they were (an overwritten one may be
+            // among the ten, from where it is now).
+            assert!(
+                hits.iter()
+                    .all(|h| !h.key.starts_with('c') || h.score > 1e-4),
+                "round {round}: one of the 150 at its old place"
+            );
+        }
+    }
+
+    /// The group of 150 leaves the graph; an unfiltered KNN for each of the
+    /// six finds it, walking through the deleted nodes.
+    #[test]
+    fn knn_finds_nodes_linked_through_a_deleted_group() {
+        for round in 0..8u64 {
+            let (index, six, _) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            assert_eq!(index.tombstone_count.load(Relaxed), 150);
+            six_found(&index, &six, round);
+        }
+    }
+
+    /// The 150 are written again with vectors elsewhere: each overwrite
+    /// fills the slot it empties, and the nodes that linked to it link to
+    /// its nearest neighbour instead.
+    #[test]
+    fn knn_finds_nodes_linked_through_an_overwritten_group() {
+        let metric = DistanceMetric::L2;
+        for round in 0..8u64 {
+            let (index, six, mut rng) = group(round);
+            let slots_before = index.nodes.read().count();
+            for i in 0..150 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("c{i}"), v, &metric);
+            }
+            assert_eq!(index.nodes.read().count(), slots_before);
+            assert_eq!(index.tombstone_count.load(Relaxed), 0);
+            six_found(&index, &six, round);
+        }
+    }
+
+    /// A graph read back from what a snapshot keeps of it (no deleted node)
+    /// finds the six as well.
+    #[test]
+    fn a_graph_read_back_finds_nodes_linked_through_a_deleted_group() {
+        for round in 0..8u64 {
+            let (index, six, _) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            let nodes = index.nodes.read();
+            let count = nodes.count();
+            let mut memo = SavedLinks::default();
+            let saved: Vec<Option<RestoredNode>> = (0..count)
+                .map(|id| {
+                    let (node, vector) = (nodes.get(id)?, index.vector(id)?);
+                    let neighbors = (0..node.layer_count())
+                        .map(|layer| {
+                            let mut out = Vec::new();
+                            index.saved_links(&nodes, id, layer, count, &mut memo, &mut out);
+                            out.into_iter().map(|x| x as usize).collect()
+                        })
+                        .collect();
+                    Some(RestoredNode {
+                        key: node.key.clone(),
+                        vector: vector.to_vec(),
+                        neighbors,
+                    })
+                })
+                .collect();
+            let entry_point = *index.entry_point.read();
+            drop(nodes);
+            let back = HnswIndex::restore(16, 200, saved, entry_point);
+            assert_eq!(back.tombstone_count.load(Relaxed), 150);
+            six_found(&back, &six, round);
+        }
+    }
+
+    /// The 150 leave the graph, and 150 new documents elsewhere fill their
+    /// slots.
+    #[test]
+    fn knn_finds_nodes_after_the_group_is_deleted_and_its_slots_filled() {
+        let metric = DistanceMetric::L2;
+        for round in 0..8u64 {
+            let (index, six, mut rng) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            for i in 0..150 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("n{i}"), v, &metric);
+            }
+            assert_eq!(index.tombstone_count.load(Relaxed), 0);
+            six_found(&index, &six, round);
+        }
+    }
+
+    fn keys_of(hits: Vec<KnnResult>) -> Vec<String> {
+        let mut keys: Vec<String> = hits.into_iter().map(|h| h.key).collect();
+        keys.sort();
+        keys
+    }
+
+    /// The keys of the `k` live nodes nearest `q`, each measured, sorted.
+    fn nearest_measured(index: &HnswIndex, q: &[f32], k: usize) -> Vec<String> {
+        let nodes = index.nodes.read();
+        let mut all: Vec<(f32, String)> = nodes
+            .iter()
+            .filter_map(|(id, n)| {
+                let v = index.vector(id)?;
+                Some((distance(&DistanceMetric::L2, q, v), n.key.clone()))
+            })
+            .collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut keys: Vec<String> = all.into_iter().take(k).map(|(_, key)| key).collect();
+        keys.sort();
+        keys
+    }
+
+    /// A filtered KNN for each of the six finds the six through the deleted
+    /// group: one that lets in only the six, with an `ef` of 200 (it walks
+    /// through up to that many deleted nodes), and one that lets in every
+    /// node.
+    #[test]
+    fn a_filtered_knn_walks_through_a_deleted_group() {
+        let metric = DistanceMetric::L2;
+        for round in 0..8u64 {
+            let (index, six, _) = group(round);
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in 0..150 {
+                unindex_vector(&live, &format!("c{i}"));
+            }
+            for v in &six {
+                let mut only_six = |n: &HnswNode| n.key.starts_with('s');
+                let (hits, cut) =
+                    knn_hnsw_admitting(&index, v, 6, 200, &metric, &mut only_six, usize::MAX, None)
+                        .expect("a walk with no budget");
+                assert!(!cut);
+                let keys = keys_of(hits);
+                assert_eq!(keys, ["s0", "s1", "s2", "s3", "s4", "s5"], "round {round}");
+                let mut every = |_: &HnswNode| true;
+                let (hits, _) =
+                    knn_hnsw_admitting(&index, v, 10, 4000, &metric, &mut every, usize::MAX, None)
+                        .expect("a walk with no budget");
+                let keys = keys_of(hits);
+                let found = keys.iter().filter(|k| k.starts_with('s')).count();
+                assert_eq!(found, 6, "round {round}: {keys:?}");
+                assert!(keys.iter().all(|k| !k.starts_with('c')), "round {round}");
+            }
+        }
+    }
+
+    /// The entry point and every other node above layer 0 are deleted: a
+    /// search starts from the deleted entry point, at its level (not from
+    /// another node at layer 0), at an `ef` of 4000 or of 10, and finds the
+    /// nearest live nodes, filtered or not.
+    #[test]
+    fn a_search_starts_from_a_deleted_entry_point() {
+        let metric = DistanceMetric::L2;
+        for round in 0..4u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(100 + round);
+            let index = Arc::new(HnswIndex::new(16, 200));
+            for i in 0..1200 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("r{i}"), v, &metric);
+            }
+            let ep = index.entry_point.read().expect("an entry point");
+            let upper: Vec<String> = {
+                let nodes = index.nodes.read();
+                assert!(nodes.get(ep).is_some_and(|n| n.level > 0), "round {round}");
+                nodes
+                    .iter()
+                    .filter(|(_, n)| n.level > 0)
+                    .map(|(_, n)| n.key.clone())
+                    .collect()
+            };
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for key in &upper {
+                unindex_vector(&live, key);
+            }
+            assert!(!index.is_live(ep));
+            assert_eq!(*index.entry_point.read(), Some(ep));
+            assert!(
+                index.live_count.load(Relaxed) >= 500,
+                "a graph walk, not a scan"
+            );
+            let ep_level = index.nodes.read().get(ep).map_or(0, |n| n.level);
+            let descent = || DESCENT_FROM.take();
+            for _ in 0..20 {
+                let q: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                let want = nearest_measured(&index, &q, 10);
+                let got = keys_of(knn_hnsw(&index, &q, 10, 4000, &metric));
+                assert_eq!(got, want, "round {round}");
+                assert_eq!(descent(), Some((ep, ep_level)), "round {round}");
+                let mut every = |_: &HnswNode| true;
+                let (hits, _) =
+                    knn_hnsw_admitting(&index, &q, 10, 4000, &metric, &mut every, usize::MAX, None)
+                        .expect("a walk with no budget");
+                assert_eq!(keys_of(hits), want, "round {round}, filtered");
+                assert_eq!(descent(), Some((ep, ep_level)), "round {round}, filtered");
+                // A small `ef` starts from the same place, and keeps live
+                // nodes only.
+                let hits = knn_hnsw(&index, &q, 10, 10, &metric);
+                assert_eq!(descent(), Some((ep, ep_level)), "round {round}, ef 10");
+                assert_eq!(hits.len(), 10, "round {round}, ef 10");
+                assert!(hits.iter().all(|h| !upper.contains(&h.key)));
+                if let Some((hits, _)) =
+                    knn_hnsw_admitting(&index, &q, 10, 10, &metric, &mut every, usize::MAX, None)
+                {
+                    assert!(hits.iter().all(|h| !upper.contains(&h.key)));
+                }
+                assert_eq!(
+                    descent(),
+                    Some((ep, ep_level)),
+                    "round {round}, filtered ef 10"
+                );
+            }
+        }
+    }
+
+    /// What `write_hnsw_graph` writes of a graph the group of 150 left, read
+    /// back by `read_hnsw_graphs`, finds the six: in an L2, a cosine and an
+    /// inner-product graph. Each node read back has no more links than it
+    /// had, none to itself, none twice and none to a deleted node.
+    #[test]
+    fn a_snapshot_of_a_graph_finds_nodes_linked_through_a_deleted_group() {
+        let metrics = [
+            DistanceMetric::L2,
+            DistanceMetric::Cosine,
+            DistanceMetric::InnerProduct,
+        ];
+        for metric in &metrics {
+            for round in 0..4u64 {
+                let (index, six, _) = group_in(metric, round);
+                let live = LiveIndex::Hnsw(Arc::clone(&index));
+                for i in 0..150 {
+                    unindex_vector(&live, &format!("c{i}"));
+                }
+                let mut buf: Vec<u8> = 1u32.to_le_bytes().to_vec();
+                crate::snapshot::write_hnsw_graph(&mut buf, "i", "v", &index).unwrap();
+                let graphs =
+                    crate::snapshot::read_hnsw_graphs(&mut std::io::Cursor::new(buf)).unwrap();
+                let back = Arc::clone(&graphs["i"]["v"]);
+                assert_eq!(back.tombstone_count.load(Relaxed), 150);
+                {
+                    let (was, now) = (index.nodes.read(), back.nodes.read());
+                    for id in 0..was.count() {
+                        if !index.is_live(id) {
+                            assert!(!back.is_live(id));
+                            continue;
+                        }
+                        let layers = was.get(id).map_or(0, |n| n.layer_count());
+                        for layer in 0..layers {
+                            let (mut before, mut after) = (Vec::new(), Vec::new());
+                            index.links(&was, id, layer, &mut before);
+                            back.links(&now, id, layer, &mut after);
+                            assert!(after.len() <= before.len(), "{id} at {layer}");
+                            assert!(
+                                after
+                                    .iter()
+                                    .all(|&x| x as usize != id && back.is_live(x as usize)),
+                                "{id} at {layer}: {after:?}"
+                            );
+                            let mut once = after.clone();
+                            once.sort_unstable();
+                            once.dedup();
+                            assert_eq!(once.len(), after.len(), "{id} at {layer}");
+                        }
+                    }
+                }
+                six_found_in(&back, &six, round, metric);
+            }
+        }
+    }
+
+    /// Half the nodes above layer 0 are deleted, and a third of the others:
+    /// what a snapshot keeps of each layer links only to live nodes that
+    /// have that layer. A deleted node's stand-ins are its own at each
+    /// layer: those found at layer 0 (most of them at layer 0 only) are not
+    /// taken for a link at layer 1.
+    #[test]
+    fn a_snapshot_links_each_layer_to_nodes_of_that_layer() {
+        let metric = DistanceMetric::L2;
+        for round in 0..4u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(200 + round);
+            let index = Arc::new(HnswIndex::new(16, 200));
+            for i in 0..1500 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("r{i}"), v, &metric);
+            }
+            let doomed: Vec<String> = {
+                let nodes = index.nodes.read();
+                nodes
+                    .iter()
+                    .filter(|(id, n)| {
+                        if n.level > 0 {
+                            id % 2 == 0
+                        } else {
+                            id % 3 == 0
+                        }
+                    })
+                    .map(|(_, n)| n.key.clone())
+                    .collect()
+            };
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for key in &doomed {
+                unindex_vector(&live, key);
+            }
+            // The case looked for: live nodes link above layer 0 to deleted
+            // nodes that live nodes link to at layer 0 as well.
+            let mut above = 0;
+            {
+                let nodes = index.nodes.read();
+                let mut at_zero = ahash::AHashSet::new();
+                let mut list = Vec::new();
+                for (id, _) in nodes.iter().filter(|(id, _)| index.is_live(*id)) {
+                    list.clear();
+                    index.links(&nodes, id, 0, &mut list);
+                    at_zero.extend(list.iter().copied().filter(|&x| !index.is_live(x as usize)));
+                }
+                for (id, n) in nodes.iter().filter(|(id, _)| index.is_live(*id)) {
+                    for layer in 1..n.layer_count() {
+                        list.clear();
+                        index.links(&nodes, id, layer, &mut list);
+                        above += list.iter().filter(|x| at_zero.contains(*x)).count();
+                    }
+                }
+            }
+            assert!(above > 0, "round {round}");
+            let mut buf: Vec<u8> = 1u32.to_le_bytes().to_vec();
+            crate::snapshot::write_hnsw_graph(&mut buf, "i", "v", &index).unwrap();
+            let graphs = crate::snapshot::read_hnsw_graphs(&mut std::io::Cursor::new(buf)).unwrap();
+            let back = Arc::clone(&graphs["i"]["v"]);
+            let now = back.nodes.read();
+            let mut after = Vec::new();
+            let mut checked = 0;
+            for id in (0..now.count()).filter(|&id| back.is_live(id)) {
+                let layers = now.get(id).map_or(0, |n| n.layer_count());
+                for layer in 0..layers {
+                    after.clear();
+                    back.links(&now, id, layer, &mut after);
+                    for &x in &after {
+                        let level = now.get(x as usize).map_or(0, |n| n.level);
+                        assert!(back.is_live(x as usize), "round {round}: {id} at {layer}");
+                        assert!(
+                            level >= layer,
+                            "round {round}: {id} links at layer {layer} to {x}, of level {level}"
+                        );
+                        checked += usize::from(layer > 0);
+                    }
+                }
+            }
+            assert!(checked > 0, "round {round}");
+        }
+    }
+
+    /// Most of an index leaves it, with no `DEL` and so no compaction
+    /// request; the compaction worker's look ([`graphs_past_threshold`])
+    /// finds the graph. A KNN finds the nearest live documents before the
+    /// compaction and after it. The documents leave by [`unindex_vector`],
+    /// which does not read the process-wide [`DEFER_INDEXING`] another
+    /// test may hold.
+    #[test]
+    fn expiry_of_most_of_an_index_brings_a_compaction() {
+        let metric = DistanceMetric::L2;
+        let store = crate::store::new_store(1);
+        let indexes = new_index_store();
+        let def = IndexSchema {
+            name: "exp".into(),
+            db_index: 0,
+            on: IndexOn::Hash,
+            prefixes: vec!["exp:".into()],
+            fields: vec![SchemaField {
+                name: "v".into(),
+                field_type: FieldType::Vector {
+                    algo: VectorAlgo::Hnsw {
+                        m: 16,
+                        ef_construction: 200,
+                        ef_runtime: 10,
+                    },
+                    dim: 4,
+                    metric: DistanceMetric::L2,
+                    data_type: VectorType::Float32,
+                },
+                options: FieldOptions::default(),
+            }],
+            aliases: Vec::new(),
+            stopwords: None,
+            synonyms: Default::default(),
+            language: Default::default(),
+            default_score: 1.0,
+            score_field: None,
+            nofreqs: false,
+            filter: None,
+        }
+        .into_def();
+        indexes.write().insert("exp".into(), def);
+        let graph = || match indexes.read().get("exp").unwrap().indexes.get("v") {
+            Some(LiveIndex::Hnsw(g)) => Arc::clone(g),
+            _ => unreachable!(),
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(9);
+        let g = graph();
+        for i in 0..3000 {
+            let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+            hnsw_insert(&g, format!("exp:{i}"), v, &metric);
+        }
+        assert!(graphs_past_threshold(&indexes).is_empty());
+        let live = LiveIndex::Hnsw(Arc::clone(&g));
+        for i in (0..3000).filter(|i| i % 5 != 0) {
+            unindex_vector(&live, &format!("exp:{i}"));
+        }
+        assert_eq!(g.live_count.load(Relaxed), 600);
+        assert_eq!(g.tombstone_count.load(Relaxed), 2400);
+        let wanted = graphs_past_threshold(&indexes);
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(
+            (wanted[0].index_name.as_str(), wanted[0].field_name.as_str()),
+            ("exp", "v")
+        );
+        let queries: Vec<Vec<f32>> = (0..20)
+            .map(|_| (0..4).map(|_| rng.r#gen::<f32>()).collect())
+            .collect();
+        for q in &queries {
+            let want = nearest_measured(&g, q, 10);
+            assert_eq!(keys_of(knn_hnsw(&g, q, 10, 4000, &metric)), want);
+        }
+        compact_hnsw(&indexes, &store, "exp", "v").unwrap();
+        let compacted = graph();
+        assert!(!Arc::ptr_eq(&g, &compacted));
+        assert_eq!(compacted.live_count.load(Relaxed), 600);
+        assert_eq!(compacted.tombstone_count.load(Relaxed), 0);
+        assert!(graphs_past_threshold(&indexes).is_empty());
+        for q in &queries {
+            let want = nearest_measured(&compacted, q, 10);
+            assert_eq!(keys_of(knn_hnsw(&compacted, q, 10, 4000, &metric)), want);
+        }
+    }
+
+    /// 99% of a graph's nodes are deleted. A walk of layer 0 queues at most
+    /// `deleted_hops(ef)` of them to walk through, a filtered one at most
+    /// `filtered_deleted_hops(ef)`; with fewer live nodes than `ef` to hold,
+    /// each walk goes on to its bound.
+    #[test]
+    fn a_walk_through_a_mostly_deleted_graph_queues_at_most_its_bound() {
+        let metric = DistanceMetric::L2;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(21);
+        let index = Arc::new(HnswIndex::new(16, 64));
+        for i in 0..4000 {
+            let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+            hnsw_insert(&index, format!("r{i}"), v, &metric);
+        }
+        let live = LiveIndex::Hnsw(Arc::clone(&index));
+        for i in (0..4000).filter(|i| i % 100 != 0) {
+            unindex_vector(&live, &format!("r{i}"));
+        }
+        assert_eq!(index.live_count.load(Relaxed), 40);
+        let slots = index.slots().expect("slots");
+        let ep = index.entry_point.read().expect("an entry point") as u32;
+        let queued = || DELETED_QUEUED.replace(0);
+        let filtered_queued = || FILTERED_DELETED_QUEUED.replace(0);
+        for ef in [1usize, 10, 64, 100, 400] {
+            for _ in 0..5 {
+                let q: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                queued();
+                let found = {
+                    let mut nodes = index.nodes.read();
+                    search_layer(&index, slots, &mut nodes, &q, ep, ef, 0, &metric)
+                };
+                let n = queued();
+                assert!(n <= deleted_hops(ef), "ef {ef}: {n} queued");
+                if ef > 40 {
+                    assert_eq!(n, deleted_hops(ef), "ef {ef}");
+                }
+                assert!(found.iter().all(|&(_, id)| index.is_live(id as usize)));
+
+                let mut every = |_: &HnswNode| true;
+                let k = ef.min(10);
+                filtered_queued();
+                let _ =
+                    knn_hnsw_admitting(&index, &q, k, ef, &metric, &mut every, usize::MAX, None);
+                let n = filtered_queued();
+                assert!(
+                    n <= filtered_deleted_hops(ef),
+                    "filtered ef {ef}: {n} queued"
+                );
+                if ef > 40 {
+                    assert_eq!(n, filtered_deleted_hops(ef), "filtered ef {ef}");
+                }
+            }
+        }
+    }
+
+    /// A filtered walk over a graph most of whose nodes are deleted runs out
+    /// of its allowance of deleted nodes before it holds `k` of the nodes
+    /// let in, the others lying past deleted ones: it leaves the query to
+    /// the caller, which measures each document let in. Whichever answers,
+    /// the result is the exact nearest `k`.
+    #[test]
+    fn a_filtered_walk_short_of_k_past_its_deleted_allowance_leaves_the_query_to_a_scan() {
+        let metric = DistanceMetric::L2;
+        let mut scanned = 0;
+        for round in 0..4u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(300 + round);
+            let index = Arc::new(HnswIndex::new(16, 64));
+            for i in 0..3000 {
+                let v: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                hnsw_insert(&index, format!("r{i}"), v, &metric);
+            }
+            let live = LiveIndex::Hnsw(Arc::clone(&index));
+            for i in (0..3000).filter(|i| i % 250 != 0) {
+                unindex_vector(&live, &format!("r{i}"));
+            }
+            assert_eq!(index.live_count.load(Relaxed), 12);
+            for _ in 0..10 {
+                let q: Vec<f32> = (0..4).map(|_| rng.r#gen::<f32>()).collect();
+                let want = nearest_measured(&index, &q, 10);
+                let mut every = |_: &HnswNode| true;
+                let got = match knn_hnsw_admitting(
+                    &index,
+                    &q,
+                    10,
+                    10,
+                    &metric,
+                    &mut every,
+                    usize::MAX,
+                    None,
+                ) {
+                    Some((hits, cut)) => {
+                        assert!(!cut);
+                        keys_of(hits)
+                    }
+                    // What the caller's scan finds: each live node measured.
+                    None => {
+                        scanned += 1;
+                        nearest_measured(&index, &q, 10)
+                    }
+                };
+                assert_eq!(got, want, "round {round}");
+            }
+        }
+        assert!(scanned > 0, "no walk left a query to the scan");
     }
 }

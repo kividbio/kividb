@@ -94,7 +94,23 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     Some(reply)
 }
 
+/// Whether `name` answers from an index's documents.
+fn answers_from_documents(name: &str) -> bool {
+    matches!(
+        name,
+        "FT.SEARCH" | "FT.AGGREGATE" | "FT.HYBRID" | "FT.PROFILE" | "FT.TAGVALS" | "FT.INFO"
+    )
+}
+
 fn handle_ft(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
+    // Before the index is looked for: a master that came back without its
+    // dataset has none, and is not to be given one to answer from.
+    if ctx.cluster.enabled
+        && answers_from_documents(name)
+        && let Some(refusal) = ctx.cluster.search_refusal()
+    {
+        return Some(resp_error(refusal));
+    }
     // An index, or an alias, of another database is not there.
     for &(at, elsewhere) in index_name_positions(name, &ctx.cmd) {
         let Some(given) = ctx.cmd.get(at).copied() else {
@@ -140,7 +156,7 @@ fn dispatch(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
         "FT._LIST" => ft_list(ctx),
         "FT.INFO" => crate::commands::search::ft_info(ctx),
         "FT.DROPINDEX" => ft_dropindex(ctx),
-        "FT.SEARCH" => crate::commands::search::ft_search(ctx),
+        "FT.SEARCH" => ft_search(ctx),
         "FT.AGGREGATE" => ft_aggregate(ctx),
 
         // Alias commands — store a name → index-name mapping
@@ -169,6 +185,25 @@ fn dispatch(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
         "FT.HYBRID" => crate::commands::hybrid::ft_hybrid(ctx),
         _ => None,
     }
+}
+
+/// `FT.SEARCH`. A KNN search beside writes of vectors may leave this thread,
+/// to be run again on one kept for that: see `vector::beside`. A search
+/// across a cluster does not: it asks other nodes from here.
+fn ft_search(ctx: &mut Ctx) -> Option<Vec<u8>> {
+    let knn = ctx
+        .cmd
+        .get(2)
+        .is_some_and(|query| query.windows(3).any(|w| w.eq_ignore_ascii_case(b"KNN")));
+    if knn
+        && crate::vector::beside::searches_leave()
+        && !(ctx.cluster.enabled && crate::cluster::search::coordinates(ctx))
+        && crate::deferred::search_elsewhere(&mut ctx.blocking, &ctx.cmd)
+    {
+        return Some(crate::pause::HELD_IN_GATE.to_vec());
+    }
+    let _timed = knn.then(crate::vector::beside::time_search);
+    crate::commands::search::ft_search(ctx)
 }
 
 fn ft_list(ctx: &mut Ctx) -> Option<Vec<u8>> {
@@ -229,7 +264,11 @@ fn ft_dropindex(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .get(&name)
         .filter(|def| !crate::vector::is_alias(&name, def))
         .map(|def| (def.db_index, def.on.clone(), def.prefixes.clone()));
+    let drop_id = crate::cluster::ddl::drop_id(ctx);
     let Some((db, on, prefixes)) = found else {
+        if let Some(id) = drop_id {
+            ctx.index_store.note_dropped(&name, id);
+        }
         return Some(resp_error(&crate::commands::search::no_such_index(&name)));
     };
     // The documents, if they go too: found before anything is deleted, one
@@ -287,6 +326,8 @@ fn ft_dropindex(ctx: &mut Ctx) -> Option<Vec<u8>> {
         documents.sort_by_cached_key(|key| slot_of(key));
     }
     crate::aof::failpoint("dropindex-collected");
+    let _uncompacted =
+        delete_documents.then(|| crate::vector::leaves_uncompacted(ctx.index_store, &name));
     let nested = crate::write_gate::held_by_this_thread();
     let mut deleted = 0usize;
     let mut del: Vec<Vec<u8>> = Vec::new();
@@ -339,7 +380,14 @@ fn ft_dropindex(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
     // The index goes, and its aliases with it.
     let _gate = dropindex_write_gate(ctx, nested);
-    if !crate::vector::remove_index(&mut ctx.index_store.write(), &name) {
+    let removed = {
+        let mut store = ctx.index_store.write();
+        if let Some(id) = drop_id {
+            ctx.index_store.note_dropped(&name, id);
+        }
+        crate::vector::remove_index(&mut store, &name)
+    };
+    if !removed {
         // Dropped meanwhile by another client, which sent the drop.
         if deleted == 0 {
             return Some(resp_error(&crate::commands::search::no_such_index(&name)));
@@ -476,7 +524,8 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
     }
 
     // The same parser as FT.CREATE, so the two always accept the same schema.
-    let new_fields = match crate::commands::search::parse_schema_fields(cmd, &mut i) {
+    let strict = !ctx.apply_replication;
+    let new_fields = match crate::commands::search::parse_schema_fields(cmd, &mut i, strict) {
         Ok(fields) => fields,
         Err(e) => return Some(resp_error(&e)),
     };
@@ -553,6 +602,9 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
             _ => {}
         }
     }
+    // Made with SKIPINITIALSCAN: the documents it has not met, by this
+    // definition, are asked for below. A clone shares the live indexes.
+    let before = def.may_lack().then(|| def.clone());
     let kept_keys = !def.gives_ids();
     def.fields.extend(new_fields);
     def.has_geo = def
@@ -586,6 +638,13 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // newly added VECTOR field that has a value in the hash, insert it
     // into that field's LiveIndex. Existing fields are already populated;
     // only the new ones need this pass.
+    //
+    // An index made with SKIPINITIALSCAN meets the documents it has not met
+    // first, whole, as Redis's scan does; with SKIPINITIALSCAN here too, it
+    // goes on without them.
+    if let Some(before) = before.as_ref().filter(|_| !skip_initial_scan) {
+        crate::vector::index_unmet(&ctx.store[altered.db_index], before, &altered);
+    }
     if !skip_initial_scan && !newly_added_vector_fields.is_empty() {
         backfill_new_vector_fields(ctx, &index_name, &newly_added_vector_fields);
     }
@@ -602,6 +661,7 @@ fn ft_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
             &altered,
             &added_filter_fields,
             !skip_initial_scan,
+            before.as_ref(),
         );
     }
 
@@ -725,6 +785,17 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     };
     drop(index_store);
 
+    // Every count a clause gives is checked before a clause is stepped
+    // over or run: a count past the arguments there are is refused.
+    if let Err(e) = crate::commands::aggregate_pipeline::check(cmd, 3) {
+        return Some(resp_error(&e));
+    }
+    if !crate::cluster::search::is_forwarded(ctx)
+        && let Err(e) = crate::commands::aggregate_pipeline::check_known(cmd, 3)
+    {
+        return Some(resp_error(&e));
+    }
+
     // PARAMS, wherever in the command they are.
     let mut params = crate::vector::filter::Params::new();
     if let Some(at) = cmd.iter().position(|a| a.eq_ignore_ascii_case(b"PARAMS")) {
@@ -813,6 +884,21 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
     }
     let deadline = crate::commands::search::search_deadline(timeout_ms);
+    let names_dialect = option("DIALECT").is_some();
+    // A coordinator's part: what this node serves, before it is read.
+    let mut asked: Vec<Vec<u8>> = cmd.iter().map(|a| a.to_vec()).collect();
+    // Every master reads the query in the dialect this node does.
+    if !names_dialect {
+        asked.push(b"DIALECT".to_vec());
+        asked.push(options.dialect.to_string().into_bytes());
+    }
+    crate::cluster::search::ask_for_held_numbers(&mut asked);
+    crate::cluster::search::ask_for_timeout_flag(&mut asked);
+    let before = match crate::cluster::search::begin(ctx, &asked, deadline) {
+        Ok(before) => before,
+        Err(e) => return Some(crate::cluster::search::refused(&e)),
+    };
+    let cmd = &ctx.cmd;
     // One moment for the whole query to judge field deadlines by.
     let clock = crate::types::QueryClock::new();
     let now = &clock;
@@ -871,6 +957,16 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // From postings, if they narrow the filter (see `search::plan`); else
     // every document is read.
     let plan = crate::commands::search::plan(ctx, &def, &filter, None, now);
+    // The query's `VECTOR_RANGE` clauses that name their distance with
+    // `$YIELD_DISTANCE_AS`: each row holds the distances of those that
+    // matched it, as numbers, under those names, for the steps (`@dist` in a
+    // REDUCE, an APPLY, a FILTER or a SORTBY), as FT.SEARCH gives them with
+    // each document.
+    let range_yields: Vec<String> = filter
+        .yield_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     // A GROUPBY that takes the documents as they are read needs each one's
     // number (its groups come out in the order of their first documents
     // written): an index that numbers its documents. Reading every document
@@ -878,10 +974,11 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // GROUPBY whose groups add up the same in any order takes.
     let mut stream = if knn.is_none()
         && !addscores
+        && range_yields.is_empty()
         && !json
         && def.gives_ids()
         && !crate::cluster::search::is_forwarded(ctx)
-        && !crate::cluster::search::coordinates(ctx)
+        && before.is_none()
     {
         crate::commands::aggregate_pipeline::StreamGroups::plan(cmd, 3)
             .map(|stream| stream.with_numeric(&numeric))
@@ -972,6 +1069,14 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 crate::commands::aggregate_pipeline::escaped(s).into_owned(),
             );
         }
+        if !range_yields.is_empty() {
+            for (name, distance) in crate::vector::filter::yielded(&filter, inner) {
+                row.insert(
+                    name,
+                    crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
+                );
+            }
+        }
 
         rows.push(row);
     };
@@ -1004,10 +1109,12 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
         None => {
             scanned = true;
+            // The writes queued so far applied: see `IndexDef::lacks`.
+            drop(def.postings.read());
             crate::commands::search::scan_docs(db_ref, deadline, |key, value| {
-                // A document the index left out (a GEO field holding no point)
-                // is not one of its rows.
-                if !def.covers(&crate::key_bytes::bytes_of(key)) || def.refusals.refused(key) {
+                // A document the index left out (a GEO field holding no
+                // point), or has not met, is not one of its rows.
+                if !crate::commands::search::covers(&def, key) {
                     return;
                 }
                 if not_served(key) {
@@ -1098,16 +1205,8 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             crate::cluster::search::wants_held_numbers(cmd),
         ));
     }
-    if crate::cluster::search::coordinates(ctx) {
-        let mut owned: Vec<Vec<u8>> = cmd.iter().map(|a| a.to_vec()).collect();
-        // Every master reads the query in the dialect this node does.
-        if option("DIALECT").is_none() {
-            owned.push(b"DIALECT".to_vec());
-            owned.push(options.dialect.to_string().into_bytes());
-        }
-        crate::cluster::search::ask_for_held_numbers(&mut owned);
-        crate::cluster::search::ask_for_timeout_flag(&mut owned);
-        match crate::cluster::search::fan_out(ctx, &owned) {
+    if let Some(before) = before {
+        match crate::cluster::search::fan_out(ctx, before) {
             Ok(replies) => {
                 // Each master's rows in its order: of two at the same place
                 // in theirs, the one whose key sorts first. The same order
@@ -1121,7 +1220,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 placed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| row_key(&a.1).cmp(row_key(&b.1))));
                 rows = placed.into_iter().map(|(_, row)| row).collect();
             }
-            Err(e) => return Some(resp_error(&e)),
+            Err(e) => return Some(crate::cluster::search::refused(&e)),
         }
         // Each master sent its own nearest: the nearest of them all.
         if let Some(knn) = &knn {
@@ -1134,6 +1233,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             rows.truncate(knn.k);
         }
     }
+    let cmd = &ctx.cmd;
     if timed_out && crate::commands::search::on_timeout_fails() {
         return Some(resp_error("Timeout limit was reached"));
     }
@@ -1160,6 +1260,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         }
         None => crate::commands::aggregate_pipeline::run_counted(rows, cmd, 3, deadline),
     };
+    if let Some(e) = crate::commands::aggregate_pipeline::refused() {
+        return Some(resp_error(e));
+    }
     timed_out |= cut;
     if cut && crate::commands::search::on_timeout_fails() {
         return Some(resp_error("Timeout limit was reached"));
@@ -1185,7 +1288,12 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             })
             .unwrap_or_default()
     };
-    let count = |i: usize| -> usize { word(i).parse::<usize>().unwrap_or(0) };
+    // `i + 2 + count(i + 1)`, no further than the end of the command.
+    let clause_end = |i: usize| -> usize {
+        (i + 2)
+            .saturating_add(word(i + 1).parse::<usize>().unwrap_or(0))
+            .min(cmd.len())
+    };
     let mut everything = false;
     let mut grouped = false;
     // After a GROUPBY, the order of a group's columns: the properties it
@@ -1196,6 +1304,17 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // it showed only when a `SORTBY` or `LOAD` named it, and a plain
     // `ADDSCORES` gave empty rows (#234).
     let mut shown: Vec<(String, String)> = Vec::new();
+    // The distances the query yields, a `KNN` clause's (`AS d`) and a
+    // `VECTOR_RANGE` clause's (`$YIELD_DISTANCE_AS`), come first in a
+    // document's row, before the score, as in Redis.
+    let yielded: Vec<String> = knn
+        .iter()
+        .map(|knn| knn.alias.clone())
+        .chain(range_yields.iter().cloned())
+        .collect();
+    for name in &yielded {
+        shown.push((name.clone(), name.clone()));
+    }
     if addscores {
         shown.push(("__score".to_string(), "__score".to_string()));
     }
@@ -1207,7 +1326,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 i += 2;
             }
             "LOAD" => {
-                let end = (i + 2 + count(i + 1)).min(cmd.len());
+                let end = clause_end(i);
                 let mut at = i + 2;
                 while at < end {
                     let field = name(at);
@@ -1241,7 +1360,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 i += 2;
             }
             "SORTBY" => {
-                let end = (i + 2 + count(i + 1)).min(cmd.len());
+                let end = clause_end(i);
                 for arg in &cmd[(i + 2).min(end)..end] {
                     if let Some(field) = arg.strip_prefix(b"@") {
                         let field = String::from_utf8_lossy(field).into_owned();
@@ -1256,31 +1375,59 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
 
     let rows_out: Vec<crate::commands::search_tools::ShownRow> = rows
         .into_iter()
-        .map(|row| {
-            let mut pairs: Vec<(String, String)> = Vec::new();
+        .map(|mut row| {
+            let mut pairs: Vec<(String, String)> = Vec::with_capacity(row.len());
             if everything || grouped {
-                // A group is not a document, and has no score.
-                if let Some(score) = row.get("__score").filter(|_| addscores && !grouped) {
-                    pairs.push(("__score".to_string(), score.clone()));
+                // A group is not a document: it has no score, and what it
+                // holds of a distance is what it groups or reduces.
+                let first: &[String] = if grouped { &[] } else { &yielded };
+                // What is shown is moved out of the row, not copied.
+                for name in first {
+                    if let Some(pair) = row.remove_entry(name) {
+                        pairs.push(pair);
+                    } else if let Some(pair) = pairs.iter().find(|p| &p.0 == name).cloned() {
+                        // A name asked for twice is shown twice.
+                        pairs.push(pair);
+                    }
                 }
-                let mut fields: Vec<(&String, &String)> =
-                    row.iter().filter(|(k, _)| !k.starts_with("__")).collect();
-                fields.sort_by_key(|(k, _)| {
-                    let at = group_order.iter().position(|c| c == *k);
-                    (at.unwrap_or(usize::MAX), (*k).clone())
+                if addscores && !grouped {
+                    if let Some(score) = row.remove("__score") {
+                        pairs.push(("__score".to_string(), score));
+                    } else if let Some(pair) = pairs.iter().find(|p| p.0 == "__score").cloned() {
+                        // A distance yielded under this name is shown here too.
+                        pairs.push(pair);
+                    }
+                }
+                let mut fields: Vec<(String, String)> = row
+                    .into_iter()
+                    .filter(|(k, _)| !k.starts_with("__"))
+                    .collect();
+                let place = |k: &String| group_order.iter().position(|c| c == k);
+                fields.sort_by(|(a, _), (b, _)| {
+                    (place(a).unwrap_or(usize::MAX), a).cmp(&(place(b).unwrap_or(usize::MAX), b))
                 });
-                for (k, v) in fields {
-                    pairs.push((k.clone(), v.clone()));
-                }
+                pairs.extend(fields);
             } else {
                 let mut seen: Vec<&str> = Vec::new();
-                for (field, label) in &shown {
+                for (at, (field, label)) in shown.iter().enumerate() {
                     if seen.contains(&label.as_str()) {
                         continue;
                     }
-                    if let Some(value) = row.get(field) {
+                    // A field shown once is moved out of the row, one shown
+                    // under more than one name is copied.
+                    let again = shown[at + 1..].iter().any(|(f, _)| f == field);
+                    if again {
+                        if let Some(value) = row.get(field) {
+                            seen.push(label);
+                            pairs.push((label.clone(), value.clone()));
+                        }
+                    } else if let Some((key, value)) = row.remove_entry(field) {
                         seen.push(label);
-                        pairs.push((label.clone(), value.clone()));
+                        if key == *label {
+                            pairs.push((key, value));
+                        } else {
+                            pairs.push((label.clone(), value));
+                        }
                     }
                 }
             }
@@ -1288,8 +1435,11 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         })
         .collect();
 
-    // `WITHCURSOR`: the first rows now, the rest as they are asked for.
+    // `WITHCURSOR`: the first rows now, the rest as they are asked for. The
+    // first chunk of a grouped aggregation reports its groups; a sorted one
+    // with no `GROUPBY` reports the rows of the chunk.
     if let Some((count, max_idle)) = cursor {
+        let groups = groups.filter(|_| grouped);
         return Some(crate::commands::search_tools::open_cursor(
             crate::commands::search::search_shape(ctx),
             &index_name,
@@ -1300,8 +1450,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             groups,
         ));
     }
-    // A grouped aggregation reports how many groups there were, not how many
-    // are on this page; any other reports the page.
+    // A grouped aggregation reports how many groups there were, and a sorted
+    // one how many rows reached the sort, not how many are on this page; any
+    // other reports the page.
     let total = groups.unwrap_or(rows_out.len());
     let (resp, valkey) = crate::commands::search::search_shape(ctx);
     Some(crate::commands::search_tools::rows_reply(
@@ -1346,7 +1497,7 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // Resolve the index and the field: where its value is stored, and how it
     // is split into tags. Cloned out, so the store lock is not held while the
     // shards are scanned.
-    let (prefixes, tag_field, doc_on, doc_schema, db) = {
+    let (def, tag_field) = {
         let store = ctx.index_store.read();
         let def = match store.get(index_name) {
             Some(d) => d,
@@ -1366,13 +1517,7 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
                     f.options.case_sensitive,
                 )
             });
-        (
-            def.prefixes.clone(),
-            tag_field,
-            def.on.clone(),
-            def.fields.clone(),
-            def.db_index,
-        )
+        (def.clone(), tag_field)
     };
     let Some((stored_as, separator, case_sensitive)) = tag_field else {
         return Some(resp_error(
@@ -1380,19 +1525,37 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
         ));
     };
 
+    // A coordinator's part: what this node serves, before it is read.
+    let asked: Vec<Vec<u8>> = ctx.cmd.iter().map(|a| a.to_vec()).collect();
+    let before = match crate::cluster::search::begin(ctx, &asked, None) {
+        Ok(before) => before,
+        Err(e) => return Some(crate::cluster::search::refused(&e)),
+    };
+    // In a cluster, only the keys of the slots this node serves.
+    let served = ctx
+        .cluster
+        .enabled
+        .then(|| crate::cluster::search::served_slots(ctx.cluster));
+
     // Scan all shards of the index's database and collect distinct tag values.
     let mut distinct: ahash::AHashSet<String> = ahash::AHashSet::new();
-    let db_ref = &ctx.store[db];
+    let db_ref = &ctx.store[def.db_index];
+    // The writes queued so far applied: see `IndexDef::lacks`.
+    drop(def.postings.read());
 
     for shard in db_ref.iter() {
         let map = shard.read();
         for (key, value) in map.iter() {
-            let matches =
-                prefixes.is_empty() || prefixes.iter().any(|p| key.starts_with(p.as_bytes()));
-            if !matches {
+            if !def.covers(key) || def.lacks(&crate::key_bytes::text_of(key)) {
                 continue;
             }
-            let Some(inner) = crate::vector::doc_fields(&doc_on, &doc_schema, value) else {
+            if served
+                .as_deref()
+                .is_some_and(|served| !crate::cluster::search::in_served(served, key))
+            {
+                continue;
+            }
+            let Some(inner) = crate::vector::doc_fields(&def.on, &def.fields, value) else {
                 continue;
             };
             let Some(s) = inner
@@ -1414,9 +1577,8 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
     }
 
     // In a cluster, the values of every master's documents.
-    if crate::cluster::search::coordinates(ctx) {
-        let owned: Vec<Vec<u8>> = ctx.cmd.iter().map(|a| a.to_vec()).collect();
-        match crate::cluster::search::fan_out(ctx, &owned) {
+    if let Some(before) = before {
+        match crate::cluster::search::fan_out(ctx, before) {
             Ok(replies) => {
                 for reply in replies {
                     if let crate::cluster::search::Reply::Array(items) = reply {
@@ -1424,7 +1586,7 @@ fn ft_tagvals(ctx: &mut Ctx) -> Option<Vec<u8>> {
                     }
                 }
             }
-            Err(e) => return Some(resp_error(&e)),
+            Err(e) => return Some(crate::cluster::search::refused(&e)),
         }
     }
 
@@ -2036,8 +2198,10 @@ impl<'a> FilteredKnn<'a> {
         self.best.offer(distance, key);
     }
 
-    /// Measure every vector the index holds, until `deadline` has passed
-    /// (the clock read every [`DEADLINE_EVERY`] vectors): then true.
+    /// Measure every vector the index holds, each key's latest (on HNSW, a
+    /// vector waiting to be linked in place of the graph's), until
+    /// `deadline` has passed (the clock read every [`DEADLINE_EVERY`]
+    /// vectors): then true.
     ///
     /// The index's locks are held for the whole walk, so the caller must not
     /// hold a shard's lock (see [`FilteredKnn`]).
@@ -2054,6 +2218,23 @@ impl<'a> FilteredKnn<'a> {
                 return cut;
             }
             LiveIndex::Hnsw(idx) => {
+                // A vector waiting to be linked is the key's latest: it is
+                // measured as it waits, and what the graph holds for its key
+                // is left out. Taken before the graph's locks, and the
+                // backlog not held while the graph is walked (see
+                // `Backlog::snapshot`).
+                let waiting = idx.backlog.snapshot();
+                let mut measured: ahash::AHashSet<&str> =
+                    ahash::AHashSet::with_capacity(waiting.len());
+                for (key, vector, _) in &waiting {
+                    if crate::commands::search::deadline_due(deadline, &mut seen) {
+                        return true;
+                    }
+                    measured.insert(&**key);
+                    if vector.len() == dim {
+                        self.best.offer(self.query.to_unit(vector), key);
+                    }
+                }
                 // `nodes` before `key_to_id`, as the graph search and
                 // `hnsw_insert` take them: the other way round, a query and
                 // an insert can each hold one and wait for the other.
@@ -2062,6 +2243,9 @@ impl<'a> FilteredKnn<'a> {
                 for (key, &id) in ids.iter() {
                     if crate::commands::search::deadline_due(deadline, &mut seen) {
                         return true;
+                    }
+                    if measured.contains(&**key) {
+                        continue;
                     }
                     if let Some(v) = idx.vector_of(&nodes, id, key)
                         && v.len() == dim
@@ -2215,7 +2399,7 @@ pub(crate) fn knn_planned(
         .ef_runtime
         .unwrap_or(match algo {
             VectorAlgo::Hnsw { ef_runtime, .. } => *ef_runtime,
-            VectorAlgo::Flat => knn.k * 2,
+            VectorAlgo::Flat => knn.k.saturating_mul(2),
         })
         .max(knn.k)
         .max(50);
@@ -2312,6 +2496,15 @@ fn knn_among(
                 n
             };
             let prepared = crate::vector::PreparedQuery::new(metric, &knn.vector);
+            // The graph tests every node it reaches against the set: a
+            // list of ids is made a bitmap once, a bit test each.
+            let bitmap;
+            let ids = if ids.is_list() {
+                bitmap = ids.to_bitmap();
+                &bitmap
+            } else {
+                ids
+            };
             let mut admit = |node: &crate::vector::HnswNode| {
                 let mut doc = node.doc.load(Relaxed);
                 if doc == crate::vector::postings::NO_DOC {

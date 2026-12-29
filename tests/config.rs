@@ -979,6 +979,84 @@ fn config_rewrite_after_replicaof_no_one_drops_replicaof() {
     let _ = server.wait();
 }
 
+/// `replica-announce-ip`, read from the file under its older name: `CONFIG
+/// GET` gives it under both names, and `CONFIG REWRITE` writes it under its
+/// own, whole, and leaves it out once `CONFIG SET` empties it, as Redis does.
+/// A `CONFIG SET` of several settings that is refused leaves it as it was,
+/// under either name.
+#[test]
+fn replica_announce_ip_is_read_set_and_rewritten() {
+    let port = free_port();
+    let tmp = tempfile::tempdir().unwrap();
+    let conf = tmp.path().join("kividb.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "port {port}\ndir {}\nslave-announce-ip 10.9.8.7\n",
+            tmp.path().display()
+        ),
+    )
+    .unwrap();
+    let mut server = start_from_file(&conf, tmp.path(), port);
+    let mut c = Conn::connect(port);
+    let get = |c: &mut Conn, name: &str| {
+        c.cmds(&["CONFIG", "GET", name]).as_array()[1]
+            .as_str()
+            .to_string()
+    };
+    let rewrite = |c: &mut Conn| {
+        let reply = c.cmds(&["CONFIG", "REWRITE"]);
+        assert!(reply.is_ok(), "CONFIG REWRITE: {reply:?}");
+        std::fs::read_to_string(&conf).unwrap()
+    };
+    let refused_leaves = |c: &mut Conn, kept: &str| {
+        for name in ["replica-announce-ip", "slave-announce-ip"] {
+            let reply = c.cmds(&["CONFIG", "SET", name, "1.2.3.4", "repl-timeout", "0"]);
+            assert!(reply.is_error(), "{name}: {reply:?}");
+            assert_eq!(get(c, "replica-announce-ip"), kept, "{name}");
+            assert_eq!(get(c, "slave-announce-ip"), kept, "{name}");
+        }
+        let reply = c.cmds(&[
+            "CONFIG",
+            "SET",
+            "replica-announce-ip",
+            "1.1.1.1",
+            "slave-announce-ip",
+            "2.2.2.2",
+        ]);
+        assert!(reply.is_error(), "{reply:?}");
+        assert_eq!(get(c, "replica-announce-ip"), kept);
+    };
+    assert_eq!(get(&mut c, "replica-announce-ip"), "10.9.8.7");
+    assert_eq!(get(&mut c, "slave-announce-ip"), "10.9.8.7");
+    refused_leaves(&mut c, "10.9.8.7");
+    let written = rewrite(&mut c);
+    assert!(
+        written.contains("\nreplica-announce-ip 10.9.8.7\n"),
+        "{written}"
+    );
+    assert!(!written.contains("slave-announce-ip"), "{written}");
+
+    assert!(
+        c.cmds(&["CONFIG", "SET", "replica-announce-ip", "a host"])
+            .is_ok()
+    );
+    let written = rewrite(&mut c);
+    assert!(
+        written.contains("\nreplica-announce-ip \"a host\"\n"),
+        "{written}"
+    );
+
+    assert!(c.cmds(&["CONFIG", "SET", "slave-announce-ip", ""]).is_ok());
+    assert_eq!(get(&mut c, "replica-announce-ip"), "");
+    refused_leaves(&mut c, "");
+    let written = rewrite(&mut c);
+    assert!(!written.contains("announce-ip"), "{written}");
+    drop(c);
+    server.kill().unwrap();
+    let _ = server.wait();
+}
+
 /// A server not started from a config file refuses `CONFIG REWRITE`, as
 /// Redis does, and writes nothing (#442). It used to create the file at its
 /// `--configfile` path (by default `/etc/kividb/kividb.conf`, which every
@@ -2378,6 +2456,34 @@ fn non_loopback_ip() -> Option<std::net::IpAddr> {
     socket.connect("192.0.2.1:9").ok()?;
     let ip = socket.local_addr().ok()?.ip();
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// `lua-connection-affinity` is on unless it is set, from the file or with
+/// `CONFIG SET`; `CONFIG REWRITE` writes the value it has now.
+#[test]
+fn config_rewrite_keeps_lua_connection_affinity() {
+    for (from_file, set) in [(None, "no"), (Some("yes"), "no"), (Some("no"), "yes")] {
+        let port = free_port();
+        let tmp = tempfile::tempdir().unwrap();
+        let conf = tmp.path().join("kividb.conf");
+        let line = from_file.map(|value| format!("lua-connection-affinity {value}\n"));
+        std::fs::write(&conf, format!("port {port}\n{}", line.unwrap_or_default())).unwrap();
+        let mut value = from_file.unwrap_or("yes");
+        for next in [set, set] {
+            let mut server = start_from_file(&conf, tmp.path(), port);
+            let mut c = Conn::connect(port);
+            let now = |c: &mut Conn| config_get_all(c)["lua-connection-affinity"].clone();
+            assert_eq!(now(&mut c), value);
+            let change = ["CONFIG", "SET", "lua-connection-affinity", next];
+            assert!(c.cmds(&change).is_ok());
+            assert_eq!(now(&mut c), next);
+            assert!(c.cmds(&["CONFIG", "REWRITE"]).is_ok());
+            value = next;
+            drop(c);
+            server.kill().unwrap();
+            let _ = server.wait();
+        }
+    }
 }
 
 /// `lua-parallel-scripts` takes `yes`, `tags` and `no` from the file and

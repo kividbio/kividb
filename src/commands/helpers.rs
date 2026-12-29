@@ -943,6 +943,40 @@ pub fn long_work<R>(units: usize, f: impl FnOnce() -> R) -> R {
 pub const RUNTIME_THREAD_KEEP_ALIVE: std::time::Duration =
     std::time::Duration::from_secs(6 * 60 * 60);
 
+/// Have the Tokio runtime being built, of `workers` workers, serve the
+/// connections that are ready in turn.
+///
+/// A worker's queue has 256 places, and what does not fit goes to a queue
+/// all workers share, which by default a busy one takes from about once in
+/// 30 polls. With 500 busy connections to one worker 300 of them wait there,
+/// some 65 ms each, while the other 200 are served every 1.5 ms.
+///
+/// One worker takes no more ready connections from the kernel at a time than
+/// its queue holds: the kernel keeps the others in the order they became
+/// ready. 64 at a time always fit, each connection polled twice a turn (once
+/// for its requests, once for their replies) and 256 polls or an empty queue
+/// between two looks at the sockets.
+///
+/// Several workers look at the sockets one at a time, and one that took few
+/// connections would have the others wait for it. They take as many as
+/// there are, and look in the shared queue first, where the longest wait is.
+/// Nor do they group their replies ([`crate::server::worker_sleeps`]): a
+/// connection that waits to write is one that another worker may take over.
+pub fn serve_in_turn(
+    runtime: &mut tokio::runtime::Builder,
+    workers: usize,
+) -> &mut tokio::runtime::Builder {
+    if workers == 1 {
+        runtime
+            .max_io_events_per_tick(64)
+            .event_interval(256)
+            .on_thread_start(crate::server::works_alone)
+            .on_thread_park(crate::server::worker_sleeps)
+    } else {
+        runtime.global_queue_interval(1)
+    }
+}
+
 /// How many keys database `db` holds, expired ones not yet removed included:
 /// `DBSIZE`. A shard's lock at a time.
 pub fn db_len(db: &crate::store::Db) -> usize {
@@ -1141,16 +1175,27 @@ pub fn delete_key(store: &Store, db: usize, key: &(impl AsRef<[u8]> + ?Sized)) -
     take_key(store, db, key).is_some()
 }
 
-/// [`delete_key`], handing back the key's entry, for eviction to say about
-/// how much memory it took (`store::Taken::footprint`) and then free it, or
-/// leave it to a snapshot that still holds it, with the shard unlocked.
-pub fn take_entry(
+/// [`delete_key`] for eviction, handing back the key's entry, for eviction
+/// to say about how much memory it took (`store::Taken::footprint`) and
+/// then free it, or leave it to a snapshot that still holds it, with the
+/// shard unlocked; and what `held` made of the entry while the shard was
+/// still held, before any other thread could find the key gone. `key` is
+/// taken only if it is still the entry eviction chose (`id`), not kept out
+/// of eviction, and under a `volatile-*` policy (`volatile`) still has a
+/// time to live (`ShardMap::remove_chosen`). None if it is gone or is not.
+pub fn take_chosen_entry<R>(
     store: &Store,
     db: usize,
     key: &(impl AsRef<[u8]> + ?Sized),
-) -> Option<store::Taken> {
+    id: usize,
+    volatile: bool,
+    held: impl FnOnce(&store::Taken) -> R,
+) -> Option<(store::Taken, R)> {
     let value_shard = store::get_shard(&store[db], key);
-    write_lock!(value_shard).remove(key)
+    let mut map = write_lock!(value_shard);
+    let taken = map.remove_chosen(key, id, volatile)?;
+    let made = held(&taken);
+    Some((taken, made))
 }
 
 /// [`delete_key`], handing back the value, for `UNLINK` to free: after the
@@ -1453,7 +1498,7 @@ pub fn prefetched<I: Iterator>(
 
 /// Ask for the cache line at `at`. A hint: nothing is read.
 #[inline(always)]
-fn prefetch_line(at: *const u8) {
+pub fn prefetch_line(at: *const u8) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     // SAFETY: a prefetch reads nothing and faults on nothing.
     unsafe {
