@@ -219,6 +219,7 @@ impl LastRecords {
 
 /// A record held where it is: its segment, which stays as long as this, and
 /// with it the file and the batches not written.
+#[derive(Clone)]
 pub struct Pinned {
     /// `None` when the id had no record, against the rules.
     at: Option<(Arc<Segment>, u32)>,

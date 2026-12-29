@@ -1606,3 +1606,23 @@ fn time_series_go_but_those_linked() {
         assert_eq!(conn.cmd("TS.RANGE short 0 90"), "[]", "{io}");
     }
 }
+
+/// Fields that are due go once the disk takes the reads it refused.
+#[test]
+fn fields_that_are_due_wait_for_a_busy_disk() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        for i in 0..50 {
+            conn.cmd(&format!("HSET h{i} f 1 g {}", value(i)));
+            conn.cmd(&format!("HPEXPIRE h{i} 1000 FIELDS 1 f"));
+            assert_eq!(conn.cmd(&format!("DEBUG TIER DEMOTE h{i}")), "1", "{io}");
+        }
+        assert_eq!(conn.cmd("DEBUG TIER REFUSE 120"), "OK");
+        wait_until("the fields to go", || {
+            info(&mut conn, "expired_subkeys:") == 50
+        });
+        assert_eq!(conn.cmd("HLEN h7"), "1", "{io}");
+    }
+}

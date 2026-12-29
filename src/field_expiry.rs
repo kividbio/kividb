@@ -659,6 +659,10 @@ fn bring_back(
     }
     let (looked, reads, failed) = promote::read_all_back(store, due, now);
     *read = reads != 0;
+    // One the disk had no time for is read by a sweep to come.
+    let failed = failed
+        .into_iter()
+        .filter(|e| e.kind() != std::io::ErrorKind::WouldBlock);
     for e in failed {
         crate::log_throttled!(
             60,
