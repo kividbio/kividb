@@ -1207,3 +1207,46 @@ fn an_index_finds_documents_on_disk() {
         assert_eq!(conn.cmd("HGET doc:9 n"), "9", "{io}");
     }
 }
+
+/// An index keeps its documents in memory: one whose documents on disk do not fit
+/// there is refused, and nothing changes.
+#[test]
+fn an_index_that_does_not_fit_is_refused() {
+    const DOCS: usize = 20_000;
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        for i in 0..DOCS {
+            conn.send(&format!("HSET doc:{i} n {i} t {}", value(i)));
+        }
+        for _ in 0..DOCS {
+            assert_eq!(conn.read(), "2");
+        }
+        for i in 0..100 {
+            conn.cmd(&format!("HSET few:{i} n {i} t {}", value(i)));
+        }
+        let limit = info(&mut conn, "used_memory:") - (16 << 20);
+        assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+        wait_until("most to go", || {
+            number(&mut conn, "DEBUG TIER DEMOTED") >= DOCS as i64 * 3 / 5
+        });
+        let made = conn.cmd("FT.CREATE all ON HASH PREFIX 1 doc: SCHEMA n NUMERIC");
+        assert!(made.starts_with("-OOM"), "{io}: {made}");
+        assert_eq!(conn.cmd("FT._LIST"), "[]", "{io}");
+        assert!(number(&mut conn, "DEBUG TIER RECORDS") > DOCS as i64 / 2);
+        // One that fits is made.
+        let made = conn.cmd("FT.CREATE some ON HASH PREFIX 1 few: SCHEMA n NUMERIC");
+        assert_eq!(made, "OK", "{io}");
+        let found = conn.args(&["FT.SEARCH", "some", "*", "LIMIT", "0", "0"]);
+        assert_eq!(found, "[100]", "{io}");
+        assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}");
+        // Nor do databases change places under an index that covers too much.
+        assert_eq!(conn.cmd("SELECT 1"), "OK");
+        let made = conn.cmd("FT.CREATE other ON HASH PREFIX 1 doc: SCHEMA n NUMERIC");
+        assert_eq!(made, "OK", "{io}");
+        let swapped = conn.cmd("SWAPDB 0 1");
+        assert!(swapped.starts_with("-OOM"), "{io}: {swapped}");
+        assert_eq!(conn.cmd("DBSIZE"), "0", "{io}");
+    }
+}

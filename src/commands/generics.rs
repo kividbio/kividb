@@ -1364,6 +1364,22 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 return Some(resp_simple("OK"));
             }
 
+            // Each database's indexes cover the other's documents after it.
+            if store::promote::on() && !ctx.apply_replication {
+                // The lock is let go before the shards are read.
+                let indexes: Vec<_> = ctx.index_store.read().values().cloned().collect();
+                for def in indexes {
+                    let other = match def.db_index {
+                        db if db == db1 => db2,
+                        db if db == db2 => db1,
+                        _ => continue,
+                    };
+                    if let Err(e) = crate::vector::documents_fit(&ctx.store[other], &def) {
+                        return Some(resp_error(&e));
+                    }
+                }
+            }
+
             // Swap all shards between db1 and db2
             // We lock each shard pair in ascending index order to avoid deadlock
             let db1_ref = &ctx.store[db1];

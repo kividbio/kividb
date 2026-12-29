@@ -1852,6 +1852,43 @@ pub fn walk_documents(
     }
 }
 
+/// Whether the documents of `db` that `def` covers fit in memory under
+/// `maxmemory`: an index keeps those it covers there, and its walk reads back
+/// what is on disk. The error of the command that would have it do so. Asked by
+/// a client's command only: a replica and a replay do as was done.
+pub fn documents_fit(db: &crate::store::Db, def: &IndexDef) -> Result<(), String> {
+    let limit = crate::RUNTIME_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed);
+    if limit == 0 || !crate::store::promote::on() {
+        return Ok(());
+    }
+    let on_disk = |shard: &crate::store::Shard| {
+        let map = shard.read();
+        let covered = map.iter().filter(|(key, _)| def.covers(key.as_ref()));
+        let sizes = covered.filter_map(|(_, value)| match value {
+            crate::store::ValueRef::OnDisk(disk) => {
+                let at = disk.at();
+                let its = match def.on {
+                    IndexOn::Hash => at.kind == crate::store::Kind::Hash,
+                    IndexOn::Json => at.kind == crate::store::Kind::Json,
+                };
+                its.then_some(at.len as usize)
+            }
+            _ => None,
+        });
+        sizes.sum::<usize>()
+    };
+    let records: usize = db.iter().map(on_disk).sum();
+    // In memory a document takes about half as much again.
+    let needed = records + records / 2;
+    if records == 0 || crate::memory_use::counted().saturating_add(needed) <= limit {
+        return Ok(());
+    }
+    Err(format!(
+        "OOM the documents of the index are kept in memory: those on disk would take about \
+         {needed} bytes more than are in use, past 'maxmemory'"
+    ))
+}
+
 /// How often the walk of an index asks again for a document that could not be read
 /// from disk.
 const READS_AGAIN: u32 = 5;
