@@ -3894,6 +3894,12 @@ pub fn remove_cut_short_dumps() {
 pub(crate) fn install_dump(tmp: &str, generation: u64, alone: bool) -> std::io::Result<()> {
     let logs = if alone { Some(logs_as_saved()?) } else { None };
     write_saved(generation, file_fingerprint(tmp)?, logs)?;
+    // The replication point beside the dump there now is that dump's: gone, on
+    // disk too, before another takes its name.
+    match std::fs::remove_file(crate::replication::RESYNC_PATH) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     sync_dir()?;
     failpoint("dump-installing");
     std::fs::rename(tmp, "dump.kdb")?;
