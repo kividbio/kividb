@@ -61,7 +61,9 @@ fn series_of_the_snapshot_are_found_by_their_labels_beside_new_ones() {
         let (mut server, mut conn) = start(dir.path(), aof);
         assert_eq!(cmd(&mut conn, "TS.CREATE old LABELS kind a"), "+OK");
         assert_eq!(cmd(&mut conn, "TS.CREATE other LABELS kind b"), "+OK");
-        let _ = conn.get_mut().write_all(b"*2\r\n$8\r\nSHUTDOWN\r\n$4\r\nSAVE\r\n");
+        let _ = conn
+            .get_mut()
+            .write_all(b"*2\r\n$8\r\nSHUTDOWN\r\n$4\r\nSAVE\r\n");
         assert!(server.wait().unwrap().success());
 
         let (mut server, mut conn) = start(dir.path(), aof);
