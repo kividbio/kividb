@@ -350,11 +350,6 @@ pub fn fits_with_shape(name: &str, cmd: &[&[u8]]) -> Option<Option<crate::keyspe
     }
 }
 
-/// Whether `name` allocates as much as its arguments say (`sketch::room`).
-pub fn allocates(name: &str) -> bool {
-    ARITIES.rooms.contains_key(name)
-}
-
 #[inline(always)]
 fn check_as<const DISPATCH: bool>(name: &str, cmd: &[&[u8]]) -> Option<Vec<u8>> {
     let arities = &*ARITIES;

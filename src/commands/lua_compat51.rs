@@ -72,11 +72,18 @@ fn make(lua: &Lua) -> mlua::Result<Value> {
         "error",
         "tonumber",
         "collectgarbage",
-        "table",
-        "math",
-        "string",
     ] {
         env.set(name, g.get::<Value>(name)?)?;
+    }
+    // The libraries themselves, where the functions are put: by now the
+    // globals hold a read-only face of each (see `new_lua_vm`), which reads
+    // through its metatable's `__index` to the table behind it.
+    for name in ["table", "math", "string"] {
+        let face: Table = g.get(name)?;
+        let behind = face
+            .metatable()
+            .and_then(|meta| meta.raw_get::<Table>("__index").ok());
+        env.set(name, behind.unwrap_or(face))?;
     }
     let math: Table = g.get("math")?;
     env.set("fmod", math.get::<Value>("fmod")?)?;

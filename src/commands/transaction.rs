@@ -84,7 +84,7 @@ pub fn queue_refusal(
     if busy(cmd) {
         return Some(crate::resp::write::resp_error(BUSY));
     }
-    no_room(name, cmd).then(|| crate::resp::write::resp_error(OOM))
+    no_room(name, cmd, repl_state).then(|| crate::resp::write::resp_error(OOM))
 }
 
 const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
@@ -210,14 +210,54 @@ pub fn connection_reply_in_exec(name: &str, cmd: &[&[u8]], env: &InExec) -> Opti
     })
 }
 
-/// A write, with the server over `maxmemory` and no policy that could make
-/// room for it. (With a policy that evicts, room is made when the command
-/// runs, as it is for a command outside a transaction.)
-fn no_room(name: &str, cmd: &[&[u8]]) -> bool {
-    crate::commands::handler::check_memory_limit()
+/// A command that may add to memory (`eviction::denied_when_out_of_memory`),
+/// with the server over `maxmemory` and no policy that could make room for
+/// it. (With a policy that evicts, room is made when the `EXEC` starts,
+/// `eviction::exec_starts`.) Not on a replica, nor while writes are paused:
+/// a command outside a transaction is not refused for memory then either.
+fn no_room(name: &str, cmd: &[&[u8]], repl_state: &crate::replication::ReplState) -> bool {
+    !repl_state.is_slave()
+        && !crate::pause::expiry_deferred()
+        && crate::commands::handler::check_memory_limit()
         && crate::eviction::policy() == crate::eviction::Policy::NoEviction
-        && crate::replication::command_mutates_for_replication(name, cmd)
-        && !crate::eviction::allowed_when_out_of_memory(name)
+        // Values going to disk make it: the `EXEC` waits for that.
+        && !crate::store::demote::makes_room()
+        && crate::eviction::denied_when_out_of_memory(name, cmd)
+}
+
+/// What an `EXEC` waits for before it takes its gates, if for anything: its
+/// queue's values on disk, looked for once, and held from then on (`read`); and
+/// room at `maxmemory`, which those values may have taken.
+pub fn first(
+    store: &crate::store::Store,
+    db: usize,
+    queue: &[Vec<Vec<u8>>],
+    read: &mut Option<std::io::Result<crate::store::promote::Pins>>,
+    activity: &crate::client_registry::Activity,
+    repl_state: &crate::replication::ReplState,
+) -> Option<crate::store::promote::Reads> {
+    use crate::store::promote;
+    let looked = matches!(read, Some(Ok(pins)) if pins.looked);
+    let reads = (!looked && promote::needed_by_transaction(store, db, queue)).then(|| {
+        // Held in the database selected at its start: a miss is only a read
+        // as it runs.
+        queue.iter().fold(promote::begin(store), |reads, queued| {
+            let cmd: Vec<&[u8]> = queued.iter().map(Vec::as_slice).collect();
+            reads.with_the_others(store, db, &cmd)
+        })
+    });
+    let room = crate::eviction::exec_waits_for_room(repl_state, queue)
+        .then(|| crate::store::demote::deadline(activity, 0))
+        .flatten();
+    let mut reads = match (reads, room) {
+        (reads, Some(until)) => reads.unwrap_or_else(promote::nothing).and_room(0, until),
+        (Some(reads), None) => reads,
+        (None, None) => return None,
+    };
+    if let Some(Ok(pins)) = read.take() {
+        reads.pins.join(pins);
+    }
+    Some(reads)
 }
 
 /// The reply to an `EXEC` that cannot run its transaction: the server is
@@ -263,7 +303,11 @@ pub fn exec_refusal(
                 return false;
             };
             let parts: Vec<&[u8]> = queued.iter().map(Vec::as_slice).collect();
-            no_room(&String::from_utf8_lossy(cmd0).to_ascii_uppercase(), &parts)
+            no_room(
+                &String::from_utf8_lossy(cmd0).to_ascii_uppercase(),
+                &parts,
+                repl_state,
+            )
         })
     {
         OOM
@@ -284,6 +328,8 @@ pub struct TxState {
     pub active: bool,
     /// Queued commands — each is the raw parsed Vec<Vec<u8>>
     pub queue: Vec<Vec<Vec<u8>>>,
+    /// What the arguments of `queue` come to, while it holds any.
+    queued_bytes: usize,
     /// Keys being watched — if any are modified, EXEC returns nil
     pub watched_keys: Vec<(usize, crate::store::Key)>, // (db_index, key)
     /// For each of `watched_keys`, in the same order, whether it had already
@@ -302,6 +348,7 @@ impl TxState {
         Self {
             active: false,
             queue: Vec::new(),
+            queued_bytes: 0,
             watched_keys: Vec::new(),
             watched_expired: Vec::new(),
             dirty: false,
@@ -315,6 +362,26 @@ impl TxState {
         self.unwatch_keys();
         self.dirty = false;
         self.aborted = false;
+    }
+
+    /// Queue `cmd` for `EXEC`.
+    pub fn queue_command(&mut self, cmd: &[&[u8]]) {
+        // `EXEC` takes the queue: the count starts again with it.
+        let before = self.queued_bytes();
+        self.queued_bytes = before + cmd.iter().map(|arg| arg.len()).sum::<usize>();
+        self.queue
+            .push(cmd.iter().map(|arg| arg.to_vec()).collect());
+    }
+
+    /// What the arguments of the queued commands come to:
+    /// `client-query-buffer-limit` counts them, as they have been read and
+    /// not run.
+    pub fn queued_bytes(&self) -> usize {
+        if self.queue.is_empty() {
+            0
+        } else {
+            self.queued_bytes
+        }
     }
 
     /// Watch `key` in `db`; `expired`: whether its time had already run out.

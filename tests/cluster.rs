@@ -563,6 +563,45 @@ fn form_cluster_of(nodes: Vec<Node>) -> (Vec<Node>, Vec<(u16, u16)>) {
     (nodes, ranges)
 }
 
+/// [`form_cluster`], in the order `redis-cli --cluster create` forms one:
+/// each node takes its share of the slots while its config epoch is 0
+/// (`ADDSLOTSRANGE`), then an epoch of its own (`SET-CONFIG-EPOCH`: 1 for
+/// the first node, 2 for the second, and so on), and only then do the
+/// nodes meet. [`form_cluster_of`] gives no node an epoch: the nodes take
+/// theirs on the collisions.
+fn form_cluster_as_redis_cli_does(masters: usize) -> (Vec<Node>, Vec<(u16, u16)>) {
+    let nodes: Vec<Node> = (0..masters).map(|_| Node::start(&[])).collect();
+    let per = 16384 / masters;
+    let mut ranges = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let start = (i * per) as u16;
+        let end = if i == masters - 1 {
+            16383
+        } else {
+            ((i + 1) * per - 1) as u16
+        };
+        let mut c = node.conn();
+        let r = c.cmd(&[
+            "CLUSTER",
+            "ADDSLOTSRANGE",
+            &start.to_string(),
+            &end.to_string(),
+        ]);
+        assert!(r.is_ok(), "ADDSLOTSRANGE: {r:?}");
+        let r = c.cmd(&["CLUSTER", "SET-CONFIG-EPOCH", &(i + 1).to_string()]);
+        assert!(r.is_ok(), "SET-CONFIG-EPOCH: {r:?}");
+        ranges.push((start, end));
+    }
+    for node in &nodes[1..] {
+        let r = nodes[0]
+            .conn()
+            .cmd(&["CLUSTER", "MEET", "127.0.0.1", &node.port.to_string()]);
+        assert!(r.is_ok(), "MEET: {r:?}");
+    }
+    wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), masters);
+    (nodes, ranges)
+}
+
 /// Wait until every node in `nodes` knows `known` nodes and reports the
 /// cluster as up. On a timeout, says what each node sees.
 fn wait_cluster_ok(nodes: &[&Node], known: usize) {
@@ -588,6 +627,50 @@ fn wait_cluster_ok(nodes: &[&Node], known: usize) {
         })
         .collect();
     panic!("timed out after 30s waiting for: cluster to converge\n{seen}");
+}
+
+/// Wait until the config epochs of a cluster formed by [`form_cluster_of`]
+/// (every node at 0, each epoch taken on a collision) are settled: every
+/// node in `nodes` lists the same nodes, each as a master or a replica
+/// alike, and the same config epoch for each master, and no two masters
+/// share one. A collision can come no more then: a fresh node that joins as
+/// a master at epoch 0 and then becomes a replica (`add_replica`) can still
+/// move a master at 0 to a new epoch, unannounced until its next heartbeat.
+fn wait_epochs_settled(nodes: &[&Node]) {
+    let view = |n: &Node| -> Vec<(String, bool, String)> {
+        let mut rows: Vec<(String, bool, String)> = n
+            .conn()
+            .cmd(&["CLUSTER", "NODES"])
+            .text()
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split(' ').collect();
+                let master = f.get(2)?.split(',').any(|x| x == "master");
+                let epoch = if master {
+                    f.get(6)?.to_string()
+                } else {
+                    String::new()
+                };
+                Some((f[0].to_string(), master, epoch))
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    wait_until(
+        "every node to list the same distinct config epochs",
+        Duration::from_secs(30),
+        || {
+            let first = view(nodes[0]);
+            let mut epochs: Vec<&String> = first.iter().filter(|r| r.1).map(|r| &r.2).collect();
+            let masters = epochs.len();
+            epochs.sort();
+            epochs.dedup();
+            epochs.len() == masters
+                && first.len() == nodes.len()
+                && nodes[1..].iter().all(|n| view(n) == first)
+        },
+    );
 }
 
 /// Attach a fresh node as a replica of `master` and wait for it to sync.
@@ -990,6 +1073,18 @@ fn cluster_forms_and_routes_by_slot() {
     let other = key_in(ranges[0].0..=ranges[0].1, "k");
     let reply = nodes[1].conn().cmd(&["MGET", &key, &other]);
     assert!(reply.err().is_some_and(|e| e.starts_with("CROSSSLOT")));
+    // So cannot the two keys of a sorted-set move.
+    for cmd in [
+        vec!["ZMOVE", &key, &other, "MIN"],
+        vec!["BZMOVE", &key, &other, "MIN", "0"],
+        vec!["ZMOVEMEMBER", &key, &other, "MEMBERS", "1", "m"],
+    ] {
+        let reply = nodes[1].conn().cmd(&cmd);
+        assert!(
+            reply.err().is_some_and(|e| e.starts_with("CROSSSLOT")),
+            "{cmd:?}"
+        );
+    }
 
     // SELECT has nothing to select in a cluster.
     let reply = nodes[0].conn().cmd(&["SELECT", "1"]);
@@ -1123,6 +1218,114 @@ fn a_script_uses_only_keys_this_node_serves() {
     let r = here.conn().cmd(&["FCALL", "strict", "1", &mine]);
     assert!(same_slot(&r), "{r:?}");
     assert!(here.conn().cmd(&["FCALL", "loose", "1", &mine]).is_ok());
+}
+
+/// A script that runs alone, sent with `ASKING` for a key of a slot this
+/// node imports, while a script runs beside others here: it waits for that
+/// script, asleep, and then runs here, as `ASKING` says, rather than being
+/// sent to the slot's owner. On both I/O loops.
+#[cfg(feature = "lua")]
+fn asking_script_waits_for_scripts_beside(io: &str) {
+    let start = || {
+        Node::start_with_env(
+            &["--io-model", io, "--threads", "4"],
+            &[("KIVIDB_TEST_KEEP_FAST_SCRIPTS", "1")],
+        )
+    };
+    let (nodes, ranges) = form_cluster_of(vec![start(), start()]);
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let imported = key_in(ranges[0].0..=ranges[0].1, "imported");
+    let slot = slot_of(&imported).to_string();
+    let r = b
+        .conn()
+        .cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &a.id()]);
+    assert!(r.is_ok(), "{r:?}");
+    // Counts to ARGV[1], then writes its key: beside others, as it keeps to it.
+    let counts = "local n = 0 for i = 1, tonumber(ARGV[1]) do n = n + 1 end \
+                  redis.call('SET', KEYS[1], n) return n";
+    let long_key = key_in(ranges[1].0..=ranges[1].1, "long");
+    let mut c = b.conn();
+    let sha = c.cmd(&["SCRIPT", "LOAD", counts]).text();
+    for _ in 0..4 {
+        assert_eq!(c.cmd(&["EVALSHA", &sha, "1", &long_key, "1"]), Resp::Int(1));
+    }
+    let port = b.port;
+    let long = {
+        let (sha, key) = (sha.clone(), long_key.clone());
+        std::thread::spawn(move || {
+            Conn::connect(port).cmd(&["EVALSHA", &sha, "1", &key, "100000000000"])
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    // A connection on a worker the long script leaves free: the first of
+    // several to answer.
+    let (tx, rx) = std::sync::mpsc::channel();
+    for _ in 0..16 {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut s = Conn::connect(port);
+            if s.cmd(&["PING"]) == Resp::Simple("PONG".into()) {
+                let _ = tx.send(s);
+            }
+        });
+    }
+    let mut asker = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a connection answered");
+    assert_eq!(asker.cmd(&["ASKING"]), Resp::Simple("OK".into()));
+    // Runs alone: its key is not one it names as `KEYS[n]` where it uses it.
+    let alone = "local k = KEYS[1] redis.call('SET', k, ARGV[1]) return 1";
+    let sent = {
+        let imported = imported.clone();
+        std::thread::spawn(move || {
+            let reply = asker.cmd(&["EVAL", alone, "1", &imported, "here"]);
+            (reply, Instant::now())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let killed_at = Instant::now();
+    let mut killed = false;
+    for _ in 0..64 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Conn::connect(port).cmd(&["SCRIPT", "KILL"]));
+        });
+        if rx.recv_timeout(Duration::from_millis(500)) == Ok(Resp::Simple("OK".into())) {
+            killed = true;
+            break;
+        }
+    }
+    assert!(killed, "{io}: SCRIPT KILL never answered OK");
+    let reply = long.join().unwrap();
+    assert!(
+        reply.err().is_some_and(|e| e.contains("killed")),
+        "{reply:?}"
+    );
+    let (reply, at) = sent.join().unwrap();
+    assert_eq!(
+        reply,
+        Resp::Int(1),
+        "{io}: ASKING was not kept for the script"
+    );
+    assert!(
+        at >= killed_at,
+        "{io}: the script did not wait for the long one"
+    );
+    let mut check = b.conn();
+    assert_eq!(check.cmd(&["ASKING"]), Resp::Simple("OK".into()));
+    assert_eq!(check.cmd(&["GET", &imported]), Resp::Bulk(b"here".to_vec()));
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn an_asking_script_runs_here_after_waiting_for_scripts_beside() {
+    asking_script_waits_for_scripts_beside("tokio");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn an_asking_script_runs_here_after_waiting_for_scripts_beside_uring() {
+    asking_script_waits_for_scripts_beside("uring");
 }
 
 /// A script whose `KEYS` carry several hash tags (#871): on a cluster node,
@@ -1866,6 +2069,167 @@ fn a_node_killed_while_saving_its_nodes_conf_starts_from_the_old_one() {
     );
 }
 
+/// The text of the newer copy in `<cluster-config-file>.came-at`, a file of
+/// two copies of the same size (`came_at`), each a line
+/// `came-at <number> <region> <length> <sum>` and the text. Panics on a
+/// file of another layout.
+fn came_at_newer_copy(path: &std::path::Path) -> String {
+    let bytes = std::fs::read(path).unwrap();
+    let half = bytes.len() / 2;
+    assert!(
+        half > 0 && bytes.len() == 2 * half && half.is_multiple_of(4096),
+        "{} is {} bytes",
+        path.display(),
+        bytes.len()
+    );
+    let copy = |i: usize| -> (u64, String) {
+        let region = &bytes[i * half..(i + 1) * half];
+        let end = region.iter().position(|&b| b == b'\n').unwrap();
+        let line = std::str::from_utf8(&region[..end]).unwrap();
+        let words: Vec<&str> = line.split(' ').collect();
+        assert_eq!(words.len(), 5, "{line}");
+        assert_eq!(words[0], "came-at", "{line}");
+        assert_eq!(words[2].parse::<usize>().unwrap(), half, "{line}");
+        let len: usize = words[3].parse().unwrap();
+        let text = String::from_utf8(region[end + 1..end + 1 + len].to_vec()).unwrap();
+        (words[1].parse().unwrap(), text)
+    };
+    let (a, b) = (copy(0), copy(1));
+    if a.0 >= b.0 { a.1 } else { b.1 }
+}
+
+/// `<cluster-config-file>.came-at` is saved in place, over the older of its
+/// two copies, before nodes.conf is put in place: a node killed just before that write
+/// (the failpoint `came-at-copy-writing`) or just after it, before the save
+/// of nodes.conf (`came-at-copy-written`), finds a whole copy at start-up,
+/// the one before or the one written, and starts again as the same node
+/// with the slots nodes.conf has; its next save of the file is in place, a
+/// whole copy of what it has then.
+#[test]
+fn a_node_killed_around_a_save_of_its_came_at_file_starts_from_a_whole_copy() {
+    for (point, written) in [
+        ("came-at-copy-writing", false),
+        ("came-at-copy-written", true),
+    ] {
+        let mut node = Node::start(&[]);
+        let id = node.id();
+        assert!(
+            node.conn()
+                .cmd(&["CLUSTER", "ADDSLOTSRANGE", "0", "99"])
+                .is_ok()
+        );
+        let file = node.dir.join("nodes.conf.came-at");
+        node.kill();
+        node.env
+            .push(("KIVIDB_TEST_FAILPOINTS".to_string(), point.to_string()));
+        node.spawn();
+        let before = std::fs::read(&file).unwrap();
+        assert!(came_at_newer_copy(&file).starts_with("0-99 "), "{point}");
+
+        // Every save goes past the failpoint, but the one that has the
+        // slots added below: held there, and the node killed.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = std::sync::Arc::new(parking_lot::Mutex::new(None::<PathBuf>));
+        let gate = {
+            let (dir, stop, held) = (
+                node.dir.clone(),
+                std::sync::Arc::clone(&stop),
+                std::sync::Arc::clone(&held),
+            );
+            let prefix = format!("failpoint.{point}.");
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if !name.starts_with(&prefix) || held.lock().as_ref() == Some(&entry.path())
+                        {
+                            continue;
+                        }
+                        // Not yet written, the next time round.
+                        let note = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                        if note.is_empty() {
+                            continue;
+                        }
+                        if note.contains("-199 ") {
+                            held.lock().get_or_insert(entry.path());
+                        } else {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+        let port = node.port;
+        let adding = std::thread::spawn(move || {
+            Conn::connect(port).try_cmd(&["CLUSTER", "ADDSLOTSRANGE", "100", "199"])
+        });
+        wait_until(
+            &format!("the save to be held at {point}"),
+            Duration::from_secs(30),
+            || held.lock().is_some(),
+        );
+        // nodes.conf is not put in place before the save of the file is
+        // done, though written beside it meanwhile.
+        std::thread::sleep(Duration::from_millis(500));
+        let conf = std::fs::read_to_string(node.dir.join("nodes.conf")).unwrap();
+        assert!(
+            conf.lines()
+                .any(|l| l.starts_with(&id) && l.ends_with(" 0-99")),
+            "{point}: {conf}"
+        );
+        // The file on disk as the kill leaves it: whole, the copy before or
+        // the one written.
+        let newer = came_at_newer_copy(&file);
+        if written {
+            assert!(newer.contains("-199 "), "{point}: {newer}");
+        } else {
+            assert_eq!(std::fs::read(&file).unwrap(), before, "{point}");
+        }
+        node.kill();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        gate.join().unwrap();
+        // Never acknowledged.
+        assert!(adding.join().unwrap().is_err(), "{point}");
+        for entry in std::fs::read_dir(&node.dir).unwrap().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("failpoint.")
+            {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        node.env.clear();
+        node.spawn();
+        assert_eq!(node.id(), id, "{point}");
+        let row = node.my_row();
+        assert_eq!(row[8..], ["0-99".to_string()], "{point}: {row:?}");
+        // Its next save writes the file in place, as the node has it now;
+        // nothing else is left beside it.
+        assert!(
+            node.conn().cmd(&["CLUSTER", "SAVECONFIG"]).is_ok(),
+            "{point}"
+        );
+        let newer = came_at_newer_copy(&file);
+        assert!(
+            newer.starts_with("0-99 ") && !newer.contains("-199 "),
+            "{point}: {newer}"
+        );
+        // Read back from the file, not taken from the owner's epoch for want
+        // of one that reads.
+        assert!(!newer.contains(" fallback"), "{point}: {newer}");
+        assert_eq!(std::fs::read(&file).unwrap().len(), before.len(), "{point}");
+        let left: Vec<String> = std::fs::read_dir(&node.dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("nodes.conf.came-at."))
+            .collect();
+        assert!(left.is_empty(), "{point}: {left:?}");
+    }
+}
+
 /// `KIVIDB_TEST_FAILPOINTS` for the failpoint `nodes-conf-written`: every
 /// save of nodes.conf stops once its temporary file is written and synced,
 /// before it is put in place (the failpoint's file names the temporary one).
@@ -2161,19 +2525,26 @@ fn a_slot_move_killed_after_any_step_restarts_with_one_owner() {
             // makes as it starts may leave one) and when each slot came to
             // its owner (`nodes.conf.came-at`). Everything else, a temporary
             // file (`nodes.conf.came-at.tmp` among them) included, is
-            // refused.
-            let left: Vec<String> = std::fs::read_dir(&node.dir)
-                .unwrap()
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.starts_with("nodes.conf."))
-                .collect();
-            let spare = |n: &String| n.starts_with("nodes.conf.spare-") && !n.ends_with(".tmp");
-            assert!(
-                left.iter().filter(|n| spare(n)).count() <= 2
-                    && left.iter().all(|n| spare(n) || n == "nodes.conf.came-at"),
-                "after {step}: {left:?}"
-            );
+            // refused, unless it soon goes: the node has removed what the
+            // kill left before it answers, and a save it makes after that
+            // has a temporary file of its own until it is done.
+            let unexpected = || -> Option<Vec<String>> {
+                let left: Vec<String> = std::fs::read_dir(&node.dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("nodes.conf."))
+                    .collect();
+                let spare = |n: &String| n.starts_with("nodes.conf.spare-") && !n.ends_with(".tmp");
+                let as_kept = left.iter().filter(|n| spare(n)).count() <= 2
+                    && left.iter().all(|n| spare(n) || n == "nodes.conf.came-at");
+                (!as_kept).then_some(left)
+            };
+            let until = Instant::now() + Duration::from_secs(10);
+            while let Some(left) = unexpected() {
+                assert!(Instant::now() < until, "after {step}: {left:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         wait_until(
             &format!("one owner of the slot after {step}"),
@@ -3281,14 +3652,17 @@ fn a_node_whose_nodes_conf_lists_fewer_masters_counts_the_reported_ones() {
     let r = replica.conn().cmd(&["CLUSTER", "FAILOVER"]);
     assert!(r.is_ok(), "{r:?}");
     let replica_id = replica.id();
-    wait_until(
-        "the old master and the other replica to follow the new master",
-        Duration::from_secs(30),
-        || {
-            replica.is_master()
-                && nodes[0].my_row()[3] == replica_id
-                && other.my_row()[3] == replica_id
-        },
+    let followed = wait_until_or(Duration::from_secs(30), || {
+        replica.is_master() && nodes[0].my_row()[3] == replica_id && other.my_row()[3] == replica_id
+    });
+    assert!(
+        followed,
+        "timed out after 30s waiting for: the old master and the other replica to follow \
+         the new master\n--- the replica asked to take over\n{}\n--- the old master\n{}\n\
+         --- the other replica\n{}",
+        replica.log(),
+        nodes[0].log(),
+        other.log()
     );
     nodes[0].kill();
     // A and B take part in nothing of the next election, and hear nothing
@@ -4863,8 +5237,20 @@ fn the_replica_that_read_further_wins_the_election() {
         a.is_master() && !b.is_master(),
         "the replica that had read further must win"
     );
+    // A node takes its slots a moment before it reports the cluster as up,
+    // and answers CLUSTERDOWN until it does.
+    wait_until(
+        "the new master to report the cluster as up",
+        Duration::from_secs(20),
+        || a.cluster_info("cluster_state") == "ok",
+    );
     for k in &keys {
-        assert_eq!(a.conn().cmd(&["GET", k]).text(), "v", "{k}");
+        // It may answer CLUSTERDOWN for a moment after the promotion.
+        wait_until(
+            "the promoted replica to serve",
+            Duration::from_secs(20),
+            || a.conn().cmd(&["GET", k]) == Resp::Bulk(b"v".to_vec()),
+        );
     }
 }
 
@@ -5269,8 +5655,11 @@ fn a_replica_restarted_while_its_master_is_down_keeps_the_shard_id_it_learnt() {
         || shard_of(&replica) == shard,
     );
 
-    replica.kill();
     let conf = replica.dir.join("nodes.conf");
+    wait_until("the replica to save it", Duration::from_secs(15), || {
+        std::fs::read_to_string(&conf).is_ok_and(|saved| saved.contains(&shard))
+    });
+    replica.kill();
     let made_up = "0123456789abcdef0123456789abcdef01234567";
     let text = std::fs::read_to_string(&conf).unwrap();
     assert!(text.contains(&shard), "{text}");
@@ -6152,6 +6541,29 @@ fn atomic_slot_migration_moves_time_series_with_their_rules() {
     let raw_before = s.cmd(&["TS.RANGE", &k("raw"), "-", "+"]);
     let avg_before = s.cmd(&["TS.RANGE", &k("avg"), "-", "+"]);
     assert_eq!(avg_before.array().len(), 1, "{avg_before:?}");
+    // Two that hold samples past their retention for a compaction: one
+    // moves with it, the other's is gone.
+    for (raw, sum) in [("short", "ssum"), ("dead", "dsum")] {
+        assert!(
+            s.cmd(&["TS.CREATE", &k(raw), "RETENTION", "3"]).is_ok()
+                && s.cmd(&["TS.CREATE", &k(sum)]).is_ok()
+        );
+        let rule = [
+            "TS.CREATERULE",
+            &k(raw),
+            &k(sum),
+            "AGGREGATION",
+            "sum",
+            "10",
+        ];
+        assert!(s.cmd(&rule).is_ok());
+        for (at, value) in [("12", "4"), ("15", "6"), ("19", "1")] {
+            s.cmd(&["TS.ADD", &k(raw), at, value]);
+        }
+        let seen = s.cmd(&["TS.RANGE", &k(raw), "-", "+"]);
+        assert_eq!(seen.array().len(), 1, "{seen:?}");
+    }
+    assert_eq!(s.cmd(&["DEL", &k("dsum")]).int(), 1);
 
     let task_id = dst
         .conn()
@@ -6163,6 +6575,14 @@ fn atomic_slot_migration_moves_time_series_with_their_rules() {
     let mut d = dst.conn();
     assert_eq!(d.cmd(&["TS.RANGE", &k("raw"), "-", "+"]), raw_before);
     assert_eq!(d.cmd(&["TS.RANGE", &k("avg"), "-", "+"]), avg_before);
+    for raw in ["short", "dead"] {
+        let seen = d.cmd(&["TS.RANGE", &k(raw), "-", "+"]);
+        assert_eq!(seen.array().len(), 1, "{raw}: {seen:?}");
+    }
+    // Closed here, with the samples from there.
+    d.cmd(&["TS.ADD", &k("short"), "27", "5"]);
+    let sum = d.cmd(&["TS.GET", &k("ssum")]);
+    assert_eq!(sum.array()[1].text(), "11", "{sum:?}");
     let info = d.cmd(&["TS.INFO", &k("raw")]);
     assert_eq!(task_field(&info, "retentionTime").text(), "100000");
     assert_eq!(task_field(&info, "chunkSize").text(), "256");
@@ -6741,6 +7161,169 @@ fn atomic_slot_migration_moves_vector_sets_and_series_whole() {
     let mut d = dst.conn();
     assert_eq!(vsets_and_series(&mut d, &k), before);
     check_moved(&mut d, &k);
+}
+
+/// An atomic slot migration brings a value longer than the destination's
+/// `client-query-buffer-limit`: the source's writes are not a client's.
+#[test]
+fn atomic_slot_migration_is_not_held_to_the_query_buffer_limit() {
+    let (nodes, _) = form_cluster(2);
+    let (src, dst) = (&nodes[0], &nodes[1]);
+    let key = key_in(0..=1000, "qbl");
+    // Of random bytes, so that no copy of it is much shorter.
+    let mut seed = 1u64;
+    let value: String = (0..3 << 20)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            char::from(b'0' + ((seed >> 57) as u8 % 64))
+        })
+        .collect();
+    assert!(src.conn().cmd(&["SET", &key, &value]).is_ok());
+    let mut d = dst.conn();
+    assert!(
+        d.cmd(&["CONFIG", "SET", "client-query-buffer-limit", "1mb"])
+            .is_ok()
+    );
+
+    let task_id = d
+        .cmd(&["CLUSTER", "MIGRATION", "IMPORT", "0", "1000"])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_import_completed(dst, &task_id);
+    assert_eq!(d.cmd(&["GET", &key]).text(), value);
+    let stats = d.cmd(&["INFO", "stats"]).text();
+    assert_eq!(
+        info_field(&stats, "client_query_buffer_limit_disconnections").as_deref(),
+        Some("0")
+    );
+}
+
+/// Nor what the source sends while the destination holds its connection:
+/// here for a pause of every client, set as the import begins.
+#[test]
+fn a_held_import_source_is_not_held_to_the_query_buffer_limit() {
+    for &io in io_models() {
+        let nodes = (0..2).map(|_| Node::start(&["--io-model", io])).collect();
+        let (nodes, _) = form_cluster_of(nodes);
+        let (src, dst) = (&nodes[0], &nodes[1]);
+        let tag = key_in(0..=1000, "qblw");
+        let value = "v".repeat(100_000);
+        let mut s = src.conn();
+        for i in 0..60 {
+            assert!(
+                s.cmd(&["SET", &format!("{{{tag}}}:{i}"), &value]).is_ok(),
+                "{io}"
+            );
+        }
+        let mut d = dst.conn();
+        assert!(
+            d.cmd(&["CONFIG", "SET", "client-query-buffer-limit", "1mb"])
+                .is_ok()
+        );
+        let begun = d.pipeline(&[
+            vec!["CLUSTER", "MIGRATION", "IMPORT", "0", "1000"],
+            vec!["CLIENT", "PAUSE", "3000", "ALL"],
+        ]);
+        let task_id = begun[0].text();
+        assert_eq!(task_id.len(), 40, "{task_id}");
+        assert!(begun[1].is_ok(), "{:?}", begun[1]);
+        wait_import_completed(dst, &task_id);
+        let slot = slot_of(&tag).to_string();
+        assert_eq!(d.cmd(&["CLUSTER", "COUNTKEYSINSLOT", &slot]).int(), 60);
+        let stats = d.cmd(&["INFO", "stats"]).text();
+        assert_eq!(
+            info_field(&stats, "client_query_buffer_limit_disconnections").as_deref(),
+            Some("0"),
+            "{io}"
+        );
+    }
+}
+
+/// An atomic slot migration carries the keys kept out of eviction (`BLESS`)
+/// with their mark, and the others without one.
+#[test]
+fn atomic_slot_migration_carries_the_bless_mark() {
+    let (nodes, _) = form_cluster(2);
+    let (src, dst) = (&nodes[0], &nodes[1]);
+    let tag = key_in(0..=1000, "bless");
+    let k = |name: &str| format!("{{{tag}}}:{name}");
+    let mut s = src.conn();
+    for name in ["kept", "plain", "list"] {
+        if name == "list" {
+            assert_eq!(s.cmd(&["RPUSH", &k(name), "a", "b"]).int(), 2);
+        } else {
+            assert!(s.cmd(&["SET", &k(name), "v"]).is_ok());
+        }
+    }
+    assert_eq!(s.cmd(&["BLESS", "SET", &k("kept"), "NO-EVICT"]).int(), 1);
+    assert_eq!(s.cmd(&["BLESS", "SET", &k("list"), "NO-EVICT"]).int(), 1);
+
+    let task_id = dst
+        .conn()
+        .cmd(&["CLUSTER", "MIGRATION", "IMPORT", "0", "1000"])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_import_completed(dst, &task_id);
+
+    let mut d = dst.conn();
+    let flags = |d: &mut Conn, name: &str| -> Vec<String> {
+        d.cmd(&["BLESS", "GET", &k(name)])
+            .array()
+            .iter()
+            .map(Resp::text)
+            .collect()
+    };
+    assert_eq!(flags(&mut d, "kept"), ["NO-EVICT"]);
+    assert_eq!(flags(&mut d, "list"), ["NO-EVICT"]);
+    assert!(flags(&mut d, "plain").is_empty());
+    let stats = d.cmd(&["INFO", "stats"]).text();
+    assert_eq!(info_field(&stats, "blessed_keys").as_deref(), Some("2"));
+}
+
+/// `BLESS SCAN` returns the keys of the slots this node serves, as Redis
+/// does: a marked key a node holds in a slot it is importing is left out
+/// until the slot is its own.
+#[test]
+fn bless_scan_returns_the_keys_of_served_slots() {
+    let (nodes, ranges) = form_cluster(2);
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let (a_id, b_id) = (a.id(), b.id());
+    let tag = key_in(ranges[0].0..=ranges[0].1, "blessscan");
+    let slot = slot_of(&tag).to_string();
+    let key = format!("{{{tag}}}:k");
+    let mut ca = a.conn();
+    let mut cb = b.conn();
+    assert!(ca.cmd(&["SET", &key, "v"]).is_ok());
+    assert!(
+        cb.cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &a_id])
+            .is_ok()
+    );
+    assert!(
+        ca.cmd(&["CLUSTER", "SETSLOT", &slot, "MIGRATING", &b_id])
+            .is_ok()
+    );
+    let b_port = b.port.to_string();
+    assert!(
+        ca.cmd(&["MIGRATE", "127.0.0.1", &b_port, &key, "0", "5000"])
+            .is_ok()
+    );
+    assert!(cb.cmd(&["ASKING"]).is_ok());
+    assert_eq!(cb.cmd(&["BLESS", "SET", &key, "NO-EVICT"]).int(), 1);
+    let scanned = |c: &mut Conn| -> Vec<String> {
+        let reply = c.cmd(&["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "1000"]);
+        reply.array()[1].array().iter().map(Resp::text).collect()
+    };
+    assert!(scanned(&mut cb).is_empty(), "a slot being imported");
+    for node in [&mut ca, &mut cb] {
+        assert!(
+            node.cmd(&["CLUSTER", "SETSLOT", &slot, "NODE", &b_id])
+                .is_ok()
+        );
+    }
+    assert_eq!(scanned(&mut cb), std::slice::from_ref(&key));
+    assert!(scanned(&mut ca).is_empty());
 }
 
 /// A slot left open by a reshard that stopped part way, with keys on both
@@ -7548,10 +8131,15 @@ fn keys_of_an_import_cut_short_by_a_restart_are_dropped() {
     for key in inside.iter().step_by(13) {
         assert_eq!(s.cmd(&["STRLEN", key]).int(), 20_000, "{key}");
     }
-    let reply = d.cmd(&["GET", &inside[0]]);
-    assert!(
-        reply.err().is_some_and(|e| e.starts_with("MOVED")),
-        "{reply:?}"
+    // It answers CLUSTERDOWN until it has heard from the source.
+    wait_until(
+        "the restarted destination to send clients to the source",
+        Duration::from_secs(20),
+        || {
+            d.cmd(&["GET", &inside[0]])
+                .err()
+                .is_some_and(|e| e.starts_with("MOVED"))
+        },
     );
     // And a later import of the same slots starts from nothing and completes.
     let again = d
@@ -7815,6 +8403,459 @@ fn atomic_slot_migration_moves_a_range_under_load() {
         format!("v{}", &inside[0][2..])
     );
     assert_eq!(r.cmd(&["LLEN", &list_key]).int(), 3);
+}
+
+/// What a key holds, as the writer of the test below knows it.
+#[derive(Clone, Debug, PartialEq)]
+enum Held {
+    Str(String),
+    Hash(std::collections::BTreeMap<String, String>),
+    List(std::collections::VecDeque<String>),
+}
+
+/// A slot of hashes, lists and strings, more keys than one round of the
+/// capture takes, and a pair of time series linked by a compaction rule,
+/// moves while a client keeps writing to it: `HSET`, `LPUSH` and `LPOP` on
+/// keys taken already or not yet, `SET`, `DEL`, `EXPIRE`, and `RENAME`s
+/// from one to the other. The destination ends with every key as the
+/// client's acknowledged writes left it, and the rule between the series.
+#[test]
+fn atomic_slot_migration_keeps_every_write_made_during_its_capture() {
+    use std::collections::{BTreeMap, HashMap, VecDeque};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (nodes, _) = form_cluster(2);
+    let (src, dst) = (&nodes[0], &nodes[1]);
+    let tag = (0..)
+        .map(|i| format!("m{i}"))
+        .find(|t| slot_of(t) < 8000)
+        .unwrap();
+    let slot = slot_of(&tag);
+    let key = |name: &str| format!("{{{tag}}}:{name}");
+    let value = |i: usize, n: usize| format!("{i}-{n}-{}", "v".repeat(60 + (i * 7 + n) % 90));
+
+    let mut model: HashMap<String, Held> = HashMap::new();
+    let mut s = src.conn();
+    for i in 0..3000 {
+        let k = key(&format!("k{i}"));
+        match i % 3 {
+            0 => {
+                assert!(s.cmd(&["SET", &k, &value(i, 0)]).is_ok());
+                model.insert(k, Held::Str(value(i, 0)));
+            }
+            1 => {
+                let mut fields = BTreeMap::new();
+                let mut cmd = vec!["HSET".to_string(), k.clone()];
+                for f in 0..30 {
+                    fields.insert(format!("f{f}"), value(i, f));
+                    cmd.push(format!("f{f}"));
+                    cmd.push(value(i, f));
+                }
+                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                assert_eq!(s.cmd(&args).int(), 30);
+                model.insert(k, Held::Hash(fields));
+            }
+            _ => {
+                let items: VecDeque<String> = (0..30).map(|n| value(i, n)).collect();
+                let mut cmd = vec!["RPUSH".to_string(), k.clone()];
+                cmd.extend(items.iter().cloned());
+                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                assert_eq!(s.cmd(&args).int(), 30);
+                model.insert(k, Held::List(items));
+            }
+        }
+    }
+    let (ts1, ts2) = (key("ts1"), key("ts2"));
+    assert!(s.cmd(&["TS.CREATE", &ts1]).is_ok());
+    assert!(s.cmd(&["TS.CREATE", &ts2]).is_ok());
+    let rule = s.cmd(&["TS.CREATERULE", &ts1, &ts2, "AGGREGATION", "count", "10"]);
+    assert!(rule.is_ok(), "{rule:?}");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let stop = Arc::clone(&stop);
+        let ports = [src.port, dst.port];
+        let names: Vec<String> = (0..3000)
+            .map(|i| key(&format!("k{i}")))
+            .chain((0..300).map(|i| key(&format!("new{i}"))))
+            .collect();
+        let ts1 = ts1.clone();
+        std::thread::spawn(move || {
+            let mut target = 0usize;
+            let mut conn = Conn::connect(ports[target]);
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = move |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % n as u64) as usize
+            };
+            let (mut writes, mut samples) = (0u64, 0u64);
+            while !stop.load(Ordering::Relaxed) {
+                let k = names[next(names.len())].clone();
+                let held = model.get(&k).cloned();
+                let v = format!("w{writes}");
+                let op = next(100);
+                let cmd: Vec<String> = match (&held, op) {
+                    (_, 0..=2) => vec![
+                        "TS.ADD".into(),
+                        ts1.clone(),
+                        (samples + 1).to_string(),
+                        "1".into(),
+                    ],
+                    (Some(_), 3..=6) => vec!["DEL".into(), k.clone()],
+                    (Some(_), 7..=12) => {
+                        let to = names[next(names.len())].clone();
+                        vec!["RENAME".into(), k.clone(), to]
+                    }
+                    (Some(_), 13..=16) => vec!["EXPIRE".into(), k.clone(), "100000".into()],
+                    (_, 17..=20) => {
+                        let other = names[next(names.len())].clone();
+                        vec!["MSET".into(), k.clone(), v.clone(), other, v.clone()]
+                    }
+                    (Some(Held::List(items)), 21..=24) if !items.is_empty() => {
+                        let to = names[next(names.len())].clone();
+                        match model.get(&to) {
+                            None | Some(Held::List(_)) => {
+                                vec!["LMOVE".into(), k.clone(), to, "LEFT".into(), "LEFT".into()]
+                            }
+                            Some(_) => vec!["LPUSH".into(), k.clone(), v.clone()],
+                        }
+                    }
+                    (None, _) | (Some(Held::Str(_)), _) => vec!["SET".into(), k.clone(), v.clone()],
+                    (Some(Held::Hash(_)), _) => {
+                        vec![
+                            "HSET".into(),
+                            k.clone(),
+                            format!("f{}", next(40)),
+                            v.clone(),
+                        ]
+                    }
+                    (Some(Held::List(items)), op) if op < 60 || items.is_empty() => {
+                        vec!["LPUSH".into(), k.clone(), v.clone()]
+                    }
+                    (Some(Held::List(_)), _) => vec!["LPOP".into(), k.clone()],
+                };
+                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                let reply = loop {
+                    match conn.cmd(&args) {
+                        Resp::Error(e) if e.starts_with("MOVED") => {
+                            target = 1;
+                            conn = Conn::connect(ports[target]);
+                        }
+                        Resp::Error(e) => panic!("{cmd:?}: {e}"),
+                        reply => break reply,
+                    }
+                };
+                writes += 1;
+                match cmd[0].as_str() {
+                    "TS.ADD" => samples += 1,
+                    "DEL" => {
+                        model.remove(&k);
+                    }
+                    "RENAME" => {
+                        let moved = model.remove(&k).unwrap();
+                        model.insert(cmd[2].clone(), moved);
+                    }
+                    "SET" => {
+                        model.insert(k, Held::Str(v));
+                    }
+                    "MSET" => {
+                        model.insert(k, Held::Str(v.clone()));
+                        model.insert(cmd[3].clone(), Held::Str(v));
+                    }
+                    "LMOVE" => {
+                        let Some(Held::List(items)) = model.get_mut(&k) else {
+                            unreachable!()
+                        };
+                        let moved = items.pop_front().unwrap();
+                        assert_eq!(reply.text(), moved, "LMOVE {k}");
+                        if items.is_empty() {
+                            model.remove(&k);
+                        }
+                        match model
+                            .entry(cmd[2].clone())
+                            .or_insert_with(|| Held::List(VecDeque::new()))
+                        {
+                            Held::List(items) => items.push_front(moved),
+                            _ => unreachable!(),
+                        }
+                    }
+                    "HSET" => match model.get_mut(&k) {
+                        Some(Held::Hash(fields)) => {
+                            fields.insert(cmd[2].clone(), v);
+                        }
+                        _ => unreachable!(),
+                    },
+                    "LPUSH" => match model.get_mut(&k) {
+                        Some(Held::List(items)) => items.push_front(v),
+                        _ => unreachable!(),
+                    },
+                    "LPOP" => {
+                        let Some(Held::List(items)) = model.get_mut(&k) else {
+                            unreachable!()
+                        };
+                        let expected = items.pop_front().unwrap();
+                        assert_eq!(reply.text(), expected, "LPOP {k}");
+                        if items.is_empty() {
+                            model.remove(&k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (model, writes, samples, target)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+
+    let task_id = dst
+        .conn()
+        .cmd(&[
+            "CLUSTER",
+            "MIGRATION",
+            "IMPORT",
+            &slot.to_string(),
+            &slot.to_string(),
+        ])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_until("the import to complete", Duration::from_secs(60), || {
+        let status = dst
+            .conn()
+            .cmd(&["CLUSTER", "MIGRATION", "STATUS", "ID", &task_id]);
+        let state = task_field(&status.array()[0], "state").text();
+        assert!(state == "in_progress" || state == "completed", "{status:?}");
+        state == "completed"
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    let (model, writes, samples, target) = writer.join().unwrap();
+    assert!(writes > 0);
+    assert_eq!(target, 1, "the writer was sent to the destination");
+
+    let mut d = dst.conn();
+    for (k, held) in &model {
+        let on_dst = match held {
+            Held::Str(_) => Held::Str(d.cmd(&["GET", k]).text()),
+            Held::Hash(_) => {
+                let reply = d.cmd(&["HGETALL", k]);
+                let fields = match &reply {
+                    Resp::Map(pairs) => pairs.iter().map(|(f, v)| (f.text(), v.text())).collect(),
+                    Resp::Array(flat) => flat
+                        .chunks(2)
+                        .map(|pair| (pair[0].text(), pair[1].text()))
+                        .collect(),
+                    other => panic!("HGETALL {k}: {other:?}"),
+                };
+                Held::Hash(fields)
+            }
+            Held::List(_) => Held::List(
+                d.cmd(&["LRANGE", k, "0", "-1"])
+                    .array()
+                    .iter()
+                    .map(Resp::text)
+                    .collect(),
+            ),
+        };
+        assert_eq!(&on_dst, held, "{k}");
+    }
+    // The two series, and nothing else, besides the keys the writer knows.
+    let count = d
+        .cmd(&["CLUSTER", "COUNTKEYSINSLOT", &slot.to_string()])
+        .int();
+    assert_eq!(count as usize, model.len() + 2);
+    let info = d.cmd(&["TS.INFO", &ts1]);
+    let items = info.array();
+    let at = items
+        .iter()
+        .position(|i| matches!(i, Resp::Bulk(b) if b == b"rules"))
+        .unwrap();
+    assert!(
+        items[at + 1]
+            .array()
+            .iter()
+            .any(|r| r.array()[0].text() == ts2),
+        "the rule moved with the series: {info:?}"
+    );
+    let range = d.cmd(&["TS.RANGE", &ts1, "-", "+"]);
+    assert_eq!(range.array().len() as u64, samples);
+    // Samples at 1..=samples, counted per 10 ms: every bucket before the
+    // last sample's is closed, the first one starting at 1.
+    let expected: Vec<(u64, f64)> = (0..samples / 10)
+        .map(|b| (b * 10, if b == 0 { 9.0 } else { 10.0 }))
+        .collect();
+    let compacted: Vec<(u64, f64)> = d
+        .cmd(&["TS.RANGE", &ts2, "-", "+"])
+        .array()
+        .iter()
+        .map(|sample| {
+            let sample = sample.array();
+            (
+                sample[0].text().parse().unwrap(),
+                sample[1].text().parse().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(compacted, expected, "{samples} sample(s)");
+    let rounds = capture_rounds(&src.log());
+    assert!(rounds > 1, "{rounds} round(s)");
+}
+
+/// The rounds the source's last capture took, from its log.
+fn capture_rounds(log: &str) -> u64 {
+    let at = log
+        .rfind("captured in ")
+        .unwrap_or_else(|| panic!("no capture in the log:\n{log}"));
+    log[at + "captured in ".len()..]
+        .split(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap()
+}
+
+/// A slot of large lists moves while four clients keep moving elements
+/// between them with `LMOVE`, 1,000 a second each, each on lists of its
+/// own: nearly every write names a list taken already and one not taken
+/// yet, so the capture sets lists to be taken again faster than its rounds
+/// take them. The capture ends while the clients keep writing, and the
+/// destination ends with every list as the clients' writes left it.
+#[test]
+fn atomic_slot_migration_ends_under_multi_key_writes_on_large_values() {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const CLIENTS: usize = 4;
+    const LISTS: usize = 40;
+    const RATE: u64 = 1000;
+    let (nodes, _) = form_cluster(2);
+    let (src, dst) = (&nodes[0], &nodes[1]);
+    let tag = (0..)
+        .map(|i| format!("g{i}"))
+        .find(|t| slot_of(t) < 8000)
+        .unwrap();
+    let slot = slot_of(&tag);
+    let list = |c: usize, i: usize| format!("{{{tag}}}:c{c}:l{i}");
+    let mut s = src.conn();
+    let mut models: Vec<HashMap<String, VecDeque<String>>> = Vec::new();
+    for c in 0..CLIENTS {
+        let mut model = HashMap::new();
+        for i in 0..LISTS {
+            let items: VecDeque<String> = (0..1000)
+                .map(|n| format!("c{c}-l{i}-{n}-{}", "e".repeat(40)))
+                .collect();
+            let mut cmd = vec!["RPUSH".to_string(), list(c, i)];
+            cmd.extend(items.iter().cloned());
+            let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            assert_eq!(s.cmd(&args).int(), 1000);
+            model.insert(list(c, i), items);
+        }
+        models.push(model);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ports = [src.port, dst.port];
+    let writers: Vec<_> = models
+        .into_iter()
+        .enumerate()
+        .map(|(c, mut model)| {
+            let stop = Arc::clone(&stop);
+            let names: Vec<String> = (0..LISTS).map(|i| list(c, i)).collect();
+            std::thread::spawn(move || {
+                let mut conn = Conn::connect(ports[0]);
+                let mut seed = 0x9e37_79b9_7f4a_7c15u64 + c as u64;
+                let mut next = move |n: usize| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed % n as u64) as usize
+                };
+                let mut writes = 0u64;
+                let began = std::time::Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    // At most `RATE` moves a second each: more than the
+                    // destination of a debug build applies leaves the
+                    // stream behind for the whole test.
+                    if writes > began.elapsed().as_millis() as u64 * RATE / 1000 {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    let from = names[next(LISTS)].clone();
+                    let to = names[next(LISTS)].clone();
+                    if model.get(&from).is_none_or(VecDeque::is_empty) {
+                        continue;
+                    }
+                    let args = ["LMOVE", from.as_str(), to.as_str(), "LEFT", "RIGHT"];
+                    let reply = loop {
+                        match conn.cmd(&args) {
+                            Resp::Error(e) if e.starts_with("MOVED") => {
+                                conn = Conn::connect(ports[1]);
+                            }
+                            Resp::Error(e) => panic!("{args:?}: {e}"),
+                            reply => break reply,
+                        }
+                    };
+                    let moved = model.get_mut(&from).unwrap().pop_front().unwrap();
+                    assert_eq!(reply.text(), moved, "LMOVE {from}");
+                    model.entry(to).or_default().push_back(moved);
+                    writes += 1;
+                }
+                (model, writes)
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let began = std::time::Instant::now();
+    let task_id = dst
+        .conn()
+        .cmd(&[
+            "CLUSTER",
+            "MIGRATION",
+            "IMPORT",
+            &slot.to_string(),
+            &slot.to_string(),
+        ])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_until("the import to complete", Duration::from_secs(90), || {
+        let status = dst
+            .conn()
+            .cmd(&["CLUSTER", "MIGRATION", "STATUS", "ID", &task_id]);
+        let state = task_field(&status.array()[0], "state").text();
+        assert!(state == "in_progress" || state == "completed", "{status:?}");
+        state == "completed"
+    });
+    let took = began.elapsed();
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    let mut d = dst.conn();
+    let mut total = 0;
+    for writer in writers {
+        let (model, writes) = writer.join().unwrap();
+        assert!(writes > 0);
+        total += writes;
+        for (k, items) in &model {
+            let on_dst: VecDeque<String> = d
+                .cmd(&["LRANGE", k, "0", "-1"])
+                .array()
+                .iter()
+                .map(Resp::text)
+                .collect();
+            assert_eq!(&on_dst, items, "{k}");
+        }
+    }
+    let log = src.log();
+    let rounds = capture_rounds(&log);
+    assert!(rounds >= 1, "{rounds} round(s)");
+    eprintln!(
+        "{total} LMOVE(s); import {took:?}; {}",
+        log.lines()
+            .rfind(|l| l.contains("captured in "))
+            .unwrap_or_default()
+    );
 }
 
 /// A slot range moves while clients keep `INCR`ing a key in it, and the
@@ -8172,8 +9213,13 @@ impl Written {
         Written { keys, value }
     }
 
-    /// The keys not as written on `node`.
+    /// The keys not as written on `node`, once it serves them: one that has
+    /// just started answers `CLUSTERDOWN` until it knows its slots are its
+    /// own.
     fn missing_on(&self, node: &Node) -> Vec<String> {
+        if let Some(first) = self.keys.first() {
+            cmd_when_serving(&mut node.conn(), &["GET", first]);
+        }
         let gets: Vec<Vec<&str>> = self.keys.iter().map(|k| vec!["GET", k.as_str()]).collect();
         self.keys
             .iter()
@@ -8480,7 +9526,9 @@ fn a_manual_failover_unaware_of_a_handover_takes_only_its_masters_slots(mode: Op
     let dst_id = nodes[1].id();
     std::fs::write(replica.dir.join("ignore-claims"), &dst_id).unwrap();
     let kept = Written::on(&nodes[0], 101..=ranges[0].1, "kept", 200);
-    assert_eq!(nodes[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    wait_until("the replica to have them", Duration::from_secs(60), || {
+        nodes[0].conn().cmd(&["WAIT", "1", "1000"]).int() == 1
+    });
     let task_id = nodes[1]
         .conn()
         .cmd(&["CLUSTER", "MIGRATION", "IMPORT", "0", "100"])
@@ -8502,11 +9550,21 @@ fn a_manual_failover_unaware_of_a_handover_takes_only_its_masters_slots(mode: Op
 
     let mut args = vec!["CLUSTER", "FAILOVER"];
     args.extend(mode);
-    let reply = replica.conn().cmd(&args);
-    assert!(reply.is_ok(), "{reply:?}");
-    wait_until("the replica to take over", Duration::from_secs(30), || {
-        replica.is_master()
-    });
+    // The master refuses one for three seconds after it has noted the end of
+    // the handover, which it does once that is on disk: asked again until it
+    // is taken. Each is given up after five seconds.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !replica.is_master() {
+        assert!(
+            Instant::now() < deadline,
+            "the replica did not take over\n{}\n{}",
+            nodes[0].log(),
+            replica.log()
+        );
+        let reply = replica.conn().cmd(&args);
+        assert!(reply.is_ok(), "{reply:?}");
+        wait_until_or(Duration::from_secs(7), || replica.is_master());
+    }
     let all: Vec<&Node> = nodes.iter().chain(std::iter::once(&replica)).collect();
     wait_until(
         "every node to agree on the owners",
@@ -8703,7 +9761,147 @@ fn a_takeover_at_an_epoch_its_master_took_unannounced_keeps_its_slots_master_id_
     a_takeover_at_an_epoch_its_master_took_unannounced_keeps_its_slots(false);
 }
 
-/// The takeover of the test above, with the replica restarted before its
+/// The PING `of` would send as the master of `range` at `epoch`, given to
+/// `to`'s bus on a connection of its own; returns once `to` has taken it in
+/// and answered.
+fn ping_as_master(to: &Node, of: &Node, of_id: &str, range: (u16, u16), epoch: &str) {
+    let bulk = |s: &str| format!("${}\r\n{s}\r\n", s.len());
+    let endpoint = format!("127.0.0.1:{}:{}:{epoch}", of.port, of.port + 10_000);
+    let frame = [
+        "*7\r\n".to_string(),
+        bulk("PING"),
+        bulk(of_id),
+        bulk(&endpoint),
+        bulk("master"),
+        bulk(""),
+        "*0\r\n*1\r\n*3\r\n".to_string(),
+        bulk(&range.0.to_string()),
+        bulk(&range.1.to_string()),
+        bulk(epoch),
+    ]
+    .concat();
+    let mut bus = TcpStream::connect(("127.0.0.1", to.port + 10_000)).unwrap();
+    bus.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    bus.write_all(frame.as_bytes()).unwrap();
+    assert!(bus.read(&mut [0u8; 64]).unwrap() > 0, "no answer");
+}
+
+/// The takeover of the test above, and one heartbeat its old master made
+/// while it was still a master that comes to every node after the ones that
+/// say it follows the replica: its PING and its answers to theirs are on
+/// two connections. It takes nothing back. The old master's bus is muted
+/// until it follows the replica, so that no other word of it as a master is
+/// heard and the replica is still at the epoch the two share.
+fn a_late_heartbeat_of_the_old_master_leaves_the_slots(master_id_lower: bool) {
+    let (mut nodes, ranges) = form_cluster_with_env(3, &[BUS_CONTROL, STREAM_STALL]);
+    let master_id = nodes[0].id();
+    let replica = loop {
+        let n = Node::start(&[]);
+        if (n.id() > master_id) == master_id_lower {
+            break n;
+        }
+    };
+    let replica = attach_replica(&nodes, &nodes[0], replica);
+    {
+        let all: Vec<&Node> = nodes.iter().chain(std::iter::once(&replica)).collect();
+        wait_cluster_ok(&all, 4);
+    }
+    let replica_id = replica.id();
+    wait_until(
+        "another master to hold the highest epoch, known to all",
+        Duration::from_secs(30),
+        || {
+            let r = nodes[1].conn().cmd(&["CLUSTER", "BUMPEPOCH"]).text();
+            assert!(r.starts_with("BUMPED") || r.starts_with("STILL"), "{r}");
+            let highest = nodes[1].cluster_info("cluster_my_epoch");
+            std::thread::sleep(Duration::from_millis(1500));
+            nodes
+                .iter()
+                .chain(std::iter::once(&replica))
+                .all(|n| n.cluster_info("cluster_current_epoch") == highest)
+                && nodes[0].cluster_info("cluster_my_epoch") != highest
+        },
+    );
+    set_bus(&nodes[0], "mute");
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(nodes[0].dir.join(STREAM_STALL.1), "").unwrap();
+    let bumped = nodes[0].conn().cmd(&["CLUSTER", "BUMPEPOCH"]).text();
+    let epoch = bumped
+        .strip_prefix("BUMPED ")
+        .unwrap_or_else(|| panic!("{bumped}"))
+        .to_string();
+    nodes[0].kill();
+    let r = replica.conn().cmd(&["CLUSTER", "FAILOVER", "TAKEOVER"]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(replica.cluster_info("cluster_my_epoch"), epoch);
+    let owned_by_replica =
+        |n: &Node| owner_in_view_of(n, ranges[0].0).as_deref() == Some(replica_id.as_str());
+    wait_until(
+        "the others to follow the takeover",
+        Duration::from_secs(20),
+        || {
+            [&nodes[1], &nodes[2], &replica]
+                .iter()
+                .all(|n| owned_by_replica(n) && n.cluster_info("cluster_state") == "ok")
+        },
+    );
+    let written = Written::on(&replica, ranges[0].0..=ranges[0].1, "taken", 200);
+
+    let _ = std::fs::remove_file(nodes[0].dir.join(STREAM_STALL.1));
+    nodes[0].spawn();
+    wait_until(
+        "the old master to follow the replica",
+        Duration::from_secs(30),
+        || !nodes[0].is_master() && nodes[0].my_row()[3] == replica_id,
+    );
+    set_bus(&nodes[0], "run");
+    let peers = [&replica, &nodes[1], &nodes[2]];
+    wait_until(
+        "every node to hear that it does",
+        Duration::from_secs(30),
+        || {
+            peers.iter().all(|n| {
+                n.conn()
+                    .cmd(&["CLUSTER", "NODES"])
+                    .text()
+                    .lines()
+                    .map(|l| l.split(' ').collect::<Vec<_>>())
+                    .any(|f| f[0] == master_id && f[2].contains("slave") && f[3] == replica_id)
+            })
+        },
+    );
+    assert_eq!(replica.cluster_info("cluster_my_epoch"), epoch);
+    for n in peers {
+        ping_as_master(n, &nodes[0], &master_id, ranges[0], &epoch);
+        assert!(owned_by_replica(n), "taken back on the node at {}", n.port);
+    }
+    assert!(replica.is_master());
+    let after = Written::on(&replica, ranges[0].0..=ranges[0].1, "after", 50);
+    // And it stays so, the old master a replica in sync.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        assert!(replica.is_master() && peers.iter().all(|n| owned_by_replica(n)));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    wait_until("the old master to sync", Duration::from_secs(20), || {
+        nodes[0].repl_info("master_link_status").as_deref() == Some("up")
+            && nodes[0].conn().cmd(&["DBSIZE"]).int() == 250
+    });
+    assert!(written.missing_on(&replica).is_empty());
+    assert!(after.missing_on(&replica).is_empty());
+}
+
+#[test]
+fn a_late_heartbeat_of_the_old_master_leaves_the_slots_master_id_lower() {
+    a_late_heartbeat_of_the_old_master_leaves_the_slots(true);
+}
+
+#[test]
+fn a_late_heartbeat_of_the_old_master_leaves_the_slots_master_id_higher() {
+    a_late_heartbeat_of_the_old_master_leaves_the_slots(false);
+}
+
+/// The takeover of the tests above, with the replica restarted before its
 /// master comes back, and the master, of the lower id, owning a slot the
 /// replica never heard it take: it keeps that one and gives the replica
 /// the rest at the tie, staying a master at the epoch they share. The node
@@ -10222,6 +11420,11 @@ fn a_replica_holds_the_slots_of_two_takeovers_that_end_in_the_other_order() {
     {
         let all: Vec<&Node> = nodes.iter().chain(std::iter::once(&replica)).collect();
         wait_cluster_ok(&all, all.len());
+        // The first takeover is to take the slots at the epoch it reserves:
+        // a master still to move on a collision could reach that epoch
+        // meanwhile, and the takeover would be refused and tried again, its
+        // next marker held back with the stream below.
+        wait_epochs_settled(&all);
     }
     set_pause_timeout(&[&nodes[0], &nodes[1], &nodes[2]], "30000");
     let dst_id = nodes[1].id();
@@ -10850,6 +12053,12 @@ enum EpochMoves {
 /// ahead of the writes that follow it: the replica holds the slots as of
 /// that claim, and is elected with them in the normal time, with every
 /// acknowledged write and imported key.
+///
+/// When the destination's claim reaches the source ahead of the takeover's
+/// reply, the source follows the destination as a second replica (see
+/// `hand_over_slots`): the writes are acknowledged by both replicas, either
+/// may be elected, and the one elected owns both sets of slots with every
+/// acknowledged write and imported key.
 fn replica_follows_its_masters_claim_after_its_epoch_moved(moves: EpochMoves) {
     let env = [
         ("KIVIDB_TEST_FAILPOINTS", "takeover-acknowledged"),
@@ -11000,15 +12209,29 @@ fn replica_follows_its_masters_claim_after_its_epoch_moved(moves: EpochMoves) {
             })
         },
     );
-    // It takes in none of the destination's claims: the slots are the
-    // source's in its view.
-    assert_eq!(
-        owner_in_view_of(&replica, a).as_deref(),
-        Some(src_id.as_str())
+    // It takes in none of the destination's claims. The slots are the
+    // source's in its view, or nobody's: when the destination's claim reaches
+    // the source ahead of the takeover's reply, the source follows the
+    // destination as a replica, and `CLUSTER NODES` lists slots on master
+    // rows only.
+    let seen = owner_in_view_of(&replica, a);
+    assert!(
+        seen.is_none() || seen.as_deref() == Some(src_id.as_str()),
+        "{seen:?}"
     );
-    // Acknowledged by the destination, and on its replica.
+    // Acknowledged by the destination, and on each of its replicas: its own,
+    // and the source when it follows the destination.
+    let source_follows = !nodes[s].is_master();
+    let replicas: i64 = if source_follows { 2 } else { 1 };
     let after = Written::on(&nodes[d], a..=b, "after", 100);
-    assert_eq!(nodes[d].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    assert_eq!(
+        nodes[d]
+            .conn()
+            .cmd(&["WAIT", &replicas.to_string(), "10000"])
+            .int(),
+        replicas,
+        "source follows the destination: {source_follows}"
+    );
     nodes[d].kill();
 
     let live: Vec<&Node> = [y, s, x]
@@ -11016,6 +12239,13 @@ fn replica_follows_its_masters_claim_after_its_epoch_moved(moves: EpochMoves) {
         .map(|&i| &nodes[i])
         .chain(std::iter::once(&replica))
         .collect();
+    // Either replica of the destination may be elected: the one that is
+    // owns both sets of slots in every view, and holds every acknowledged
+    // write and imported key.
+    let mut candidates: Vec<(&Node, &str)> = vec![(&replica, replica_id.as_str())];
+    if source_follows {
+        candidates.push((&nodes[s], src_id.as_str()));
+    }
     let logs = || -> String {
         live.iter()
             .map(|n| format!("==== node {}\n{}", n.port, n.log()))
@@ -11023,28 +12253,40 @@ fn replica_follows_its_masters_claim_after_its_epoch_moved(moves: EpochMoves) {
             .join("\n")
     };
     assert!(
-        wait_until_or(Duration::from_secs(30), || replica.is_master()),
-        "the replica was not elected in 30 s ({moves:?}, epoch {reserved} moved to {moved})\n{}",
+        wait_until_or(Duration::from_secs(30), || candidates
+            .iter()
+            .any(|(n, _)| n.is_master())),
+        "no replica of the destination was elected in 30 s ({moves:?}, epoch {reserved} moved to \
+         {moved}, source follows the destination: {source_follows})\n{}",
         logs()
     );
+    let mut owner: Option<&Node> = None;
     assert!(
         wait_until_or(Duration::from_secs(30), || {
-            live.iter().all(|n| {
-                owner_in_view_of(n, a).as_deref() == Some(replica_id.as_str())
-                    && owner_in_view_of(n, ranges[d].0).as_deref() == Some(replica_id.as_str())
-                    && n.cluster_info("cluster_state") == "ok"
-            })
+            owner = candidates
+                .iter()
+                .find(|(_, id)| {
+                    live.iter().all(|n| {
+                        owner_in_view_of(n, a).as_deref() == Some(*id)
+                            && owner_in_view_of(n, ranges[d].0).as_deref() == Some(*id)
+                            && n.cluster_info("cluster_state") == "ok"
+                    })
+                })
+                .map(|&(n, _)| n);
+            owner.is_some()
         }),
-        "not every node has it as the owner of both sets of slots in 30 s\n{}",
+        "not every node has one replica of the destination as the owner of both sets of slots \
+         in 30 s\n{}",
         logs()
     );
-    let absent = after.missing_on(&replica);
+    let owner = owner.unwrap();
+    let absent = after.missing_on(owner);
     assert!(
         absent.is_empty(),
         "{} acknowledged writes not on the owner",
         absent.len()
     );
-    let absent = before.missing_on(&replica);
+    let absent = before.missing_on(owner);
     assert!(
         absent.is_empty(),
         "{} imported keys not on the owner",
@@ -12048,6 +13290,90 @@ fn a_replica_in_step_is_elected_for_every_slot_after_bumpepoch_moved_its_masters
     replica_in_step_after_the_voters_started_without_their_came_at(Some(EpochMoves::BumpEpoch));
 }
 
+/// Three masters formed as `redis-cli --cluster create` forms them
+/// ([`form_cluster_as_redis_cli_does`]), a replica of the first attached
+/// after (`MEET`, `REPLICATE`), and a key of the first master's that the
+/// replica has. No slot moves after: the first master's slots came to it at
+/// the epoch `SET-CONFIG-EPOCH` gave it, as the other masters heard them,
+/// and its replica holds them at that epoch (the master's claim at it,
+/// sent ahead of the full sync's dataset).
+fn redis_cli_cluster_with_a_replica() -> (Vec<Node>, (u16, u16), Node, String) {
+    let (nodes, ranges) = form_cluster_as_redis_cli_does(3);
+    let replica = add_replica(&nodes, &nodes[0]);
+    let all: Vec<&Node> = nodes.iter().chain(std::iter::once(&replica)).collect();
+    wait_cluster_ok(&all, all.len());
+    let key = key_in(ranges[0].0..=ranges[0].1, "formed");
+    assert!(nodes[0].conn().cmd(&["SET", &key, "v"]).is_ok());
+    assert_eq!(nodes[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    (nodes, ranges[0], replica, key)
+}
+
+/// In a cluster formed as `redis-cli --cluster create` forms one, a master
+/// that dies with no slot moved since is replaced by its replica: the other
+/// masters vote for it for every slot of its master (each slot came to the
+/// master at the epoch the replica claims it at), and the cluster serves
+/// them all again.
+#[test]
+fn a_replica_is_elected_when_its_master_dies_in_a_cluster_formed_as_redis_cli_does() {
+    let (mut nodes, (a, b), replica, key) = redis_cli_cluster_with_a_replica();
+    let replica_id = replica.id();
+    nodes[0].kill();
+    let live = [&nodes[1], &nodes[2], &replica];
+    assert!(
+        wait_until_or(Duration::from_secs(30), || {
+            replica.is_master()
+                && live.iter().all(|n| {
+                    owner_in_view_of(n, a).as_deref() == Some(replica_id.as_str())
+                        && owner_in_view_of(n, b).as_deref() == Some(replica_id.as_str())
+                        && n.cluster_info("cluster_state") == "ok"
+                })
+        }),
+        "the replica is to be elected for every slot of its master, and the cluster to be up\n{}",
+        all_logs(&live)
+    );
+    for n in &live[..2] {
+        assert!(
+            !n.log().contains("Not voting"),
+            "a master refused its vote\n{}",
+            all_logs(&live)
+        );
+    }
+    let got = cmd_when_serving(&mut replica.conn(), &["GET", &key]);
+    assert_eq!(got, Resp::Bulk(b"v".to_vec()));
+}
+
+/// In a cluster formed as `redis-cli --cluster create` forms one, with no
+/// slot moved since, `CLUSTER FAILOVER` on a replica completes: the replica
+/// takes every slot of its master, the master follows it, and the replica
+/// serves writes.
+#[test]
+fn a_manual_failover_completes_in_a_cluster_formed_as_redis_cli_does() {
+    let (nodes, (a, b), replica, key) = redis_cli_cluster_with_a_replica();
+    let replica_id = replica.id();
+    let r = replica.conn().cmd(&["CLUSTER", "FAILOVER"]);
+    assert!(r.is_ok(), "{r:?}");
+    let all = [&nodes[0], &nodes[1], &nodes[2], &replica];
+    assert!(
+        wait_until_or(Duration::from_secs(20), || {
+            replica.is_master()
+                && !nodes[0].is_master()
+                && nodes[0].my_row()[3] == replica_id
+                && all.iter().all(|n| {
+                    owner_in_view_of(n, a).as_deref() == Some(replica_id.as_str())
+                        && owner_in_view_of(n, b).as_deref() == Some(replica_id.as_str())
+                        && n.cluster_info("cluster_state") == "ok"
+                })
+        }),
+        "the manual failover is to complete\n{}",
+        all_logs(&all)
+    );
+    assert_eq!(
+        replica.conn().cmd(&["GET", &key]),
+        Resp::Bulk(b"v".to_vec())
+    );
+    assert!(replica.conn().cmd(&["SET", &key, "w"]).is_ok());
+}
+
 /// One master asked for its vote takes the master's slots to have come
 /// later than they did (it started without its `.came-at` after the
 /// master's epoch moved), the others know when they came: the replica,
@@ -12058,7 +13384,7 @@ fn a_replica_in_step_is_elected_for_every_slot_after_bumpepoch_moved_its_masters
 /// quorum: it is elected for every slot of its master. Five masters.
 #[test]
 fn a_replica_keeps_its_slots_when_one_voter_takes_them_to_have_come_later() {
-    let dst = Node::start_with_env(&[], &[STREAM_STALL]);
+    let dst = Node::start_with_env(&[], &[STREAM_STALL, BUS_CONTROL]);
     let (mut nodes, ranges) = form_cluster_of(vec![
         Node::start(&[]),
         dst,
@@ -12111,16 +13437,15 @@ fn a_replica_keeps_its_slots_when_one_voter_takes_them_to_have_come_later() {
         },
     );
     // One master starts again without its file: it takes D's slots to have
-    // come at D's new epoch.
+    // come at D's new epoch. It does not hear D's own claim at that epoch,
+    // which would settle when they came: D says nothing from here on.
+    set_bus(&nodes[1], "mute");
+    std::thread::sleep(Duration::from_millis(300));
     nodes[0].kill();
     let file = nodes[0].dir.join("nodes.conf.came-at");
     assert!(file.exists(), "no {}", file.display());
     std::fs::rename(&file, nodes[0].dir.join("came-at.aside")).unwrap();
     nodes[0].spawn();
-    {
-        let all: Vec<&Node> = nodes.iter().chain(std::iter::once(&replica)).collect();
-        wait_cluster_ok(&all, all.len());
-    }
     nodes[1].kill();
     let live = [&nodes[0], &nodes[2], &nodes[3], &nodes[4], &replica];
     assert!(
@@ -14821,6 +16146,150 @@ fn slot_migration_refuses_what_it_cannot_do() {
     // And nothing above disturbed the cluster.
     assert_eq!(nodes[0].cluster_info("cluster_slots_assigned"), "16384");
     assert_eq!(nodes[0].cluster_info("cluster_state"), "ok");
+}
+
+/// `ASKING` holds for the command after it, though that one waits for its value
+/// on disk and is dispatched again.
+#[test]
+#[cfg(debug_assertions)]
+fn asking_lasts_until_a_value_is_back_from_disk() {
+    let (nodes, _) = form_cluster(3);
+    let (mut s, mut d) = (nodes[0].conn(), nodes[1].conn());
+    let (src, dst) = (nodes[0].id(), nodes[1].id());
+    let key = key_in(0..=100, "k");
+    let slot = slot_of(&key).to_string();
+    let importing = d.cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &src]);
+    assert!(importing.is_ok(), "{importing:?}");
+    let migrating = s.cmd(&["CLUSTER", "SETSLOT", &slot, "MIGRATING", &dst]);
+    assert!(migrating.is_ok(), "{migrating:?}");
+    assert!(d.cmd(&["ASKING"]).is_ok());
+    assert!(d.cmd(&["SET", &key, "v"]).is_ok());
+    let on_disk = |d: &mut Conn| {
+        assert_eq!(d.cmd(&["DEBUG", "TIER", "DEMOTE", &key]).int(), 1);
+        assert!(d.cmd(&["ASKING"]).is_ok());
+    };
+    on_disk(&mut d);
+    assert_eq!(d.cmd(&["GET", &key]).text(), "v");
+    on_disk(&mut d);
+    assert_eq!(d.cmd(&["APPEND", &key, "!"]).int(), 2);
+    on_disk(&mut d);
+    assert!(d.cmd(&["MULTI"]).is_ok());
+    d.cmd(&["GET", &key]);
+    assert_eq!(d.cmd(&["EXEC"]).array()[0].text(), "v!");
+    // For that one command only, answered or not.
+    let moved_now = |d: &mut Conn| {
+        let moved = d.cmd(&["GET", &key]);
+        assert!(
+            moved.err().is_some_and(|e| e.starts_with("MOVED")),
+            "{moved:?}"
+        );
+    };
+    moved_now(&mut d);
+    for command in [
+        vec!["GET", &key],
+        #[cfg(feature = "lua")]
+        vec!["EVAL", "return redis.call('GET',KEYS[1])", "1", &key],
+        #[cfg(not(feature = "lua"))]
+        vec!["GETRANGE", &key, "0", "-1"],
+    ] {
+        assert!(d.cmd(&["DEBUG", "TIER", "FAIL", "1"]).is_ok());
+        on_disk(&mut d);
+        let failed = d.cmd(&command);
+        assert!(
+            failed.err().is_some_and(|e| e.starts_with("IOERR")),
+            "{failed:?}"
+        );
+        moved_now(&mut d);
+        assert!(d.cmd(&["ASKING"]).is_ok());
+        assert_eq!(d.cmd(&command).text(), "v!");
+    }
+}
+
+/// Writes that reach the destination of an import while the values of their
+/// keys are on its disk: each waits there for its value, and is applied once,
+/// there and on the destination's replica.
+#[test]
+#[cfg(debug_assertions)]
+fn an_import_applies_writes_to_values_on_disk() {
+    let src = Node::start_with_env(&[], &[("KIVIDB_TEST_HANDOFF_DELAY_MS", "10000")]);
+    let (nodes, _) = form_cluster_of(vec![src, Node::start(&[]), Node::start(&[])]);
+    let replica = add_replica_with(&nodes, &nodes[1], &[], &[]);
+    let (mut s, mut d, mut r) = (nodes[0].conn(), nodes[1].conn(), replica.conn());
+    let tag = key_in(0..=100, "t");
+    let on = |line: &str| -> Vec<String> {
+        let words = line.split(' ');
+        words
+            .map(|w| w.replace('@', &format!("{{{tag}}}")))
+            .collect()
+    };
+    let run = |conn: &mut Conn, line: &str| {
+        let words = on(line);
+        conn.cmd(&words.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let made = [
+        "SET @s hello",
+        "RPUSH @l 1 2 3",
+        "RPUSH @m 4",
+        "SADD @from x y",
+        "SADD @to z",
+        "HSET @plain f v",
+        "SET @gone 1",
+    ];
+    for line in made {
+        let reply = run(&mut s, line);
+        assert!(!matches!(reply, Resp::Error(_)), "{line}: {reply:?}");
+    }
+    let index = "FT.CREATE idx ON HASH PREFIX 1 @doc SCHEMA f TAG";
+    let reply = run(&mut d, index);
+    assert!(reply.is_ok(), "{reply:?}");
+    let task_id = d
+        .cmd(&["CLUSTER", "MIGRATION", "IMPORT", "0", "100"])
+        .text();
+    assert_eq!(task_id.len(), 40, "{task_id}");
+    wait_until("the keys to be there", Duration::from_secs(30), || {
+        nodes[1].conn().cmd(&["DBSIZE"]).int() == made.len() as i64
+    });
+    let went = run(&mut d, "DEBUG TIER DEMOTE @s @l @m @from @to @plain @gone");
+    assert_eq!(went.int(), made.len() as i64);
+    assert!(d.cmd(&["DEBUG", "TIER", "SLOW", "50"]).is_ok());
+
+    let writes = [
+        "APPEND @s !",
+        "LMOVE @l @m LEFT RIGHT",
+        "LPOP @l",
+        "SMOVE @from @to x",
+        "RENAME @plain @doc1",
+        "DEL @gone",
+        "RPUSH @l 9",
+    ];
+    for line in writes {
+        let reply = run(&mut s, line);
+        assert!(!matches!(reply, Resp::Error(_)), "{line}: {reply:?}");
+    }
+    wait_import_completed(&nodes[1], &task_id);
+
+    let sorted = |reply: Resp| {
+        let mut items: Vec<String> = reply.array().iter().map(Resp::text).collect();
+        items.sort();
+        items.join(" ")
+    };
+    assert_eq!(run(&mut d, "GET @s").text(), "hello!");
+    assert_eq!(sorted(run(&mut d, "LRANGE @l 0 -1")), "3 9");
+    assert_eq!(sorted(run(&mut d, "LRANGE @m 0 -1")), "1 4");
+    assert_eq!(sorted(run(&mut d, "SMEMBERS @from")), "y");
+    assert_eq!(sorted(run(&mut d, "SMEMBERS @to")), "x z");
+    assert_eq!(run(&mut d, "HGET @doc1 f").text(), "v");
+    assert_eq!(run(&mut d, "EXISTS @plain @gone").int(), 0);
+    assert!(d.cmd(&["DEBUG", "TIER", "PROMOTED"]).int() >= 5);
+    let digest = "DEBUG DIGEST-VALUE @s @l @m @from @to @doc1 @plain @gone";
+    let there = format!("{:?}", run(&mut d, digest));
+    wait_until(
+        "the replica to have the same",
+        Duration::from_secs(20),
+        || format!("{:?}", run(&mut r, digest)) == there,
+    );
+    // Sent on once: not also when it was sent back to wait for its value.
+    assert_eq!(calls_of(&replica, "rename"), 1);
 }
 
 /// Redis's reply to an atomic slot migration of a slot in a legacy one.
@@ -17818,6 +19287,13 @@ fn a_cluster_runs_over_tls_between_its_nodes() {
         let list = node.conn().cmd(&["FT._LIST"]);
         assert!(list.array().iter().any(|i| i.text() == "t"), "{list:?}");
     }
+    // And searches.
+    let doc = key_in(5461..=10922, "doc");
+    assert_eq!(nodes[1].conn().cmd(&["HSET", &doc, "f", "x"]).int(), 1);
+    for node in &nodes {
+        let r = node.conn().cmd(&["FT.SEARCH", "t", "x", "NOCONTENT"]);
+        assert_eq!(r.array()[1].text(), doc, "{r:?}");
+    }
 
     // A slot migration, over TLS between source and destination.
     let mut d = nodes[1].conn();
@@ -18132,6 +19608,2014 @@ fn searches_are_answered_from_every_master() {
             .is_some_and(|e| e.contains("could not be answered")),
         "{down:?}"
     );
+}
+
+/// `LIMIT` and `MAX` beside `SORTBY` page the rows of every master, whichever
+/// is asked, and a `FILTER` after the sort takes the rows it drops off the
+/// cluster's total.
+#[test]
+fn aggregate_pages_beside_a_sort_are_the_clusters() {
+    let (nodes, ranges) = form_cluster(3);
+    let create = "FT.CREATE nums ON HASH PREFIX 1 num: SCHEMA n NUMERIC SORTABLE";
+    let r = nodes[0].conn().cmd(&create.split(' ').collect::<Vec<_>>());
+    assert!(r.is_ok(), "{r:?}");
+    let mut on = [0usize; 3];
+    for i in 1..=30 {
+        let (key, n) = (format!("num:{i}"), i.to_string());
+        let slot = slot_of(&key);
+        let node = ranges
+            .iter()
+            .position(|(a, b)| (*a..=*b).contains(&slot))
+            .unwrap();
+        on[node] += 1;
+        let r = nodes[node].conn().cmd(&["HSET", &key, "n", &n]);
+        assert!(matches!(r, Resp::Int(1)), "{r:?}");
+    }
+    assert!(on.iter().all(|n| *n > 0), "{on:?}");
+    for (steps, total, rows) in [
+        ("LIMIT 0 3 SORTBY 2 @n DESC", 30, &[30, 29, 28][..]),
+        ("LIMIT 28 5 SORTBY 2 @n ASC", 30, &[29, 30]),
+        ("LIMIT 0 3 SORTBY 2 @n DESC LIMIT 1 2", 30, &[29, 28]),
+        ("SORTBY 2 @n ASC MAX 2 LIMIT 0 4", 30, &[1, 2, 3, 4]),
+        ("SORTBY 2 @n ASC MAX 3", 30, &[1, 2, 3]),
+        ("SORTBY 2 @n ASC MAX 0 LIMIT 0 1", 30, &[1]),
+        ("SORTBY 2 @n ASC MAX 5 FILTER @n>3", 27, &[4, 5]),
+        ("LIMIT 0 4 SORTBY 2 @n DESC FILTER @n>28", 28, &[30, 29]),
+        ("FILTER @n>10 LIMIT 0 2 SORTBY 2 @n ASC", 20, &[11, 12]),
+        ("GROUPBY 1 @n LIMIT 0 2 SORTBY 2 @n DESC", 30, &[30, 29]),
+    ] {
+        let mut args = vec!["FT.AGGREGATE", "nums", "*"];
+        args.extend(steps.split(' '));
+        for node in &nodes {
+            let reply = node.conn().cmd(&args);
+            let got: Vec<i64> = reply.array()[1..]
+                .iter()
+                .map(|row| row.array()[1].text().parse().unwrap())
+                .collect();
+            assert_eq!(got, rows, "{steps} on port {}", node.port);
+            assert_eq!(reply.array()[0].int(), total, "{steps} on {}", node.port);
+        }
+    }
+}
+
+/// An index of 60 documents over the masters of `nodes`, `d:0` to `d:59`,
+/// those of `apart` with a tag value of their own; how many of them are in
+/// `apart`.
+fn documents_across(nodes: &[Node], apart: std::ops::RangeInclusive<u16>) -> i64 {
+    let r = nodes[0].conn().cmd(&[
+        "FT.CREATE",
+        "docs",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "n",
+        "NUMERIC",
+        "SORTABLE",
+        "in",
+        "TAG",
+        "v",
+        "VECTOR",
+        "FLAT",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "1",
+        "DISTANCE_METRIC",
+        "L2",
+    ]);
+    assert!(r.is_ok(), "{r:?}");
+    let mut in_apart = 0;
+    for i in 0..60 {
+        let key = format!("d:{i}");
+        let slot = slot_of(&key);
+        let word = if apart.contains(&slot) {
+            in_apart += 1;
+            "apart"
+        } else {
+            "rest"
+        };
+        let owner = owner_in_view_of(&nodes[0], slot).unwrap();
+        let node = nodes.iter().find(|n| n.id() == owner).unwrap();
+        let r = node.conn().cmd_bytes(&[
+            b"HSET",
+            key.as_bytes(),
+            b"n",
+            i.to_string().as_bytes(),
+            b"in",
+            word.as_bytes(),
+            b"v",
+            &(i as f32).to_le_bytes(),
+        ]);
+        assert_eq!(r.int(), 3, "{r:?}");
+    }
+    assert!((1..60).contains(&in_apart), "{in_apart}");
+    in_apart
+}
+
+/// Every way a search is answered across a cluster, each with what it finds
+/// in the documents of [`documents_across`]: the query, and a check of its
+/// reply, which says what it finds amiss.
+type Asked = (
+    &'static str,
+    Vec<Vec<u8>>,
+    Box<dyn Fn(&mut Conn, &Resp) -> Result<(), String> + Send>,
+);
+
+fn searches_across(in_apart: i64) -> Vec<Asked> {
+    fn is(what: Vec<String>, want: Vec<String>) -> Result<(), String> {
+        if what == want {
+            Ok(())
+        } else {
+            Err(format!("{what:?}, not {want:?}"))
+        }
+    }
+    fn texts(items: &[Resp]) -> Vec<String> {
+        items.iter().map(Resp::text).collect()
+    }
+    fn keys(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|i| format!("d:{i}")).collect()
+    }
+    /// The one value of each row of an aggregation's reply.
+    fn values(rows: &[Resp]) -> Vec<String> {
+        rows.iter().map(|row| row.array()[1].text()).collect()
+    }
+    fn page(total: i64, range: std::ops::Range<usize>, r: &Resp) -> Result<(), String> {
+        let items = r.array();
+        is(vec![items[0].int().to_string()], vec![total.to_string()])?;
+        is(texts(&items[1..]), keys(range))
+    }
+    let words =
+        |line: &str| -> Vec<Vec<u8>> { line.split(' ').map(|w| w.as_bytes().to_vec()).collect() };
+    let mut knn = words("FT.SEARCH docs");
+    knn.push(b"*=>[KNN 25 @v $q]".to_vec());
+    knn.extend(words("PARAMS 2 q"));
+    knn.push(0f32.to_le_bytes().to_vec());
+    knn.extend(words("NOCONTENT LIMIT 0 60 DIALECT 2"));
+    vec![
+        (
+            "a whole page",
+            words("FT.SEARCH docs * SORTBY n ASC NOCONTENT LIMIT 0 100"),
+            Box::new(|_, r| page(60, 0..60, r)),
+        ),
+        (
+            "a page further on",
+            words("FT.SEARCH docs * SORTBY n ASC NOCONTENT LIMIT 20 15"),
+            Box::new(|_, r| page(60, 20..35, r)),
+        ),
+        (
+            "a count",
+            words("FT.SEARCH docs @in:{apart} LIMIT 0 0"),
+            Box::new(move |_, r| is(texts(r.array()), vec![in_apart.to_string()])),
+        ),
+        (
+            "an escaped star",
+            words(r"FT.SEARCH docs @in:{apar\*} LIMIT 0 0"),
+            Box::new(|_, r| is(texts(r.array()), vec!["0".into()])),
+        ),
+        (
+            "an escaped quote in a filter",
+            words(r#"FT.AGGREGATE docs * LOAD 1 @in FILTER @in=="no\"||\"1""#),
+            Box::new(|_, r| is(vec![r.array().len().to_string()], vec!["1".into()])),
+        ),
+        (
+            "quotes of either kind in a filter",
+            words(
+                r#"FT.AGGREGATE docs * LOAD 1 @in FILTER @in=='apart'||@in=="rest" GROUPBY 0 REDUCE COUNT 0 AS n"#,
+            ),
+            Box::new(|_, r| is(values(&r.array()[1..]), vec!["60".into()])),
+        ),
+        ("KNN", knn, Box::new(|_, r| page(25, 0..25, r))),
+        (
+            "an aggregation",
+            words("FT.AGGREGATE docs * GROUPBY 0 REDUCE SUM 1 @n AS s"),
+            Box::new(|_, r| is(values(&r.array()[1..]), vec!["1770".into()])),
+        ),
+        (
+            "a cursor",
+            words("FT.AGGREGATE docs * LOAD 1 @n SORTBY 2 @n ASC MAX 100 WITHCURSOR COUNT 7"),
+            Box::new(|c, r| {
+                let mut found = Vec::new();
+                let mut reply = r.clone();
+                loop {
+                    found.extend(values(&reply.array()[0].array()[1..]));
+                    let cursor = reply.array()[1].int().to_string();
+                    if cursor == "0" {
+                        break;
+                    }
+                    reply = c.cmd(&["FT.CURSOR", "READ", "docs", &cursor]);
+                    if let Some(e) = reply.err() {
+                        return Err(e.to_string());
+                    }
+                }
+                is(found, (0..60).map(|i| i.to_string()).collect())
+            }),
+        ),
+        (
+            "FT.TAGVALS",
+            words("FT.TAGVALS docs in"),
+            Box::new(|_, r| is(texts(r.array()), vec!["apart".into(), "rest".into()])),
+        ),
+        (
+            "FT.INFO",
+            words("FT.INFO docs"),
+            Box::new(|_, r| {
+                let items = r.array();
+                let at = items
+                    .iter()
+                    .position(|i| matches!(i, Resp::Bulk(b) if b == b"num_docs"))
+                    .unwrap();
+                is(vec![items[at + 1].int().to_string()], vec!["60".into()])
+            }),
+        ),
+    ]
+}
+
+/// Each of [`searches_across`] sent to `node` at once, on a connection of
+/// its own; joined, what each found amiss, if anything.
+fn ask_everything(node: &Node, in_apart: i64) -> Vec<std::thread::JoinHandle<Result<(), String>>> {
+    searches_across(in_apart)
+        .into_iter()
+        .map(|(what, cmd, check)| {
+            let port = node.port;
+            std::thread::spawn(move || {
+                let mut c = Conn::connect(port);
+                c.stream
+                    .set_read_timeout(Some(Duration::from_secs(60)))
+                    .unwrap();
+                let parts: Vec<&[u8]> = cmd.iter().map(Vec::as_slice).collect();
+                let reply = c.cmd_bytes(&parts);
+                match reply.err() {
+                    Some(e) => Err(e.to_string()),
+                    None => check(&mut c, &reply),
+                }
+                .map_err(|e| format!("{what}, asked of {port}: {e}"))
+            })
+        })
+        .collect()
+}
+
+fn amiss(asked: Vec<std::thread::JoinHandle<Result<(), String>>>) -> Vec<String> {
+    asked
+        .into_iter()
+        .filter_map(|t| t.join().unwrap().err())
+        .collect()
+}
+
+/// Import slots 0-2999 into `d` from their owner, and wait until `d` says it
+/// has them.
+fn import_low_slots(d: &Node) {
+    let mut c = d.conn();
+    let id = c
+        .cmd(&["CLUSTER", "MIGRATION", "IMPORT", "0", "2999"])
+        .text();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = c.cmd(&["CLUSTER", "MIGRATION", "STATUS", "ID", &id]);
+        if task_field(&status.array()[0], "state").text() == "completed" {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{status:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// How often `command` has been called on `node`.
+fn calls_of(node: &Node, command: &str) -> u64 {
+    let stats = node.conn().cmd(&["INFO", "commandstats"]).text();
+    stats
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("cmdstat_{command}:calls=")))
+        .and_then(|l| l.split(',').next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// While slots change hands both nodes can take themselves for the owner:
+/// the new one from when it takes them, the old one until it hears. A search
+/// then, coordinated by either of them or by another, counts each document
+/// once, in its totals, pages, aggregations and cursors. The new owner's
+/// answer and its claim are held back here
+/// (`KIVIDB_TEST_TAKEOVER_LOST_MS`), and the searches sent as soon as it has
+/// the slots.
+#[test]
+fn a_search_while_two_nodes_answer_for_a_slot_counts_each_document_once() {
+    searches_while_two_nodes_answer("tokio");
+}
+
+/// The same on the io_uring I/O model.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_search_while_two_nodes_answer_for_a_slot_counts_each_document_once_on_io_uring() {
+    searches_while_two_nodes_answer("uring");
+}
+
+fn searches_while_two_nodes_answer(io: &str) {
+    // Coordinated by the old owner, the new one, and the third. On a machine so
+    // busy that the old owner had heard by the time it was looked at, again.
+    let mut coordinator = 0;
+    let mut heard_too_soon = 0;
+    while coordinator < 3 {
+        let (nodes, _) = form_cluster_of(vec![
+            Node::start(&["--io-model", io]),
+            Node::start_with_env(
+                &["--io-model", io],
+                &[("KIVIDB_TEST_TAKEOVER_LOST_MS", "1500")],
+            ),
+            Node::start(&["--io-model", io]),
+        ]);
+        let in_apart = documents_across(&nodes, 0..=2999);
+        import_low_slots(&nodes[1]);
+        let asked = ask_everything(&nodes[coordinator], in_apart);
+        // They wait for as long as both nodes say the slots are theirs.
+        std::thread::sleep(Duration::from_millis(200));
+        let answered = asked.iter().filter(|t| t.is_finished()).count();
+        let both = nodes[..2]
+            .iter()
+            .all(|owner| owner_in_view_of(owner, 0) == Some(owner.id()));
+        if both {
+            assert_eq!(answered, 0, "node {coordinator}: answered meanwhile");
+        } else {
+            heard_too_soon += 1;
+            assert!(heard_too_soon < 10, "never seen with two owners");
+        }
+        assert_eq!(
+            amiss(asked),
+            Vec::<String>::new(),
+            "node {coordinator}, meanwhile"
+        );
+        assert_eq!(
+            amiss(ask_everything(&nodes[coordinator], in_apart)),
+            Vec::<String>::new(),
+            "node {coordinator}, afterwards"
+        );
+        coordinator += usize::from(both);
+    }
+}
+
+/// The same asked of a replica of the old owner, and of one of the new: each
+/// answers for its master's slots as its own view of them has it.
+#[test]
+fn a_replica_coordinates_a_search_while_slots_change_hands() {
+    for of in 0..2 {
+        let (nodes, _) = form_cluster_of(vec![
+            Node::start(&[]),
+            Node::start_with_env(&[], &[("KIVIDB_TEST_TAKEOVER_LOST_MS", "700")]),
+            Node::start(&[]),
+        ]);
+        let replica = add_replica(&nodes, &nodes[of]);
+        {
+            let all: Vec<&Node> = nodes.iter().chain(std::iter::once(&replica)).collect();
+            wait_cluster_ok(&all, 4);
+        }
+        let in_apart = documents_across(&nodes, 0..=2999);
+        assert_eq!(nodes[of].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+        import_low_slots(&nodes[1]);
+        for when in ["meanwhile", "afterwards"] {
+            assert_eq!(
+                amiss(ask_everything(&replica, in_apart)),
+                Vec::<String>::new(),
+                "of node {of}, {when}"
+            );
+        }
+    }
+}
+
+/// The holds (`failpoint.<name>.<n>`) there are in the directory of `node`.
+fn holds_of(node: &Node, name: &str) -> Vec<PathBuf> {
+    let prefix = format!("failpoint.{name}.");
+    std::fs::read_dir(&node.dir)
+        .unwrap()
+        .filter_map(|f| f.ok().map(|f| f.path()))
+        .filter(|f| f.to_string_lossy().contains(&prefix))
+        .collect()
+}
+
+/// The parts of a search are read one after another: the other masters' first,
+/// then that of the node it was sent to. Slots that change hands in between
+/// are answered for by neither node, if that is their old owner, or by both, if
+/// it is the new. The search finds their documents all the same, once. Held
+/// here between the two (the failpoint `search-part-begins`) while the slots
+/// change hands.
+#[test]
+fn a_search_during_which_a_slot_changes_hands_finds_its_documents() {
+    const HELD: &str = "search-part-begins";
+    for coordinator in 0..2 {
+        // A search held on a thread of its runtime holds none of the others.
+        let start = |held: bool| {
+            let hold = [("KIVIDB_TEST_FAILPOINTS", HELD)];
+            Node::start_with_env(&["--threads", "12"], if held { &hold } else { &[] })
+        };
+        let (nodes, _) = form_cluster_of(vec![
+            start(coordinator == 0),
+            start(coordinator == 1),
+            start(false),
+        ]);
+        let in_apart = documents_across(&nodes, 0..=2999);
+        let asks = &nodes[coordinator];
+        let asked = ask_everything(asks, in_apart);
+        let all = asked.len();
+        wait_until(
+            "every search to have the other parts",
+            Duration::from_secs(30),
+            || holds_of(asks, HELD).len() == all,
+        );
+        let new = nodes[1].id();
+        let r = nodes[1]
+            .conn()
+            .cmd(&["CLUSTER", "MIGRATION", "IMPORT", "0", "2999"]);
+        assert!(r.err().is_none(), "{r:?}");
+        for node in &nodes[..2] {
+            wait_until("the slots to move", Duration::from_secs(30), || {
+                owner_in_view_of(node, 0).as_deref() == Some(new.as_str())
+            });
+        }
+        // Let go on, each time one reaches it.
+        wait_until("the searches to end", Duration::from_secs(60), || {
+            for hold in holds_of(asks, HELD) {
+                let _ = std::fs::remove_file(hold);
+            }
+            asked.iter().all(|t| t.is_finished())
+        });
+        assert_eq!(
+            amiss(asked),
+            Vec::<String>::new(),
+            "asked of node {coordinator}"
+        );
+    }
+}
+
+/// A master hands its slots to its replica while it reads its own part of a
+/// search it coordinates: between the claim of them and its following the new
+/// owner, it serves none. It is held (`slots-claimed`) between the two while
+/// that part is read, and the search finds every document all the same, or
+/// says that it cannot.
+#[test]
+fn a_search_during_a_handover_to_a_replica_finds_every_document() {
+    const BEGINS: &str = "search-part-begins";
+    const READ: &str = "search-part-read";
+    const CLAIMED: &str = "slots-claimed";
+    let points = [BEGINS, READ, CLAIMED].join(",");
+    let mut first = vec![Node::start_with_env(
+        &["--threads", "8"],
+        &[("KIVIDB_TEST_FAILPOINTS", &points)],
+    )];
+    first.extend((0..2).map(|_| Node::start(&[])));
+    let (mut nodes, _) = form_cluster_of(first);
+    let replica = add_replica(&nodes, &nodes[0]);
+    nodes.push(replica);
+    wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), 4);
+    documents_across(&nodes, 0..=2999);
+    assert_eq!(nodes[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+
+    let mut c = nodes[0].conn();
+    send_search(&mut c);
+    let begins = wait_hold(&nodes[0], BEGINS, 1);
+    let r = nodes[3].conn().cmd(&["CLUSTER", "FAILOVER"]);
+    assert!(r.is_ok(), "{r:?}");
+    let claimed = wait_hold(&nodes[0], CLAIMED, 1);
+    std::fs::remove_file(begins).unwrap();
+    let read = wait_hold(&nodes[0], READ, 1);
+    std::fs::remove_file(claimed).unwrap();
+    wait_until("it to follow", Duration::from_secs(20), || {
+        !nodes[0].is_master()
+    });
+    std::fs::remove_file(read).unwrap();
+    // Run again, and not held then.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let reply = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                for name in [BEGINS, READ, CLAIMED] {
+                    for hold in holds_of(&nodes[0], name) {
+                        let _ = std::fs::remove_file(hold);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let reply = c.read();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        reply.unwrap()
+    });
+    match reply {
+        Resp::Array(found) => assert_eq!(found[0].int(), 60),
+        Resp::Error(why) => assert!(why.starts_with("CLUSTERDOWN"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A search sent on `c`, its reply not read yet.
+fn send_search(c: &mut Conn) {
+    c.stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    c.stream
+        .write_all(
+            b"*6\r\n$9\r\nFT.SEARCH\r\n$4\r\ndocs\r\n$1\r\n*\r\n$5\r\nLIMIT\r\n$1\r\n0\r\n$1\r\n0\r\n",
+        )
+        .unwrap();
+}
+
+/// A search is run again for a slot that moved while its parts were read, and
+/// twice at most, however many move; and after one that took all of that, the
+/// next is not run again at once. A slot about to be imported has not moved.
+#[test]
+fn a_search_is_run_again_twice_at_most_and_only_for_slots_that_moved() {
+    const HELD: &str = "search-part-begins";
+    let (nodes, _) = form_cluster_of(vec![
+        Node::start(&[]),
+        Node::start_with_env(&["--threads", "8"], &[("KIVIDB_TEST_FAILPOINTS", HELD)]),
+        Node::start(&[]),
+    ]);
+    documents_across(&nodes, 0..=2999);
+    // Slots of node 0 without a document.
+    let used: Vec<u16> = (0..60).map(|i| slot_of(&format!("d:{i}"))).collect();
+    let mut free = (0..5000u16)
+        .filter(|s| !used.contains(s))
+        .map(|s| s.to_string());
+    let ids = [nodes[0].id(), nodes[1].id()];
+    let mut c = nodes[1].conn();
+    let mut hold = 0;
+    let mut held = |then: &dyn Fn()| {
+        hold += 1;
+        let file = wait_hold(&nodes[1], HELD, hold);
+        then();
+        std::fs::remove_file(file).unwrap();
+        hold
+    };
+    let answered = |c: &mut Conn, holds: u32| {
+        assert_eq!(c.read().unwrap().array()[0].int(), 60);
+        let next = nodes[1].dir.join(format!("failpoint.{HELD}.{}", holds + 1));
+        assert!(!next.exists(), "run again after {holds} holds");
+    };
+
+    // About to be imported.
+    let slot = free.next().unwrap();
+    send_search(&mut c);
+    let holds = held(&|| {
+        let r = nodes[1]
+            .conn()
+            .cmd(&["CLUSTER", "SETSLOT", &slot, "IMPORTING", &ids[0]]);
+        assert!(r.is_ok(), "{r:?}");
+    });
+    answered(&mut c, holds);
+
+    // Moved here, each time the others' parts have been read.
+    let move_one = |slot: &str| {
+        for node in [&nodes[1], &nodes[0]] {
+            let r = node
+                .conn()
+                .cmd(&["CLUSTER", "SETSLOT", slot, "NODE", &ids[1]]);
+            assert!(r.is_ok(), "{r:?}");
+        }
+    };
+    send_search(&mut c);
+    let mut holds = 0;
+    for _ in 0..3 {
+        let slot = free.next().unwrap();
+        holds = held(&|| {
+            move_one(&slot);
+            std::thread::sleep(Duration::from_millis(300));
+        });
+    }
+    answered(&mut c, holds);
+
+    let slot = free.next().unwrap();
+    send_search(&mut c);
+    let holds = held(&|| move_one(&slot));
+    answered(&mut c, holds);
+}
+
+/// A replica that coordinates, whose master gives a slot away and has it
+/// back while the replica's own part is read, runs the search again: the
+/// slot's keys were gone for a moment.
+#[test]
+fn a_replica_runs_a_search_again_whose_slot_left_and_came_back() {
+    const HELD: &str = "search-part-begins";
+    let (nodes, ranges) = form_cluster_of(vec![Node::start(&[]), Node::start(&[])]);
+    let replica = add_replica_with(
+        &nodes,
+        &nodes[1],
+        &["--threads", "8"],
+        &[("KIVIDB_TEST_FAILPOINTS", HELD)],
+    );
+    {
+        let all: Vec<&Node> = nodes.iter().chain(std::iter::once(&replica)).collect();
+        wait_cluster_ok(&all, 3);
+    }
+    documents_across(&nodes, 0..=2999);
+    assert_eq!(nodes[1].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    let used: Vec<u16> = (0..60).map(|i| slot_of(&format!("d:{i}"))).collect();
+    let slot = (ranges[1].0..=ranges[1].1)
+        .find(|s| !used.contains(s))
+        .unwrap();
+
+    let mut c = replica.conn();
+    send_search(&mut c);
+    let first = wait_hold(&replica, HELD, 1);
+    for owner in [nodes[0].id(), nodes[1].id()] {
+        for node in &nodes {
+            let r = node
+                .conn()
+                .cmd(&["CLUSTER", "SETSLOT", &slot.to_string(), "NODE", &owner]);
+            assert!(r.is_ok(), "{r:?}");
+        }
+        wait_until("the replica to hear", Duration::from_secs(20), || {
+            owner_in_view_of(&replica, slot).as_deref() == Some(owner.as_str())
+        });
+    }
+    std::fs::remove_file(first).unwrap();
+    std::fs::remove_file(wait_hold(&replica, HELD, 2)).unwrap();
+    assert_eq!(c.read().unwrap().array()[0].int(), 60);
+}
+
+/// 20 searches asked of `node`, each of which finds `want` documents, and
+/// reaches each of `others` once: none is run again. How long they took.
+fn asked_once_each(node: &Node, others: &[&Node], want: i64) -> Duration {
+    let before: Vec<u64> = others.iter().map(|n| calls_of(n, "ft.search")).collect();
+    let mut c = node.conn();
+    let from = Instant::now();
+    for _ in 0..20 {
+        let r = c.cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"]);
+        assert_eq!(r.array()[0].int(), want, "{r:?}");
+    }
+    let took = from.elapsed();
+    for (other, before) in others.iter().zip(before) {
+        assert_eq!(calls_of(other, "ft.search") - before, 20);
+    }
+    took
+}
+
+/// A slot map the masters do not agree on, with no slot on the move, holds no
+/// search up: each is run once, and takes no longer than with a map they do
+/// agree on. An owner that gave slots up while the others still name it.
+#[test]
+fn slots_their_owner_gave_up_hold_no_search_up() {
+    let (nodes, _) = form_cluster(3);
+    let in_apart = documents_across(&nodes, 0..=2999);
+    let others = [&nodes[0], &nodes[2]];
+    let clean = asked_once_each(&nodes[1], &others, 60);
+
+    let r = nodes[0]
+        .conn()
+        .cmd(&["CLUSTER", "DELSLOTSRANGE", "0", "2999"]);
+    assert!(r.is_ok(), "{r:?}");
+    let took = asked_once_each(&nodes[1], &others, 60 - in_apart);
+    assert!(took < clean + Duration::from_secs(1), "{took:?}, {clean:?}");
+    // Nor are the tags of a slot's documents there by a node that does not
+    // serve it.
+    let tags = nodes[1].conn().cmd(&["FT.TAGVALS", "docs", "in"]);
+    let tags: Vec<String> = tags.array().iter().map(Resp::text).collect();
+    assert_eq!(tags, ["rest"]);
+
+    let r = nodes[0]
+        .conn()
+        .cmd(&["CLUSTER", "DELSLOTSRANGE", "3000", "5460"]);
+    assert!(r.is_ok(), "{r:?}");
+    let left = (0..60)
+        .filter(|i| slot_of(&format!("d:{i}")) > 5460)
+        .count() as i64;
+    let took = asked_once_each(&nodes[1], &others, left);
+    assert!(took < clean + Duration::from_secs(1), "{took:?}, {clean:?}");
+}
+
+/// The same with a master started afresh on another's address, both ids
+/// known until the old one is forgotten: it is asked once, and holds no
+/// search up.
+#[test]
+fn a_master_started_afresh_on_an_address_holds_no_search_up() {
+    let (mut nodes, ranges) = form_cluster(3);
+    documents_across(&nodes, 0..=2999);
+    let old = nodes[2].id();
+    nodes[2].kill();
+    for file in std::fs::read_dir(&nodes[2].dir).unwrap() {
+        let path = file.unwrap().path();
+        if path.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    nodes[2].spawn();
+    assert_ne!(nodes[2].id(), old);
+    let (start, end) = ranges[2];
+    let r = nodes[2].conn().cmd(&[
+        "CLUSTER",
+        "ADDSLOTSRANGE",
+        &start.to_string(),
+        &end.to_string(),
+    ]);
+    assert!(r.is_ok(), "{r:?}");
+    let r = nodes[2]
+        .conn()
+        .cmd(&["CLUSTER", "MEET", "127.0.0.1", &nodes[0].port.to_string()]);
+    assert!(r.is_ok(), "{r:?}");
+    let new = nodes[2].id();
+    let knows = |node: &Node, id: &str| {
+        let rows = node.conn().cmd(&["CLUSTER", "NODES"]).text();
+        rows.lines()
+            .any(|l| l.starts_with(id) && l.contains("master") && !l.contains("handshake"))
+    };
+    for node in &nodes[..2] {
+        wait_until("both ids to be known", Duration::from_secs(20), || {
+            knows(node, &new) && knows(node, &old)
+        });
+    }
+    let left = (0..60)
+        .filter(|i| slot_of(&format!("d:{i}")) < start)
+        .count() as i64;
+    // The first gives it the index.
+    let r = nodes[0]
+        .conn()
+        .cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"]);
+    assert_eq!(r.array()[0].int(), left, "{r:?}");
+    let took = asked_once_each(&nodes[0], &[&nodes[1], &nodes[2]], left);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(knows(&nodes[0], &old), "{old} is forgotten already");
+}
+
+/// A search that waits for slots on the move is not a blocked client:
+/// `CLIENT UNBLOCK` does not find it, a change of its node's role does not
+/// end it, and once its client has gone it is not run again.
+#[test]
+fn a_search_that_waits_for_slots_is_not_a_blocked_client() {
+    for io in io_models() {
+        let (mut nodes, _) = form_cluster_of(vec![
+            Node::start(&["--io-model", io]),
+            Node::start_with_env(
+                &["--io-model", io],
+                &[("KIVIDB_TEST_TAKEOVER_LOST_MS", "2000")],
+            ),
+            Node::start(&["--io-model", io]),
+        ]);
+        // A master without slots, which can become a replica.
+        let empty = Node::start(&["--io-model", io]);
+        let r = nodes[0]
+            .conn()
+            .cmd(&["CLUSTER", "MEET", "127.0.0.1", &empty.port.to_string()]);
+        assert!(r.is_ok(), "{r:?}");
+        nodes.push(empty);
+        wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), 4);
+        documents_across(&nodes[..3], 0..=2999);
+        import_low_slots(&nodes[1]);
+
+        let (mut stays, mut goes) = (nodes[3].conn(), nodes[3].conn());
+        let id = stays.cmd(&["CLIENT", "ID"]).int().to_string();
+        send_search(&mut stays);
+        send_search(&mut goes);
+        std::thread::sleep(Duration::from_millis(200));
+        let mut c = nodes[3].conn();
+        assert_eq!(c.cmd(&["CLIENT", "UNBLOCK", &id]).int(), 0, "{io}");
+        let blocked = c.cmd(&["INFO", "clients"]).text();
+        assert!(blocked.contains("blocked_clients:0\r\n"), "{io}: {blocked}");
+        let asked = calls_of(&nodes[2], "ft.search");
+        drop(goes);
+        let r = c.cmd(&["CLUSTER", "REPLICATE", &nodes[2].id()]);
+        assert!(r.is_ok(), "{io}: {r:?}");
+        // They were waiting all along.
+        assert_eq!(owner_in_view_of(&nodes[0], 0), Some(nodes[0].id()));
+
+        // Answered; or, as the new replica loads its master's dataset at that
+        // moment, told so, on a connection that stays.
+        let reply = stays.read().unwrap();
+        match reply.err() {
+            Some(e) => assert!(
+                ["LOADING", "CLUSTERDOWN", "No such index", "docs"]
+                    .iter()
+                    .any(|w| e.contains(w)),
+                "{io}: {e}"
+            ),
+            None => assert_eq!(reply.array()[0].int(), 60, "{io}"),
+        }
+        assert!(calls_of(&nodes[2], "ft.search") <= asked + 1, "{io}");
+        wait_until("the replica to answer", Duration::from_secs(30), || {
+            let r = stays.cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"]);
+            r.err().is_none() && r.array()[0].int() == 60
+        });
+    }
+}
+
+/// A master whose ACL refuses the question what it serves to the user the
+/// nodes log in as is searched all the same, and asked once a connection.
+#[test]
+fn a_master_that_may_not_say_what_it_serves_is_searched() {
+    let (nodes, _) = form_cluster(3);
+    documents_across(&nodes, 0..=2999);
+    for node in &nodes {
+        let mut c = node.conn();
+        for cmd in [
+            &[
+                "ACL", "SETUSER", "limited", "on", ">pw", "~*", "&*", "+@all", "-cluster",
+            ][..],
+            &["CONFIG", "SET", "masteruser", "limited"],
+            &["CONFIG", "SET", "masterauth", "pw"],
+        ] {
+            let r = c.cmd(cmd);
+            assert!(r.is_ok(), "{r:?}");
+        }
+    }
+    asked_once_each(&nodes[0], &[&nodes[1], &nodes[2]], 60);
+    for node in &nodes[1..] {
+        let errors = node.conn().cmd(&["INFO", "errorstats"]).text();
+        let refused: u32 = errors
+            .lines()
+            .find_map(|l| l.strip_prefix("errorstat_NOPERM:count="))
+            .map_or(0, |n| n.trim().parse().unwrap());
+        // Ahead of the first search, and behind it.
+        assert_eq!(refused, 2, "{errors}");
+    }
+}
+
+/// Searches through a failover, asked of every node there is: one that is
+/// answered finds every document once. A manual one, and one of a master
+/// that died.
+#[test]
+fn searches_through_a_failover_count_each_document_once() {
+    let (mut nodes, _) = form_cluster(3);
+    let replica = add_replica(&nodes, &nodes[0]);
+    nodes.push(replica);
+    wait_cluster_ok(&nodes.iter().collect::<Vec<_>>(), 4);
+    documents_across(&nodes, 0..=2999);
+    assert_eq!(nodes[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ports: Vec<u16> = nodes.iter().map(|n| n.port).collect();
+    // One at a time, of each node in turn.
+    let searcher = {
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut conns: Vec<Option<Conn>> = ports.iter().map(|_| None).collect();
+            let (mut whole, mut not) = (vec![0u32; ports.len()], Vec::new());
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for (i, port) in ports.iter().enumerate() {
+                    if conns[i].is_none() {
+                        conns[i] = Conn::try_connect(*port);
+                    }
+                    let Some(c) = conns[i].as_mut() else {
+                        continue;
+                    };
+                    match c.try_cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"]) {
+                        Ok(Resp::Array(r)) if r[0] == Resp::Int(60) => whole[i] += 1,
+                        // Not from every master: told so.
+                        Ok(Resp::Error(_)) => {}
+                        Ok(r) => not.push(format!("{port}: {r:?}")),
+                        Err(_) => conns[i] = None,
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (whole, not)
+        })
+    };
+    let r = nodes[3].conn().cmd(&["CLUSTER", "FAILOVER"]);
+    assert!(r.is_ok(), "{r:?}");
+    wait_until("the replica to take over", Duration::from_secs(20), || {
+        nodes[3].is_master() && !nodes[0].is_master()
+    });
+    std::thread::sleep(Duration::from_secs(4));
+    wait_until("the old master to sync", Duration::from_secs(20), || {
+        nodes[0].repl_info("master_link_status").as_deref() == Some("up")
+    });
+    assert_eq!(nodes[3].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    nodes[3].kill();
+    wait_until("the old master back", Duration::from_secs(40), || {
+        nodes[0].is_master()
+    });
+    wait_until("a search to be answered", Duration::from_secs(20), || {
+        let r = nodes[1]
+            .conn()
+            .cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"]);
+        r.err().is_none()
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (whole, not) = searcher.join().unwrap();
+    assert_eq!(not, Vec::<String>::new());
+    assert!(whole.iter().all(|n| *n > 20), "{whole:?}");
+}
+
+/// How long the clients of [`searches_beside`] may take for all they send,
+/// and the most any one command may: less than a node waits for another.
+const ALL_WITHIN: Duration = Duration::from_secs(60);
+const ONE_WITHIN: Duration = Duration::from_secs(5);
+
+/// Three masters on `io` with `threads` threads each. On every one of them at
+/// once, `clients` clients that search, a hundred times each; and, if `beside`,
+/// others that run transactions, writes of several keys and, in a build with
+/// Lua, scripts, for as long. Every search is answered, with every document,
+/// and nothing waits for long.
+fn searches_beside(io: &str, threads: &str, clients: usize, beside: bool) {
+    let (nodes, _) = form_cluster_of(
+        (0..3)
+            .map(|_| Node::start(&["--io-model", io, "--threads", threads]))
+            .collect(),
+    );
+    documents_across(&nodes, 0..=2999);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let from = Instant::now();
+    let run = |port: u16, n: usize, cmds: Vec<Vec<String>>| {
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut c = Conn::connect(port);
+            c.stream.set_read_timeout(Some(ALL_WITHIN)).unwrap();
+            let (mut longest, mut ran) = (Duration::ZERO, 0);
+            while ran < n && !(n == usize::MAX && stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                for cmd in &cmds {
+                    let parts: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                    let from = Instant::now();
+                    let r = c.cmd(&parts);
+                    longest = longest.max(from.elapsed());
+                    if let Some(e) = r.err() {
+                        return Err(format!("{port}: {cmd:?}: {e} after {:?}", from.elapsed()));
+                    }
+                    if cmd[0] == "FT.SEARCH" && r.array()[0] != Resp::Int(60) {
+                        return Err(format!("{port}: {r:?}"));
+                    }
+                }
+                ran += 1;
+            }
+            Ok((longest, ran))
+        })
+    };
+    let words = |line: &str| -> Vec<String> { line.split(' ').map(String::from).collect() };
+    let (mut searchers, mut others) = (Vec::new(), Vec::new());
+    for (i, node) in nodes.iter().enumerate() {
+        for _ in 0..clients {
+            let search = vec![words("FT.SEARCH docs * SORTBY n LIMIT 0 5 NOCONTENT")];
+            searchers.push(run(node.port, 100, search));
+        }
+        if !beside {
+            continue;
+        }
+        let start = i as u16 * 5461;
+        let tag = key_in(start..=start + 5000, "t");
+        let (a, b) = (format!("{{{tag}}}a"), format!("{{{tag}}}b"));
+        for _ in 0..2 {
+            let exec = vec![
+                words("MULTI"),
+                words(&format!("SET {a} 1")),
+                words(&format!("SET {b} 1")),
+                words("EXEC"),
+                words(&format!("MSET {a} 1 {b} 2")),
+                words(&format!("DEL {a} {b}")),
+            ];
+            others.push(run(node.port, usize::MAX, exec));
+        }
+        if cfg!(feature = "lua") {
+            let mut script = words("EVAL");
+            script.push("return redis.call('SET', KEYS[1], 1)".into());
+            script.extend(["1".to_string(), a.clone()]);
+            others.push(run(node.port, usize::MAX, vec![script]));
+        }
+    }
+    let mut failed = Vec::new();
+    let mut slowest = Duration::ZERO;
+    for t in searchers {
+        match t.join().unwrap() {
+            Ok((longest, _)) => slowest = slowest.max(longest),
+            Err(e) => failed.push(e),
+        }
+    }
+    let took = from.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for t in others {
+        match t.join().unwrap() {
+            Ok((longest, ran)) => {
+                slowest = slowest.max(longest);
+                assert!(ran > 0);
+            }
+            Err(e) => failed.push(e),
+        }
+    }
+    let how = format!("{io}, {threads} threads, {clients} clients, beside others: {beside}");
+    assert_eq!(failed, Vec::<String>::new(), "{how}");
+    assert!(slowest < ONE_WITHIN, "{how}: one took {slowest:?}");
+    assert!(took < ALL_WITHIN, "{how}: {took:?}");
+}
+
+/// Masters that search the cluster at once do not wait for each other: the
+/// thread that serves a client is not what waits for the other masters.
+#[test]
+fn masters_that_search_at_once_do_not_wait_for_each_other() {
+    for (threads, clients) in [("1", 2), ("2", 4), ("8", 12)] {
+        searches_beside("tokio", threads, clients, false);
+    }
+}
+
+/// Nor with transactions, writes of several keys and scripts on each, which
+/// have the server to themselves: a search waits holding none of the gates.
+#[test]
+fn masters_that_search_beside_transactions_do_not_wait_for_each_other() {
+    for (threads, clients) in [("1", 1), ("2", 2), ("8", 8)] {
+        searches_beside("tokio", threads, clients, true);
+    }
+}
+
+/// The same on io_uring, where a connection belongs to one thread: with one
+/// thread, the one that serves the client is the one the others ask.
+#[cfg(target_os = "linux")]
+#[test]
+fn masters_that_search_at_once_do_not_wait_for_each_other_on_io_uring() {
+    for (threads, clients) in [("1", 2), ("2", 4), ("8", 12)] {
+        searches_beside("uring", threads, clients, false);
+    }
+    for (threads, clients) in [("1", 1), ("2", 2), ("8", 8)] {
+        searches_beside("uring", threads, clients, true);
+    }
+}
+
+/// Definitions made on every master at once, each sent on to the others: the
+/// same.
+#[test]
+fn masters_that_define_indexes_at_once_do_not_wait_for_each_other() {
+    for io in io_models() {
+        let (nodes, _) = form_cluster_of(
+            (0..3)
+                .map(|_| Node::start(&["--io-model", io, "--threads", "1"]))
+                .collect(),
+        );
+        let makers: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(n, node)| {
+                let port = node.port;
+                std::thread::spawn(move || {
+                    let mut c = Conn::connect(port);
+                    c.stream.set_read_timeout(Some(ALL_WITHIN)).unwrap();
+                    let mut longest = Duration::ZERO;
+                    for i in 0..20 {
+                        let name = format!("i{n}-{i}");
+                        let from = Instant::now();
+                        let r = c.cmd(&["FT.CREATE", &name, "SCHEMA", "f", "TEXT"]);
+                        assert!(r.is_ok(), "{r:?}");
+                        longest = longest.max(from.elapsed());
+                    }
+                    longest
+                })
+            })
+            .collect();
+        for t in makers {
+            let longest = t.join().unwrap();
+            assert!(longest < Duration::from_secs(4), "{io}: {longest:?}");
+        }
+        for node in &nodes {
+            let list = node.conn().cmd(&["FT._LIST"]);
+            assert_eq!(list.array().len(), 60, "{io}");
+        }
+    }
+}
+
+/// A search finds what its client was told is written before it was sent:
+/// on the node it is sent to, and on another.
+#[test]
+fn a_search_finds_what_was_written_before_it() {
+    for io in io_models() {
+        let (nodes, ranges) =
+            form_cluster_of((0..3).map(|_| Node::start(&["--io-model", io])).collect());
+        documents_across(&nodes, 0..=2999);
+        let keys: Vec<String> = ranges.iter().map(|r| key_in(r.0..=r.1, "d:own")).collect();
+        let mut on: Vec<Conn> = nodes.iter().map(Node::conn).collect();
+        for i in 1000..1150 {
+            let at = i % 3;
+            let value = i.to_string();
+            assert!(
+                on[at]
+                    .cmd(&["HSET", &keys[at], "n", &value])
+                    .err()
+                    .is_none()
+            );
+            let query = format!("@n:[{value} {value}]");
+            for (n, c) in on.iter_mut().enumerate() {
+                let r = c.cmd(&["FT.SEARCH", "docs", &query, "NOCONTENT"]);
+                assert_eq!(
+                    r.array().len(),
+                    2,
+                    "{io}: written on {at}, asked of {n}: {r:?}"
+                );
+                assert_eq!(r.array()[1].text(), keys[at], "{io}");
+            }
+        }
+    }
+}
+
+/// Inside a transaction or a script a search is answered by its node alone,
+/// from its own documents, and waits for no other: also with every master in
+/// one at once.
+#[test]
+fn a_search_in_a_transaction_asks_no_other_master() {
+    for io in io_models() {
+        let (nodes, _) = form_cluster_of(
+            (0..3)
+                .map(|_| Node::start(&["--io-model", io, "--threads", "1"]))
+                .collect(),
+        );
+        documents_across(&nodes, 0..=2999);
+        let clients: Vec<_> = nodes
+            .iter()
+            .map(|n| {
+                let port = n.port;
+                std::thread::spawn(move || {
+                    let mut c = Conn::connect(port);
+                    let mut found = Vec::new();
+                    for _ in 0..50 {
+                        assert!(c.cmd(&["MULTI"]).is_ok());
+                        c.cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"]);
+                        let r = c.cmd(&["EXEC"]);
+                        found.push(r.array()[0].array()[0].int());
+                        if cfg!(feature = "lua") {
+                            let script = "return redis.call('FT.SEARCH', 'docs', '*')[1]";
+                            found.push(c.cmd(&["EVAL", script, "0"]).int());
+                        }
+                    }
+                    found.dedup();
+                    found
+                })
+            })
+            .collect();
+        let mut sum = 0;
+        for t in clients {
+            let found = t.join().unwrap();
+            assert_eq!(found.len(), 1, "{io}: {found:?}");
+            sum += found[0];
+        }
+        assert_eq!(sum, 60, "{io}");
+    }
+}
+
+/// `node` stopped where it stands until this is dropped: its connections stay
+/// open, and nothing on them is answered.
+#[cfg(unix)]
+struct Stopped(libc::pid_t);
+
+#[cfg(unix)]
+impl Stopped {
+    fn stop(node: &Node) -> Self {
+        let pid = node.child.as_ref().unwrap().id() as libc::pid_t;
+        // SAFETY: a signal to our own child, which has not been reaped.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        // The signal is taken by a thread of its own choice, when that thread
+        // next runs: until then the others go on.
+        #[cfg(target_os = "linux")]
+        wait_until("the node to stop", Duration::from_secs(10), || {
+            let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+            tasks.flatten().all(|task| {
+                let stat = std::fs::read_to_string(task.path().join("stat"));
+                stat.is_ok_and(|stat| stat.rsplit(") ").next().unwrap().starts_with('T'))
+            })
+        });
+        Self(pid)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+/// A master that does not answer: a search waits in the queue for it for as
+/// long as its `TIMEOUT`, is told so then, and holds nothing up meanwhile; one
+/// whose client was killed gives its place up; and once the master answers
+/// again, so do the searches.
+#[cfg(unix)]
+#[test]
+fn searches_wait_in_a_queue_for_a_master_that_does_not_answer() {
+    for io in io_models() {
+        let start = || {
+            Node::start(&[
+                "--io-model",
+                io,
+                "--threads",
+                "2",
+                "--cluster-node-timeout",
+                "60000",
+            ])
+        };
+        let (nodes, _) = form_cluster_of(vec![start(), start(), start()]);
+        documents_across(&nodes, 0..=2999);
+        let answered = |node: &Node| {
+            let r = node
+                .conn()
+                .cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"]);
+            assert_eq!(r.array()[0].int(), 60, "{io}: {r:?}");
+        };
+        answered(&nodes[0]);
+        // A client that waits is not an idle one.
+        let r = nodes[0].conn().cmd(&["CONFIG", "SET", "timeout", "1"]);
+        assert!(r.is_ok(), "{r:?}");
+        let stopped = Stopped::stop(&nodes[2]);
+        // As many as a node is asked by at once, and then some.
+        let mut asking: Vec<Conn> = (0..16).map(|_| nodes[0].conn()).collect();
+        asking.iter_mut().for_each(send_search);
+        wait_until("the searches to begin", Duration::from_secs(10), || {
+            let list = nodes[0].conn().cmd(&["CLIENT", "LIST"]).text();
+            list.lines()
+                .filter(|l| l.contains(" cmd=ft.search "))
+                .count()
+                == 16
+        });
+        // Until one is told that its turn did not come: the master is asked by
+        // as many as may ask it.
+        let search = [
+            "FT.SEARCH",
+            "docs",
+            "*",
+            "LIMIT",
+            "0",
+            "0",
+            "TIMEOUT",
+            "200",
+        ];
+        loop {
+            let mut c = nodes[0].conn();
+            // One whose turn does not come is told so after 200 ms; one that
+            // is being asked for waits ten seconds.
+            let wait = Duration::from_secs(3);
+            c.stream.set_read_timeout(Some(wait)).unwrap();
+            match c.try_cmd(&search) {
+                Ok(r) => {
+                    let e = r.err().unwrap_or_default().to_string();
+                    assert!(e.contains("not asked: "), "{io}: {r:?}");
+                    break;
+                }
+                Err(_) => asking.push(c),
+            }
+        }
+        let mut killed = nodes[0].conn();
+        let id = killed.cmd(&["CLIENT", "ID"]).int().to_string();
+        send_search(&mut killed);
+        let from = Instant::now();
+        let queued: Vec<_> = (0..30)
+            .map(|_| {
+                let port = nodes[0].port;
+                std::thread::spawn(move || {
+                    let mut c = Conn::connect(port);
+                    c.cmd(&[
+                        "FT.SEARCH",
+                        "docs",
+                        "*",
+                        "LIMIT",
+                        "0",
+                        "0",
+                        "TIMEOUT",
+                        "500",
+                    ])
+                })
+            })
+            .collect();
+        // The node serves everything else.
+        let mut c = nodes[0].conn();
+        for _ in 0..50 {
+            assert_eq!(c.cmd(&["PING"]), Resp::Simple("PONG".into()));
+        }
+        assert_eq!(c.cmd(&["CLIENT", "KILL", "ID", &id]).int(), 1);
+        for t in queued {
+            let r = t.join().unwrap();
+            let e = r.err().unwrap_or_default().to_string();
+            assert!(
+                e.contains("could not be answered") && e.contains("not asked: "),
+                "{io}: {r:?}"
+            );
+        }
+        let took = from.elapsed();
+        assert!(took >= Duration::from_millis(500), "{io}: {took:?}");
+        assert!(took < Duration::from_secs(5), "{io}: {took:?}");
+
+        // For longer than the `timeout` set.
+        std::thread::sleep(Duration::from_secs(2));
+        drop(stopped);
+        for c in &mut asking {
+            let wait = Duration::from_secs(30);
+            c.stream.set_read_timeout(Some(wait)).unwrap();
+            assert_eq!(c.read().unwrap().array()[0].int(), 60, "{io}");
+        }
+        let calls = calls_of(&nodes[2], "ft.search");
+        answered(&nodes[0]);
+        assert_eq!(calls_of(&nodes[2], "ft.search"), calls + 1, "{io}");
+        // The first, those that waited, and this last one: not the killed
+        // client's, nor those that gave up.
+        assert_eq!(calls + 1, 1 + asking.len() as u64 + 1, "{io}");
+    }
+}
+
+/// Clients of `node` whose last command is `cmd`.
+fn clients_at(node: &Node, cmd: &str) -> usize {
+    let list = node.conn().cmd(&["CLIENT", "LIST"]).text();
+    let cmd = format!(" cmd={cmd} ");
+    list.lines().filter(|l| l.contains(&cmd)).count()
+}
+
+/// The names of `node`'s indexes, sorted.
+fn indexes_of(node: &Node) -> Vec<String> {
+    let r = node.conn().cmd(&["FT._LIST"]);
+    let mut names: Vec<String> = r.array().iter().map(Resp::text).collect();
+    names.sort_unstable();
+    names
+}
+
+/// Three nodes that take none of each other for failed.
+fn three_patient_nodes(io: &str) -> Vec<Node> {
+    let args = ["--io-model", io, "--threads", "4"];
+    let args = [&args[..], &["--cluster-node-timeout", "60000"]].concat();
+    form_cluster_of((0..3).map(|_| Node::start(&args)).collect()).0
+}
+
+/// `cmd` sent on a connection of its own, for its reply to be read later.
+fn sent(node: &Node, cmd: &[&str]) -> Conn {
+    let mut c = node.conn();
+    let wait = Duration::from_secs(60);
+    c.stream.set_read_timeout(Some(wait)).unwrap();
+    let mut out = format!("*{}\r\n", cmd.len());
+    for word in cmd {
+        out.push_str(&format!("${}\r\n{word}\r\n", word.len()));
+    }
+    c.stream.write_all(out.as_bytes()).unwrap();
+    c
+}
+
+/// `cmd` sent to `node` on a connection of its own, and run there: what it
+/// changed is on its way to the other masters. Its reply is to be read later.
+fn run_here(node: &Node, cmd: &[&str]) -> Conn {
+    let stat = cmd[0].to_ascii_lowercase();
+    let before = calls_of(node, &stat);
+    let c = sent(node, cmd);
+    wait_until("the command to run", Duration::from_secs(4), || {
+        calls_of(node, &stat) > before
+    });
+    // It is counted, and then sent on.
+    std::thread::sleep(Duration::from_millis(50));
+    c
+}
+
+/// Searches wait for a master while the index they are of is dropped, and, in
+/// every other round, created with another schema. Those that reach the master
+/// after the drop find no index there, and do not bring the one they were sent
+/// for back: every node has the same afterwards.
+#[cfg(unix)]
+#[test]
+fn a_dropped_index_does_not_come_back_with_the_searches_that_waited() {
+    for io in io_models() {
+        let nodes = three_patient_nodes(io);
+        for round in 0..6 {
+            let r = nodes[0]
+                .conn()
+                .cmd(&["FT.CREATE", "docs", "SCHEMA", "f", "TEXT"]);
+            assert!(r.is_ok(), "{io}: {r:?}");
+            let stopped = Stopped::stop(&nodes[1]);
+            let mut asking: Vec<Conn> = (0..40).map(|_| nodes[0].conn()).collect();
+            asking.iter_mut().for_each(send_search);
+            wait_until("the searches to begin", Duration::from_secs(10), || {
+                clients_at(&nodes[0], "ft.search") == 40
+            });
+            let mut changes = vec![run_here(&nodes[0], &["FT.DROPINDEX", "docs"])];
+            let again = round % 2 == 1;
+            if again {
+                let create = ["FT.CREATE", "docs", "SCHEMA", "other", "NUMERIC"];
+                changes.push(run_here(&nodes[0], &create));
+            }
+            drop(stopped);
+            for c in &mut changes {
+                let r = c.read().unwrap();
+                assert!(r.is_ok(), "{io}: {r:?}");
+            }
+            for c in &mut asking {
+                c.read().unwrap();
+            }
+            for node in &nodes {
+                if again {
+                    let info = node.conn().cmd(&["FT.INFO", "docs"]);
+                    let info = format!("{info:?}");
+                    let other = format!("{:?}", b"other");
+                    assert!(info.contains(&other), "{io}, {round}: {info}");
+                } else {
+                    assert_eq!(indexes_of(node), Vec::<String>::new(), "{io}, {round}");
+                }
+            }
+            if again {
+                let r = nodes[0].conn().cmd(&["FT.DROPINDEX", "docs"]);
+                assert!(r.is_ok(), "{io}: {r:?}");
+            }
+        }
+    }
+}
+
+/// An index dropped through one master while another creates it, at the same
+/// moment: whoever is last there, a master that has it can search it at once,
+/// though the others have just dropped it.
+#[test]
+fn an_index_created_while_it_is_dropped_can_be_searched_where_it_is() {
+    for io in io_models() {
+        let nodes = three_patient_nodes(io);
+        let (mut differed, mut i) = (0, 0);
+        while differed < 30 && i < 150 {
+            i += 1;
+            let name = format!("i{i}");
+            let create = ["FT.CREATE", &name, "SCHEMA", "n", "NUMERIC"];
+            assert!(nodes[0].conn().cmd(&create).is_ok(), "{io}");
+            let mut changes = [
+                sent(&nodes[0], &["FT.DROPINDEX", &name]),
+                sent(&nodes[1], &create),
+            ];
+            for c in &mut changes {
+                c.read().unwrap();
+            }
+            let have: Vec<&Node> = nodes
+                .iter()
+                .filter(|n| indexes_of(n).contains(&name))
+                .collect();
+            if have.is_empty() || have.len() == nodes.len() {
+                continue;
+            }
+            differed += 1;
+            let from = Instant::now();
+            for node in &have {
+                loop {
+                    let r = node.conn().cmd(&["FT.SEARCH", &name, "*"]);
+                    let Some(e) = r.err() else { break };
+                    assert!(
+                        from.elapsed() < Duration::from_secs(2),
+                        "{io}, {i}, node {}: {e}",
+                        node.port
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            for node in &nodes {
+                assert!(indexes_of(node).contains(&name), "{io}, {i}");
+            }
+        }
+        eprintln!("{io}: the nodes differed after {differed} of {i}");
+    }
+}
+
+/// Definitions changed by many clients, one after another, while a master does
+/// not answer: it is told in the same order, and ends with the same indexes.
+#[cfg(unix)]
+#[test]
+fn definitions_reach_the_other_masters_in_the_order_they_were_made() {
+    for io in io_models() {
+        let nodes = three_patient_nodes(io);
+        for _ in 0..3 {
+            let stopped = Stopped::stop(&nodes[1]);
+            let mut changes = Vec::new();
+            for step in 0..4 {
+                for i in 0..4 {
+                    let name = format!("i{i}");
+                    // Half of them end dropped.
+                    if step == 3 && i % 2 == 0 {
+                        continue;
+                    }
+                    let change = match step % 2 {
+                        0 => vec!["FT.CREATE", &name, "SCHEMA", "f", "TEXT"],
+                        _ => vec!["FT.DROPINDEX", &name],
+                    };
+                    changes.push(run_here(&nodes[0], &change));
+                }
+            }
+            drop(stopped);
+            for c in &mut changes {
+                let r = c.read().unwrap();
+                assert!(r.is_ok(), "{io}: {r:?}");
+            }
+            for node in &nodes {
+                assert_eq!(indexes_of(node), ["i0", "i2"], "{io}");
+            }
+            for name in ["i0", "i2"] {
+                let r = nodes[0].conn().cmd(&["FT.DROPINDEX", name]);
+                assert!(r.is_ok(), "{io}: {r:?}");
+            }
+        }
+    }
+}
+
+/// While one master does not answer, a node does not gather the others' parts
+/// for every client there is: those parts are megabytes each here, and only
+/// some are asked for until others have been read. All are answered in the end.
+#[cfg(unix)]
+#[test]
+fn the_parts_held_for_a_master_that_does_not_answer_are_bounded() {
+    for io in io_models() {
+        let nodes = three_patient_nodes(io);
+        let r = nodes[0]
+            .conn()
+            .cmd(&["FT.CREATE", "docs", "SCHEMA", "n", "NUMERIC"]);
+        assert!(r.is_ok(), "{io}: {r:?}");
+        // Eight megabytes, on the last node.
+        let tag = key_in(10923..=16383, "t");
+        let mut c = nodes[2].conn();
+        let text = "x".repeat(8192);
+        for i in 0..1000 {
+            let key = format!("{{{tag}}}{i}");
+            c.cmd(&["HSET", &key, "n", "1", "t", &text]);
+        }
+        let ask = [
+            "FT.AGGREGATE",
+            "docs",
+            "*",
+            "LOAD",
+            "1",
+            "@t",
+            "GROUPBY",
+            "0",
+            "REDUCE",
+            "COUNT",
+            "0",
+            "AS",
+            "n",
+        ];
+        let answered = |r: &Resp| {
+            let counted = r.err().is_none() && r.array()[1].array()[1].text() == "1000";
+            assert!(counted, "{io}: {:.200}", format!("{r:?}"));
+        };
+        answered(&nodes[0].conn().cmd(&ask));
+        let before = calls_of(&nodes[2], "ft.aggregate");
+        let stopped = Stopped::stop(&nodes[1]);
+        let mut asking: Vec<Conn> = (0..60).map(|_| sent(&nodes[0], &ask)).collect();
+        let mut asked = 0;
+        wait_until("no more to be asked for", Duration::from_secs(8), || {
+            let last = asked;
+            std::thread::sleep(Duration::from_millis(700));
+            asked = calls_of(&nodes[2], "ft.aggregate") - before;
+            asked > 0 && asked == last
+        });
+        drop(stopped);
+        assert!((4..=24).contains(&asked), "{io}: {asked} parts of 8 MB");
+        for c in &mut asking {
+            answered(&c.read().unwrap());
+        }
+    }
+}
+
+/// A search is one command in every count, however long it waits for the
+/// other masters, and that time is in them; its client is not blocked.
+#[cfg(unix)]
+#[test]
+fn a_search_across_masters_is_counted_once() {
+    for io in io_models() {
+        let (nodes, _) = form_cluster_of(
+            (0..3)
+                .map(|_| Node::start(&["--io-model", io, "--slowlog-log-slower-than", "100000"]))
+                .collect(),
+        );
+        documents_across(&nodes, 0..=2999);
+        let mut c = nodes[0].conn();
+        let r = c.cmd(&["CONFIG", "SET", "latency-monitor-threshold", "100"]);
+        assert!(r.is_ok(), "{r:?}");
+        let number = |c: &mut Conn, section: &str, field: &str| -> u64 {
+            let info = c.cmd(&["INFO", section]).text();
+            info_field(&info, field).unwrap().parse().unwrap()
+        };
+        for (cmd, stat) in [
+            (
+                &["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"][..],
+                "ft.search",
+            ),
+            (
+                &["FT.AGGREGATE", "docs", "*", "GROUPBY", "1", "@in"][..],
+                "ft.aggregate",
+            ),
+            (&["FT.TAGVALS", "docs", "in"][..], "ft.tagvals"),
+            (&["FT.INFO", "docs"][..], "ft.info"),
+            (
+                &["FT.PROFILE", "docs", "SEARCH", "QUERY", "*"][..],
+                "ft.profile",
+            ),
+        ] {
+            assert!(c.cmd(&["SLOWLOG", "RESET"]).is_ok());
+            c.cmd(&["LATENCY", "RESET"]);
+            let calls = calls_of(&nodes[0], stat);
+            let errors = number(&mut c, "stats", "total_error_replies");
+            let mut asks = nodes[0].conn();
+            let id = asks.cmd(&["CLIENT", "ID"]).int();
+            let processed = number(&mut c, "stats", "total_commands_processed");
+            let stopped = Stopped::stop(&nodes[2]);
+            let asked = {
+                let cmd: Vec<String> = cmd.iter().map(|w| w.to_string()).collect();
+                std::thread::spawn(move || {
+                    let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                    asks.cmd(&cmd)
+                })
+            };
+            std::thread::sleep(Duration::from_millis(300));
+            let row = c.cmd(&["CLIENT", "LIST", "ID", &id.to_string()]).text();
+            assert!(row.contains(" flags=N "), "{io}, {stat}: {row}");
+            assert_eq!(
+                number(&mut c, "clients", "blocked_clients"),
+                0,
+                "{io}, {stat}"
+            );
+            drop(stopped);
+            let r = asked.join().unwrap();
+            assert!(r.err().is_none(), "{io}, {stat}: {r:?}");
+            // The search, `CLIENT LIST`, and `INFO` twice.
+            let now = number(&mut c, "stats", "total_commands_processed");
+            assert_eq!(now - processed, 4, "{io}, {stat}");
+
+            assert_eq!(calls_of(&nodes[0], stat), calls + 1, "{io}");
+            let stats = c.cmd(&["INFO", "commandstats"]).text();
+            let line = stats
+                .lines()
+                .find(|l| l.starts_with(&format!("cmdstat_{stat}:")))
+                .unwrap()
+                .to_string();
+            let usec: u64 = line
+                .split("usec=")
+                .nth(1)
+                .and_then(|l| l.split(',').next()?.parse().ok())
+                .unwrap();
+            assert!(usec >= 250_000, "{io}: {line}");
+            assert!(
+                line.contains("rejected_calls=0,failed_calls=0"),
+                "{io}: {line}"
+            );
+            assert_eq!(
+                number(&mut c, "stats", "total_error_replies"),
+                errors,
+                "{io}, {stat}: {}",
+                c.cmd(&["INFO", "errorstats"]).text()
+            );
+            let slow = c.cmd(&["SLOWLOG", "GET"]);
+            let of_it: Vec<&Resp> = slow
+                .array()
+                .iter()
+                .filter(|e| e.array()[3].array()[0].text().eq_ignore_ascii_case(stat))
+                .collect();
+            assert_eq!(of_it.len(), 1, "{io}, {stat}: {slow:?}");
+            assert!(
+                of_it[0].array()[2].int() >= 250_000,
+                "{io}, {stat}: {slow:?}"
+            );
+            let events = c.cmd(&["LATENCY", "HISTORY", "command"]);
+            assert_eq!(
+                events.array().len(),
+                1,
+                "{io}, {stat}: {events:?} {:?}",
+                c.cmd(&["LATENCY", "LATEST"])
+            );
+        }
+    }
+}
+
+/// Bytes sent on a connection of their own, then its side for writing shut;
+/// what comes back, to the end.
+fn sent_and_shut(port: u16, bytes: &[u8]) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.write_all(bytes).unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut back = Vec::new();
+    s.read_to_end(&mut back).unwrap();
+    String::from_utf8_lossy(&back).into_owned()
+}
+
+/// Replies in the order of the commands around a search in one write, over
+/// RESP2 and RESP3, with those a client wants none of left out; and to a
+/// client that has shut its side for writing behind them.
+#[test]
+fn a_search_keeps_its_place_among_its_clients_commands() {
+    for io in io_models() {
+        let (nodes, _) =
+            form_cluster_of((0..3).map(|_| Node::start(&["--io-model", io])).collect());
+        documents_across(&nodes, 0..=2999);
+        let count = "FT.SEARCH docs * LIMIT 0 0\r\n";
+        for (sent, want) in [
+            (
+                format!("PING a\r\n{count}PING b\r\n{count}{count}PING c\r\n"),
+                "$1\r\na\r\n*1\r\n:60\r\n$1\r\nb\r\n*1\r\n:60\r\n*1\r\n:60\r\n$1\r\nc\r\n",
+            ),
+            (count.to_string(), "*1\r\n:60\r\n"),
+            (
+                format!("CLIENT REPLY SKIP\r\n{count}PING b\r\n"),
+                "$1\r\nb\r\n",
+            ),
+            (
+                format!("CLIENT REPLY OFF\r\n{count}PING a\r\nCLIENT REPLY ON\r\n{count}"),
+                "+OK\r\n*1\r\n:60\r\n",
+            ),
+            (
+                format!("SET {{a}}x 1\r\nMULTI\r\nPING\r\nEXEC\r\n{count}"),
+                "",
+            ),
+        ] {
+            for _ in 0..10 {
+                let back = sent_and_shut(nodes[0].port, sent.as_bytes());
+                if want.is_empty() {
+                    assert!(
+                        back.ends_with("*1\r\n+PONG\r\n*1\r\n:60\r\n"),
+                        "{io}: {back:?}"
+                    );
+                } else {
+                    assert_eq!(back, want, "{io}: {sent:?}");
+                }
+            }
+        }
+        let back = sent_and_shut(
+            nodes[0].port,
+            format!("HELLO 3\r\n{count}PING b\r\n").as_bytes(),
+        );
+        assert!(
+            back.starts_with('%') && back.ends_with("$1\r\nb\r\n"),
+            "{io}: {back:?}"
+        );
+        assert!(back.contains("total_results\r\n:60\r\n"), "{io}: {back:?}");
+    }
+}
+
+/// A search runs as the user its client is logged in as, whose rules are
+/// looked at on the node it is sent to.
+#[test]
+fn a_search_across_masters_is_its_users() {
+    let (nodes, _) = form_cluster(3);
+    documents_across(&nodes, 0..=2999);
+    let mut admin = nodes[0].conn();
+    for user in [
+        &["ACL", "SETUSER", "may", "on", ">p", "~*", "+@all"][..],
+        &[
+            "ACL",
+            "SETUSER",
+            "may-not",
+            "on",
+            ">p",
+            "~*",
+            "+@all",
+            "-ft.search",
+        ],
+    ] {
+        assert!(admin.cmd(user).is_ok());
+    }
+    let mut c = nodes[0].conn();
+    assert!(c.cmd(&["AUTH", "may", "p"]).is_ok());
+    let r = c.cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"]);
+    assert_eq!(r.array()[0].int(), 60, "{r:?}");
+    assert!(c.cmd(&["AUTH", "may-not", "p"]).is_ok());
+    let r = c.cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"]);
+    assert!(r.err().is_some_and(|e| e.starts_with("NOPERM")), "{r:?}");
+    let log = admin.cmd(&["ACL", "LOG"]);
+    assert_eq!(log.array().len(), 1, "{log:?}");
+    let at = log.array()[0]
+        .array()
+        .iter()
+        .position(|f| matches!(f, Resp::Bulk(b) if b == b"count"))
+        .unwrap();
+    assert_eq!(log.array()[0].array()[at + 1].int(), 1, "{log:?}");
+}
+
+/// The reply to a count of every document, asked of `node`: how many, or the
+/// error. `None` if the node does not answer.
+fn count_of(node: &Node) -> Option<Result<i64, String>> {
+    let mut c = Conn::try_connect(node.port)?;
+    let r = c
+        .try_cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"])
+        .ok()?;
+    Some(match r.err() {
+        Some(e) => Err(e.to_string()),
+        None => Ok(r.array()[0].int()),
+    })
+}
+
+/// Whether `node` answers a count now. Every document is in it, or it is an
+/// error: never a part of them.
+fn counts_all(node: &Node, want: i64) -> bool {
+    match count_of(node) {
+        Some(Ok(n)) => {
+            assert_eq!(n, want, "node {}:\n{}", node.port, node.log());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A master killed outright, with no persistence, that is back empty: until
+/// it knows whether it still owns its slots no search is answered from it, as
+/// no key is, whether it is asked itself or another master is. Its replica
+/// takes over, and both then answer with every document. Back before the
+/// replica has taken over, which is held up here, and after.
+#[cfg(unix)]
+#[test]
+fn a_master_back_without_its_documents_is_not_searched() {
+    for late in [false, true] {
+        let (mut masters, replicas, ranges) = form_with_replicas(3, &[]);
+        documents_across(&masters, 0..=2999);
+        assert_eq!(masters[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+        let key = key_in(ranges[0].0..=ranges[0].1, "k");
+        let held = (!late).then(|| Stopped::stop(&replicas[0]));
+        masters[0].kill();
+        if late {
+            wait_until("the replica to take over", Duration::from_secs(40), || {
+                replicas[0].is_master() && counts_all(&masters[1], 60)
+            });
+        }
+        masters[0].spawn();
+        if let Some(held) = held {
+            let from = Instant::now();
+            while from.elapsed() < Duration::from_secs(1) {
+                // Another first: a master that has no index is given it.
+                for node in [&masters[1], &masters[0]] {
+                    let mut c = node.conn();
+                    for cmd in [
+                        &["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"][..],
+                        &["FT.AGGREGATE", "docs", "*", "GROUPBY", "1", "@in"],
+                        &["FT.TAGVALS", "docs", "in"],
+                        &["FT.INFO", "docs"],
+                        &["FT.PROFILE", "docs", "SEARCH", "QUERY", "*"],
+                    ] {
+                        let r = c.cmd(cmd);
+                        assert!(
+                            r.err().is_some_and(|e| e.starts_with("CLUSTERDOWN")),
+                            "node {}, {cmd:?}: {r:?}",
+                            node.port
+                        );
+                    }
+                }
+                let mut c = masters[0].conn();
+                let r = c.cmd(&["GET", &key]);
+                assert_eq!(r.err(), Some("CLUSTERDOWN The cluster is down"), "{r:?}");
+                // In a transaction too, where a node answers alone.
+                assert!(c.cmd(&["MULTI"]).is_ok());
+                c.cmd(&["FT.SEARCH", "docs", "*"]);
+                let r = c.cmd(&["EXEC"]);
+                assert!(r.array()[0].err().is_some(), "{r:?}");
+            }
+            drop(held);
+        }
+        wait_until("the old master to answer", Duration::from_secs(60), || {
+            // Replaced, it has no part to give, and holds no other up.
+            let r = count_of(&masters[1]);
+            assert!(!late || r == Some(Ok(60)), "{r:?}");
+            let others = counts_all(&masters[1], 60);
+            counts_all(&masters[0], 60) && others && !masters[0].is_master()
+        });
+        for node in masters.iter().chain(&replicas) {
+            assert!(counts_all(node, 60), "{late}: {}", node.port);
+        }
+    }
+}
+
+/// A master that starts with its dataset, and one that has no replica, is
+/// searched as soon as it serves its keys.
+#[test]
+fn a_master_back_with_its_documents_is_searched_at_once() {
+    for aof in [true, false] {
+        let (mut nodes, ranges) = {
+            if aof {
+                let (nodes, replicas, ranges) = form_with_replicas(3, &["--aof"]);
+                let nodes: Vec<Node> = nodes.into_iter().chain(replicas).collect();
+                (nodes, ranges)
+            } else {
+                form_cluster(3)
+            }
+        };
+        documents_across(&nodes[..3], 0..=2999);
+        if aof {
+            assert_eq!(nodes[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+        }
+        let key = key_in(ranges[0].0..=ranges[0].1, "k");
+        nodes[0].kill();
+        nodes[0].spawn();
+        let mut c = nodes[0].conn();
+        assert!(cmd_when_serving(&mut c, &["SET", &key, "v"]).is_ok());
+        let want = if aof {
+            60
+        } else {
+            (0..60)
+                .filter(|i| slot_of(&format!("d:{i}")) > ranges[0].1)
+                .count() as i64
+        };
+        // The other gives it the index, if it has none.
+        for node in [&nodes[1], &nodes[0]] {
+            let count = count_of(node);
+            assert_eq!(
+                count,
+                Some(Ok(want)),
+                "aof: {aof}, node {}:\n{}",
+                node.port,
+                nodes
+                    .iter()
+                    .map(|n| format!("node {}:\n{}", n.port, n.log()))
+                    .collect::<String>()
+            );
+        }
+    }
+}
+
+/// A master back with its dataset some time after its replica replaced it
+/// serves nothing until it hears of that, a moment later. Its documents are
+/// the new master's too, and are counted once.
+#[test]
+fn a_replaced_master_back_with_its_documents_counts_none_of_them_twice() {
+    let (mut masters, replicas, _) = form_with_replicas(3, &["--aof"]);
+    documents_across(&masters, 0..=2999);
+    assert_eq!(masters[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    masters[0].kill();
+    wait_until("the replica to take over", Duration::from_secs(60), || {
+        replicas[0].is_master()
+    });
+    // Longer than a slot counts as one that moved lately.
+    std::thread::sleep(Duration::from_secs(4));
+    masters[0].spawn();
+    wait_until("the old master to follow", Duration::from_secs(60), || {
+        counts_all(&masters[1], 60);
+        counts_all(&masters[2], 60);
+        !masters[0].is_master()
+            && masters[0].repl_info("master_link_status").as_deref() == Some("up")
+    });
+    wait_until("every node to answer", Duration::from_secs(60), || {
+        masters.iter().chain(&replicas).all(|n| counts_all(n, 60))
+    });
+}
+
+/// A whole cluster without persistence, killed and started at once: nobody has
+/// the documents, and once a master serves its keys again it is searched.
+#[test]
+fn a_cluster_started_again_without_its_documents_is_searched_once_it_serves() {
+    let (mut masters, mut replicas, ranges) = form_with_replicas(3, &[]);
+    documents_across(&masters, 0..=2999);
+    for node in masters.iter_mut().chain(&mut replicas) {
+        node.kill();
+    }
+    for node in masters.iter_mut().chain(&mut replicas) {
+        node.spawn();
+    }
+    let keys: Vec<String> = ranges.iter().map(|r| key_in(r.0..=r.1, "k")).collect();
+    let nodes: Vec<&Node> = masters.iter().chain(&replicas).collect();
+    // Whichever node of each shard serves it.
+    let served = |key: &str| {
+        nodes
+            .iter()
+            .any(|n| n.conn().cmd(&["SET", key, "v"]).is_ok())
+    };
+    wait_until("the keys to be served", Duration::from_secs(120), || {
+        keys.iter().all(|key| served(key))
+    });
+    let first = nodes.iter().find(|n| n.is_master()).unwrap();
+    let r = first
+        .conn()
+        .cmd(&["FT.CREATE", "docs", "ON", "HASH", "SCHEMA", "n", "NUMERIC"]);
+    assert!(r.is_ok(), "{r:?}");
+    for node in nodes.iter().filter(|n| n.is_master()) {
+        assert_eq!(count_of(node), Some(Ok(0)), "{}", node.log());
+    }
+    wait_until("the replicas to answer", Duration::from_secs(40), || {
+        nodes.iter().all(|n| count_of(n) == Some(Ok(0)))
+    });
+}
+
+/// A replica answers a search once it has its master's documents: one that is
+/// new, and one that was killed and started without its dataset. A master that
+/// hands over to its replica and follows it had them, and goes on answering.
+#[test]
+fn a_replica_without_its_masters_documents_is_not_searched() {
+    let (nodes, _) = form_cluster(3);
+    documents_across(&nodes, 0..=2999);
+    // In the cluster, with the index, and with no slot.
+    let mut replica = Node::start(&[]);
+    let r = nodes[0]
+        .conn()
+        .cmd(&["CLUSTER", "MEET", "127.0.0.1", &replica.port.to_string()]);
+    assert!(r.is_ok(), "{r:?}");
+    let master_id = nodes[0].id();
+    wait_until("the node to be met", Duration::from_secs(20), || {
+        let rows = replica.conn().cmd(&["CLUSTER", "NODES"]).text();
+        // Asked for its part, it is given the index.
+        rows.contains(&master_id)
+            && count_of(&nodes[1]) == Some(Ok(60))
+            && count_of(&replica) == Some(Ok(60))
+    });
+    let r = replica.conn().cmd(&["CLUSTER", "REPLICATE", &master_id]);
+    assert!(r.is_ok(), "{r:?}");
+    wait_until("the replica to answer", Duration::from_secs(30), || {
+        counts_all(&replica, 60)
+    });
+    // The other masters hear within a heartbeat that it is a replica: until
+    // then it is asked as well, and its master's documents are counted once.
+    let from = Instant::now();
+    while from.elapsed() < Duration::from_millis(1500) {
+        assert_eq!(count_of(&nodes[1]), Some(Ok(60)));
+        assert_eq!(count_of(&nodes[2]), Some(Ok(60)));
+    }
+    for _ in 0..3 {
+        replica.kill();
+        replica.spawn();
+        wait_until("the replica to answer", Duration::from_secs(40), || {
+            counts_all(&replica, 60)
+        });
+    }
+
+    wait_until("the replica to be in step", Duration::from_secs(20), || {
+        replica.repl_info("master_link_status").as_deref() == Some("up")
+    });
+    assert_eq!(nodes[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    let r = replica.conn().cmd(&["CLUSTER", "FAILOVER"]);
+    assert!(r.is_ok(), "{r:?}");
+    wait_until("the replica to take over", Duration::from_secs(20), || {
+        if let Some(Err(e)) = count_of(&nodes[0]) {
+            assert!(!e.contains("its master's data"), "{e}");
+        }
+        replica.is_master() && nodes[0].repl_info("master_link_status").as_deref() == Some("up")
+    });
+    assert!(counts_all(&nodes[0], 60) && counts_all(&replica, 60));
 }
 
 /// The ids of the clients a node has under `name`, by `CLIENT LIST`.
@@ -19357,8 +22841,9 @@ fn a_replica_killed_while_its_promotion_is_held_keeps_every_acknowledged_write()
 /// A replica with the dataset guard off standing in an election to replace
 /// its master (`CLUSTER FAILOVER FORCE`, its votes slow to count), while the
 /// master comes back with nothing but trusts what it has (`appendonly yes`,
-/// its AOF gone) and so offers a full sync: the replica takes no full sync
-/// until the election is decided, wins it, and keeps every key.
+/// its AOF gone): it sends its dataset to no replica while one stands for
+/// its slots, and the replica would take no full sync (an earlier version
+/// offers one). The replica wins the election, and keeps every key.
 #[test]
 fn a_replica_in_an_election_keeps_its_dataset_with_the_guard_off() {
     let (mut masters, replicas, ranges) =
@@ -19390,8 +22875,8 @@ fn a_replica_in_an_election_keeps_its_dataset_with_the_guard_off() {
     assert_none_lost(&ports, &before, &[], &[&masters[0], &replicas[0]]);
     let log = replicas[0].log();
     assert!(
-        log.contains("stands in an election"),
-        "the window was not exercised: no full sync was offered during the election\n{log}"
+        log.contains("stands in an election") || log.contains("LOADING this master has just"),
+        "the window was not exercised: no full sync was asked for during the election\n{log}"
     );
 }
 
@@ -20067,13 +23552,18 @@ fn a_master_back_empty_without_its_replica_serves_once_the_replica_is_down() {
         masters[0].conn().cmd(&["SET", &key, "v"]).is_ok()
     });
     assert!(masters[0].is_master());
+    // And answers searches, from what it has.
+    let mut c = masters[0].conn();
+    let r = c.cmd(&["FT.CREATE", "docs", "ON", "HASH", "SCHEMA", "n", "NUMERIC"]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(count_of(&masters[0]), Some(Ok(0)));
     let log = masters[0].log();
     assert!(log.contains("came back without its dataset"), "{log}");
 }
 
 /// With the AOF on, a master killed outright and back inside the node
-/// timeout carries on as before: it has its dataset, serves at once, and
-/// nobody takes over.
+/// timeout carries on as before: it has its dataset, serves once the others
+/// have answered it, and nobody takes over.
 #[test]
 fn a_master_restarted_with_its_aof_carries_on_as_before() {
     let (mut masters, replicas, ranges) = form_with_replicas(3, &["--aof"]);
@@ -20088,7 +23578,7 @@ fn a_master_restarted_with_its_aof_carries_on_as_before() {
     masters[0].kill();
     masters[0].spawn();
     let mut c = masters[0].conn();
-    assert_eq!(c.cmd(&["GET", &keys[0]]).text(), "v");
+    assert_eq!(cmd_when_serving(&mut c, &["GET", &keys[0]]).text(), "v");
     assert!(c.cmd(&["SET", &keys[0], "v"]).is_ok());
     let ports: Vec<u16> = masters.iter().map(|n| n.port).collect();
     assert!(missing_keys(&ports, &keys).is_empty());
@@ -20124,7 +23614,7 @@ fn a_master_stopped_cleanly_without_an_aof_carries_on_as_before() {
     let _ = child.wait();
     masters[0].spawn();
     let mut c = masters[0].conn();
-    assert_eq!(c.cmd(&["GET", &keys[0]]).text(), "v");
+    assert_eq!(cmd_when_serving(&mut c, &["GET", &keys[0]]).text(), "v");
     assert!(c.cmd(&["SET", &keys[0], "v"]).is_ok());
     let ports: Vec<u16> = masters.iter().map(|n| n.port).collect();
     assert!(missing_keys(&ports, &keys).is_empty());
@@ -21786,4 +25276,338 @@ fn cluster_integer_arguments_use_redis_integer_form() {
         );
     }
     assert_eq!(c.cmd(&["CLUSTER", "SLOTS"]), slots_before);
+}
+
+// ── A master that has just started, and its slots ────────────────────────────
+//
+// A master serves its slots after a start once it knows that no other node
+// has taken them over meanwhile (`src/cluster/start_check.rs`).
+
+/// What a master that does not know yet whether its slots are its own
+/// answers a command on them with.
+const NOT_YET: &str = "CLUSTERDOWN The cluster is down";
+
+/// Start `node`, with nobody to answer it, and see that it answers nothing
+/// on `key`, a key of its slots, whichever way it is asked: a write, a read,
+/// a read on a `READONLY` connection, a transaction, a blocking command, a
+/// search, a script, a write that names no key, a replica that asks for its
+/// dataset.
+fn assert_serves_nothing_yet(node: &Node, key: &str) {
+    let mut c = node.conn();
+    let refused = |r: Resp, what: &str| {
+        assert_eq!(r, Resp::Error(NOT_YET.into()), "{what}\n{}", node.log());
+    };
+    refused(c.cmd(&["SET", key, "late"]), "SET");
+    refused(c.cmd(&["GET", key]), "GET");
+    refused(c.cmd(&["BLPOP", key, "0"]), "BLPOP");
+    refused(c.cmd(&["FT.SEARCH", "docs", "*"]), "FT.SEARCH");
+    refused(c.cmd(&["FLUSHALL"]), "FLUSHALL");
+    refused(c.cmd(&["FLUSHDB", "ASYNC"]), "FLUSHDB");
+    assert!(c.cmd(&["READONLY"]).is_ok());
+    refused(c.cmd(&["GET", key]), "GET after READONLY");
+    assert!(c.cmd(&["READWRITE"]).is_ok());
+    assert!(c.cmd(&["MULTI"]).is_ok());
+    refused(c.cmd(&["SET", key, "late"]), "SET in MULTI");
+    let r = c.cmd(&["EXEC"]);
+    assert!(r.err().is_some_and(|e| e.starts_with("EXECABORT")), "{r:?}");
+    #[cfg(feature = "lua")]
+    refused(
+        c.cmd(&[
+            "EVAL",
+            "return redis.call('SET', KEYS[1], 'late')",
+            "1",
+            key,
+        ]),
+        "EVAL",
+    );
+    #[cfg(feature = "lua")]
+    {
+        let r = c.cmd(&["EVAL", "return redis.call('FLUSHALL')", "0"]);
+        let down = "ERR Script attempted to execute a command while the cluster is down";
+        assert!(r.err().is_some_and(|e| e.starts_with(down)), "{r:?}");
+    }
+    let r = c.cmd(&["PSYNC", "?", "-1"]);
+    assert!(r.err().is_some_and(|e| e.starts_with("LOADING ")), "{r:?}");
+    assert_eq!(node.cluster_info("cluster_state"), "fail");
+}
+
+/// A master down for longer than the node timeout, replaced by its replica,
+/// and back with its dataset. Until it hears of the new owner (here, for as
+/// long as the other nodes answer nobody) it answers nothing on its slots:
+/// a write it acknowledged would go when it follows the new owner, and a
+/// read would be answered from before the new owner's writes. Then it
+/// redirects, as the new owner's replica.
+#[test]
+fn a_master_back_after_it_was_replaced_acknowledges_no_write() {
+    let (mut masters, replicas, ranges) =
+        form_with_replicas_env(3, &["--aof", "--appendfsync", "always"], &[BUS_CONTROL]);
+    let key = key_in(ranges[0].0..=ranges[0].1, "replaced");
+    assert!(masters[0].conn().cmd(&["SET", &key, "old"]).is_ok());
+    assert_eq!(masters[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    masters[0].kill();
+    wait_until("the replica to take over", Duration::from_secs(30), || {
+        replicas[0].is_master() && replicas[0].cluster_info("cluster_state") == "ok"
+    });
+    // Its replication layer is a replica's for a moment longer.
+    wait_until("it to take writes", Duration::from_secs(10), || {
+        replicas[0].conn().cmd(&["SET", &key, "new"]).is_ok()
+    });
+
+    let others: Vec<&Node> = masters[1..].iter().chain(&replicas).collect();
+    for n in &others {
+        set_bus(n, "mute");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    masters[0].spawn();
+    assert_serves_nothing_yet(&masters[0], &key);
+    for n in masters[1..].iter().chain(&replicas) {
+        set_bus(n, "run");
+    }
+
+    let mut c = masters[0].conn();
+    let mut answers = Vec::new();
+    wait_until(
+        "the old master to redirect",
+        Duration::from_secs(30),
+        || {
+            let r = c.cmd(&["SET", &key, "late"]);
+            let moved = r.err().is_some_and(|e| e.starts_with("MOVED "));
+            answers.push(r);
+            moved
+        },
+    );
+    for r in &answers[..answers.len() - 1] {
+        assert_eq!(*r, Resp::Error(NOT_YET.into()));
+    }
+    wait_until(
+        "it to follow the new owner",
+        Duration::from_secs(30),
+        || {
+            !masters[0].is_master()
+                && masters[0].repl_info("master_link_status").as_deref() == Some("up")
+        },
+    );
+    assert_eq!(replicas[0].conn().cmd(&["GET", &key]).text(), "new");
+    let mut c = masters[0].conn();
+    assert!(c.cmd(&["READONLY"]).is_ok());
+    assert_eq!(c.cmd(&["GET", &key]).text(), "new");
+}
+
+/// The same after a `CLUSTER FAILOVER TAKEOVER`, which asks for no votes,
+/// in a cluster of one master: only the replica knows of it.
+#[test]
+fn a_master_back_after_a_takeover_acknowledges_no_write() {
+    let (mut masters, replicas, _) =
+        form_with_replicas_env(1, &["--aof", "--appendfsync", "always"], &[BUS_CONTROL]);
+    let key = "taken";
+    assert!(masters[0].conn().cmd(&["SET", key, "old"]).is_ok());
+    assert_eq!(masters[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    masters[0].kill();
+    let mut r = replicas[0].conn();
+    assert!(r.cmd(&["CLUSTER", "FAILOVER", "TAKEOVER"]).is_ok());
+    wait_until("the takeover", Duration::from_secs(10), || {
+        r.cmd(&["SET", key, "new"]).is_ok()
+    });
+    set_bus(&replicas[0], "mute");
+    std::thread::sleep(Duration::from_millis(300));
+    masters[0].spawn();
+    assert_serves_nothing_yet(&masters[0], key);
+    set_bus(&replicas[0], "run");
+    let mut c = masters[0].conn();
+    wait_until(
+        "the old master to redirect",
+        Duration::from_secs(30),
+        || {
+            let r = c.cmd(&["SET", key, "late"]);
+            assert!(!r.is_ok(), "acknowledged:\n{}", masters[0].log());
+            r.err().is_some_and(|e| e.starts_with("MOVED "))
+        },
+    );
+    assert_eq!(replicas[0].conn().cmd(&["GET", key]).text(), "new");
+}
+
+/// A master down while its replica took over, a new replica joined that one,
+/// and was given the shard in turn: the new owner is a node the master does
+/// not know, and answers nobody when the master is back. The other nodes say
+/// that the slots are not the master's, and it serves nothing until the new
+/// owner is heard.
+#[test]
+fn a_master_back_after_a_node_it_does_not_know_took_over_acknowledges_no_write() {
+    let extra = ["--aof", "--appendfsync", "always"];
+    let (mut masters, replicas, ranges) = form_with_replicas_env(3, &extra, &[BUS_CONTROL]);
+    let key = key_in(ranges[0].0..=ranges[0].1, "unknown");
+    assert!(masters[0].conn().cmd(&["SET", &key, "old"]).is_ok());
+    assert_eq!(masters[0].conn().cmd(&["WAIT", "1", "5000"]).int(), 1);
+    masters[0].kill();
+    wait_until("the replica to take over", Duration::from_secs(30), || {
+        replicas[0].is_master() && replicas[0].cluster_info("cluster_state") == "ok"
+    });
+    let new = add_replica_with(&masters[1..], &replicas[0], &extra, &[BUS_CONTROL]);
+    let new_id = new.id();
+    let others: Vec<&Node> = masters[1..].iter().chain(&replicas).collect();
+    // Asked again: the other masters vote once for a replica of a node they
+    // have heard to be the master of the shard.
+    let mut asked: Option<Instant> = None;
+    wait_until("the shard to be handed on", Duration::from_secs(60), || {
+        if !new.is_master() && asked.is_none_or(|at| at.elapsed() > Duration::from_secs(6)) {
+            let r = new.conn().cmd(&["CLUSTER", "FAILOVER"]);
+            assert!(r.is_ok(), "{r:?}");
+            asked = Some(Instant::now());
+        }
+        new.is_master()
+            && !replicas[0].is_master()
+            && new.conn().cmd(&["SET", &key, "new"]).is_ok()
+            && others
+                .iter()
+                .all(|n| owner_in_view_of(n, ranges[0].0).as_deref() == Some(new_id.as_str()))
+    });
+    set_bus(&new, "mute");
+    std::thread::sleep(Duration::from_millis(300));
+    masters[0].spawn();
+    assert_serves_nothing_yet(&masters[0], &key);
+    set_bus(&new, "run");
+    let mut c = masters[0].conn();
+    wait_until(
+        "the old master to redirect",
+        Duration::from_secs(30),
+        || {
+            let r = c.cmd(&["SET", &key, "late"]);
+            assert!(!r.is_ok(), "acknowledged:\n{}", masters[0].log());
+            r.err().is_some_and(|e| e.starts_with("MOVED "))
+        },
+    );
+    assert_eq!(new.conn().cmd(&["GET", &key]).text(), "new");
+}
+
+/// A master of a cluster whose nodes are all up serves soon after a start:
+/// they all say that its slots are its own, and nothing is waited for. The
+/// quickest of five, so that a busy machine does not decide.
+#[test]
+fn a_master_restarted_among_nodes_that_are_up_serves_at_once() {
+    let (mut masters, _replicas, ranges) = form_with_replicas(3, &["--aof"]);
+    let key = key_in(ranges[0].0..=ranges[0].1, "soon");
+    let mut quickest = Duration::MAX;
+    for i in 0..5 {
+        masters[0].restart();
+        let up = Instant::now();
+        let r = cmd_when_serving(&mut masters[0].conn(), &["SET", &key, "v"]);
+        assert!(r.is_ok(), "{r:?}");
+        assert!(up.elapsed() < Duration::from_secs(20), "{:?}", up.elapsed());
+        let log = masters[0].log();
+        let checks: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("is over after"))
+            .collect();
+        assert_eq!(checks.len(), i + 1, "{log}");
+        if checks[i].contains("every other node says that its slots are its own") {
+            let ms = checks[i].split("is over after ").nth(1).unwrap();
+            let ms = ms.split(' ').next().unwrap().parse().unwrap();
+            quickest = quickest.min(Duration::from_millis(ms));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        quickest < Duration::from_secs(1),
+        "{quickest:?}\n{}",
+        masters[0].log()
+    );
+}
+
+/// A node with no other to ask serves from its first answer on, and so does
+/// one that has been reset and given slots.
+#[test]
+fn a_cluster_of_one_node_serves_from_its_first_answer() {
+    let (mut nodes, _) = form_cluster_of(vec![Node::start(&["--aof"])]);
+    assert!(nodes[0].conn().cmd(&["SET", "k", "v"]).is_ok());
+    nodes[0].restart();
+    assert_eq!(nodes[0].conn().cmd(&["GET", "k"]).text(), "v");
+    assert!(nodes[0].conn().cmd(&["SET", "k", "v"]).is_ok());
+
+    let (mut nodes, _) = form_cluster(3);
+    nodes[0].restart();
+    let mut c = nodes[0].conn();
+    assert!(c.cmd(&["CLUSTER", "RESET"]).is_ok());
+    let r = c.cmd(&["CLUSTER", "ADDSLOTSRANGE", "0", "16383"]);
+    assert!(r.is_ok(), "{r:?}");
+    assert!(c.cmd(&["SET", "k", "v"]).is_ok());
+}
+
+/// Every node of a cluster started at once: they answer each other while
+/// they wait themselves, and each master serves soon after the last is up.
+#[test]
+fn a_cluster_started_whole_serves_soon() {
+    let (mut masters, mut replicas, ranges) = form_with_replicas(3, &["--aof"]);
+    let mut all: Vec<Node> = masters.drain(..).chain(replicas.drain(..)).collect();
+    // Each knows the others when it starts.
+    wait_cluster_ok(&all.iter().collect::<Vec<_>>(), 6);
+    for n in &mut all {
+        n.kill();
+    }
+    for n in &mut all {
+        n.spawn();
+    }
+    let up = Instant::now();
+    for (n, range) in all.iter().zip(&ranges) {
+        let key = key_in(range.0..=range.1, "whole");
+        let r = cmd_when_serving(&mut n.conn(), &["SET", &key, "v"]);
+        assert!(r.is_ok(), "{r:?}\n{}", n.log());
+    }
+    eprintln!(
+        "every master serves {:?} after the last start",
+        up.elapsed()
+    );
+}
+
+/// A master alone of three serves nothing while no other is up: a majority
+/// may have elected its replica. It serves once a second one is. With
+/// `cluster-require-full-coverage no`, where it serves its slots cut off
+/// from the others too, it does after two node timeouts.
+#[test]
+fn a_master_started_without_a_majority_waits_for_it() {
+    for full_coverage in ["yes", "no"] {
+        let extra = ["--aof", "--cluster-require-full-coverage", full_coverage];
+        let (mut nodes, ranges) = form_cluster_of((0..3).map(|_| Node::start(&extra)).collect());
+        let key = key_in(ranges[0].0..=ranges[0].1, "alone");
+        for n in &mut nodes {
+            n.kill();
+        }
+        let started = Instant::now();
+        nodes[0].spawn();
+        let mut c = nodes[0].conn();
+        let two_timeouts = Duration::from_millis(2 * NODE_TIMEOUT_MS);
+        if full_coverage == "no" {
+            let r = cmd_when_serving(&mut c, &["SET", &key, "v"]);
+            assert!(r.is_ok(), "{r:?}");
+            assert!(started.elapsed() >= two_timeouts, "{:?}", started.elapsed());
+            continue;
+        }
+        while started.elapsed() < two_timeouts + Duration::from_secs(2) {
+            let r = c.cmd(&["SET", &key, "v"]);
+            assert_eq!(r, Resp::Error(NOT_YET.into()));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        nodes[1].spawn();
+        nodes[2].spawn();
+        for (n, range) in nodes.iter().zip(&ranges) {
+            let key = key_in(range.0..=range.1, "alone");
+            let r = cmd_when_serving(&mut n.conn(), &["SET", &key, "v"]);
+            assert!(r.is_ok(), "{r:?}\n{}", n.log());
+        }
+    }
+}
+
+/// A replica that is gone for good does not keep its master from serving
+/// after a start: it is waited for two seconds at most.
+#[test]
+fn a_master_started_without_its_replica_serves() {
+    let (mut masters, mut replicas, _) = form_with_replicas(1, &["--aof"]);
+    replicas[0].kill();
+    masters[0].restart();
+    let r = cmd_when_serving(&mut masters[0].conn(), &["SET", "k", "v"]);
+    assert!(r.is_ok(), "{r:?}");
+    let log = masters[0].log();
+    assert!(
+        log.contains("as far as the nodes that answered know"),
+        "{log}"
+    );
 }

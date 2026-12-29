@@ -8,7 +8,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -75,9 +75,17 @@ fn spawn(io: &str, args: &[&str]) -> Server {
 /// Start `kividb` with `args` on `port`, in `dir`, where `kividb.conf` is
 /// its config file if there is one.
 fn spawn_in(io: &str, args: &[&str], dir: PathBuf, port: u16) -> Server {
-    let log = dir.join("server.log");
-    let child = Command::new(env!("CARGO_BIN_EXE_kividb"))
-        .current_dir(&dir)
+    Server {
+        child: spawn_child(io, args, &dir, port),
+        port,
+        log: dir.join("server.log"),
+        _dir: None,
+    }
+}
+
+fn spawn_child(io: &str, args: &[&str], dir: &Path, port: u16) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_kividb"))
+        .current_dir(dir)
         .args([
             "--port",
             &port.to_string(),
@@ -90,15 +98,9 @@ fn spawn_in(io: &str, args: &[&str], dir: PathBuf, port: u16) -> Server {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&log).unwrap())
+        .stderr(std::fs::File::create(dir.join("server.log")).unwrap())
         .spawn()
-        .expect("could not start kividb");
-    Server {
-        child,
-        port,
-        log,
-        _dir: None,
-    }
+        .expect("could not start kividb")
 }
 
 /// Start `kividb` and wait until it answers at `on(port)`.
@@ -506,6 +508,147 @@ fn a_replica_of_an_ipv6_master_is_listed_by_its_bare_address() {
     }
 }
 
+/// The master's `INFO replication` once `listed` is true of it.
+fn replication_info(m: &mut Client, io: &str, listed: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let info = m.cmd(&["INFO", "replication"]);
+        if listed(&info) {
+            return info;
+        }
+        assert!(Instant::now() < deadline, "{io}: not listed:\n{info}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A replica started with `replica-announce-ip` is listed by that address in
+/// its master's `INFO replication` and `ROLE`, as in Redis; one without it,
+/// by the address it connects from. So is one whose address the master
+/// refuses, as too long or for a comma or a line break in it: the replica
+/// syncs and is sent writes all the same, and its line reads as any other.
+/// `CLIENT LIST` still shows each connection's own address.
+#[test]
+fn replica_announce_ip_is_reported_by_master() {
+    let too_long = "a".repeat(256);
+    for io in io_models() {
+        let master = start(io, &[], v4);
+        let announcing = start(io, &["--replica-announce-ip", "10.9.8.7"], v4);
+        let plain = start(io, &[], v4);
+        let refused = [
+            &too_long,
+            "10.9.8.7,port=1",
+            "10.9.8.7\r\nslave9:ip=10.9.8.7",
+        ]
+        .map(|ip| start(io, &["--replica-announce-ip", ip], v4));
+        for replica in [&announcing, &plain].into_iter().chain(&refused) {
+            let mut r = Client::connect(v4(replica.port)).unwrap();
+            assert_eq!(
+                r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()]),
+                "+OK"
+            );
+        }
+        let mut m = Client::connect(v4(master.port)).unwrap();
+        let info = replication_info(&mut m, io, |info| info.matches("state=online").count() == 5);
+        assert!(
+            info.contains(&format!("ip=10.9.8.7,port={},", announcing.port)),
+            "{io}: {info}"
+        );
+        for replica in [&plain].into_iter().chain(&refused) {
+            assert!(
+                info.contains(&format!("ip=127.0.0.1,port={},", replica.port)),
+                "{io}: {info}"
+            );
+        }
+        let lines: Vec<&str> = info.lines().filter(|l| l.contains(":ip=")).collect();
+        assert_eq!(lines.len(), 5, "{io}: {info}");
+        for (n, line) in lines.iter().enumerate() {
+            let fields = line.strip_prefix(&format!("slave{n}:")).unwrap_or("");
+            let names: Vec<&str> = fields
+                .split(',')
+                .filter_map(|f| f.split_once('=').map(|(name, _)| name))
+                .collect();
+            assert_eq!(
+                names,
+                ["ip", "port", "state", "offset", "lag", "queued"],
+                "{io}: {info}"
+            );
+        }
+        for replica in &refused {
+            assert!(
+                replica
+                    .log()
+                    .contains("The master refused REPLCONF ip-address"),
+                "{io}: {}",
+                replica.log()
+            );
+        }
+        assert_eq!(m.cmd(&["SET", "k", "v"]), "+OK", "{io}");
+        assert_eq!(m.cmd(&["WAIT", "5", "10000"]), ":5", "{io}");
+        let role = m.cmd(&["ROLE"]);
+        assert!(
+            role.contains(&format!("\n10.9.8.7\n{}\n", announcing.port)),
+            "{io}: {role}"
+        );
+        assert!(
+            role.contains(&format!("\n127.0.0.1\n{}\n", plain.port)),
+            "{io}: {role}"
+        );
+        let clients = m.cmd(&["CLIENT", "LIST", "TYPE", "replica"]);
+        assert_eq!(
+            clients.matches(" addr=127.0.0.1:").count(),
+            5,
+            "{io}: {clients}"
+        );
+        assert!(!clients.contains("10.9.8.7"), "{io}: {clients}");
+    }
+}
+
+/// `CONFIG SET replica-announce-ip`, under either name, is sent when the
+/// replica next connects, as in Redis: the master then lists it, once, by
+/// the new address, and by the one it connects from once the setting is
+/// emptied.
+#[test]
+fn replica_announce_ip_set_at_run_time_is_sent_on_reconnect() {
+    for io in io_models() {
+        let master = start(io, &[], v4);
+        let replica = start(io, &[], v4);
+        let mut r = Client::connect(v4(replica.port)).unwrap();
+        assert_eq!(
+            r.cmd(&["REPLICAOF", "127.0.0.1", &master.port.to_string()]),
+            "+OK"
+        );
+        let mut m = Client::connect(v4(master.port)).unwrap();
+        let listed_as = |ip: &str| {
+            let line = format!("slave0:ip={ip},port={},state=online", replica.port);
+            move |info: &str| info.contains(&line) && !info.contains("slave1:")
+        };
+        replication_info(&mut m, io, listed_as("127.0.0.1"));
+        for (name, value, ip) in [
+            ("slave-announce-ip", "10.9.8.7", "10.9.8.7"),
+            ("replica-announce-ip", "", "127.0.0.1"),
+        ] {
+            assert_eq!(r.cmd(&["CONFIG", "SET", name, value]), "+OK");
+            assert_eq!(
+                r.cmd(&["CONFIG", "GET", "replica-announce-ip"]),
+                format!("replica-announce-ip\n{value}")
+            );
+            // The master lists the replica once it has sent it what it needs;
+            // the replica has the link among its clients a little later.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while r.cmd(&["CLIENT", "KILL", "TYPE", "master"]) != ":1" {
+                assert!(Instant::now() < deadline, "{io}: no link to the master");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            replication_info(&mut m, io, listed_as(ip));
+            let role = m.cmd(&["ROLE"]);
+            assert!(
+                role.contains(&format!("\n{ip}\n{}\n", replica.port)),
+                "{io}: {role}"
+            );
+        }
+    }
+}
+
 /// A node that still guesses its own address takes it only from a peer that
 /// has shown it is a node: a connection to its bus that sends nothing a
 /// node sends leaves it as it was.
@@ -514,16 +657,19 @@ fn a_connection_to_the_bus_does_not_set_the_nodes_address() {
     let Some(ip) = non_loopback_ipv4() else {
         return;
     };
-    let port = common::free_cluster_port();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("kividb.conf"), "").unwrap();
-    let mut node = spawn_in(
-        "tokio",
-        &["--cluster-enabled", "yes"],
-        dir.path().to_path_buf(),
+    // Until its bus listens too, which it does only after its client port.
+    let mut dir = tempfile::tempdir().unwrap();
+    let (child, port) = common::start_verified_cluster(|port| {
+        dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kividb.conf"), "").unwrap();
+        spawn_child("tokio", &["--cluster-enabled", "yes"], dir.path(), port)
+    });
+    let _node = Server {
+        child,
         port,
-    );
-    wait_for(&mut node, v4);
+        log: dir.path().join("server.log"),
+        _dir: Some(dir),
+    };
     let mine = |c: &mut Client| {
         c.cmd(&["CLUSTER", "NODES"])
             .lines()

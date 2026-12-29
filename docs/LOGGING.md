@@ -4,9 +4,9 @@ KiviDB writes one line per event, with a timestamp, the process id, the
 level and the message:
 
 ```text
-2026-10-09T07:21:30.114Z 20456 [INFO] KiviDB 1.1.0 starting: pid 20456, default build, config file '/etc/kividb/kividb.conf'
-2026-10-09T07:21:30.120Z 20456 [INFO] Ready to accept connections on 0.0.0.0:6379
-2026-10-09T07:21:31.516Z 20456 [WARN] maxmemory (1073741824 bytes) reached and nothing more can be evicted under maxmemory-policy noeviction: write commands are refused with OOM. Raise maxmemory, use an evicting policy such as allkeys-lru, or delete data
+2026-12-16T07:21:30.114Z 20456 [INFO] KiviDB 1.3.0 starting: pid 20456, default build, config file '/etc/kividb/kividb.conf'
+2026-12-16T07:21:30.120Z 20456 [INFO] Ready to accept connections on 127.0.0.1:6380
+2026-12-16T07:21:31.516Z 20456 [WARN] maxmemory (1073741824 bytes) reached and nothing more can be evicted under maxmemory-policy noeviction: write commands are refused with OOM. Raise maxmemory, use an evicting policy such as allkeys-lru, or delete data
 ```
 
 Timestamps are UTC, in ISO 8601 with milliseconds. A warning, error or
@@ -14,7 +14,9 @@ fatal line says what happened, what it means for your data, and what to do
 about it. [ERRORS.md](ERRORS.md) lists each of them.
 
 The startup banner (the logo, version, licence line and settings summary) and
-the update notice above it go to standard output. Log lines go to standard
+the update notice above it go to standard output. The summary says how many
+CPUs the process may use and what limits them, and how the worker thread
+count was chosen. Log lines go to standard
 error, or to `logfile`.
 
 ## Settings
@@ -60,7 +62,7 @@ never formatted. `verbose` and `debug` cost nothing unless they are on.
 Loki, Elasticsearch, Datadog or CloudWatch:
 
 ```json
-{"ts":"2026-10-09T07:18:00.443Z","pid":10204,"level":"info","msg":"KiviDB 1.1.0 starting: pid 10204, default build, config file none"}
+{"ts":"2026-12-16T07:18:00.443Z","pid":10204,"level":"info","msg":"KiviDB 1.3.0 starting: pid 10204, default build, config file none"}
 ```
 
 `level` is one of `fatal`, `error`, `warn`, `info`, `verbose` or `debug`.
@@ -77,13 +79,18 @@ collected by `docker logs`, `kubectl logs` and `journalctl`.
 ## What a healthy start looks like
 
 ```text
-[INFO] KiviDB 1.1.0 starting: pid 4242, full build, config file '/etc/kividb/kividb.conf'
+[INFO] KiviDB 1.3.0 starting: pid 4242, full build, config file '/etc/kividb/kividb.conf'
 [INFO] I/O model      : io_uring
 [INFO] Shards per DB  : 128
 [INFO] Found dump.kdb — loading native snapshot
 [INFO] Loaded 1204331 keys from snapshot (88213 with a TTL)
-[INFO] Ready to accept connections on 0.0.0.0:6379
+[INFO] Ready to accept connections on 0.0.0.0:6380
+[INFO] Ready to accept connections on [::]:6380
 ```
+
+There is one `Ready to accept connections` line for each address the server listens on:
+the default `bind * -::*` gives two, one for IPv4 and one for IPv6 where the host has it.
+With `port 0` the line is `No plaintext port (port 0): accepting TLS connections only`.
 
 `Ready to accept connections` is the line to wait for in scripts and health
 checks. Before it, clients cannot connect. While search indexes are rebuilt

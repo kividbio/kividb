@@ -837,6 +837,56 @@
             }
         ]
     },
+    "BITRANGEINTARRAY": {
+        "summary": "Returns the offsets of the set bits in a range of a string, or of the clear bits with ZEROS.",
+        "complexity": "O(N + M), N being the number of bytes in the range and M the number of offsets returned. With LIMIT the scan stops after that many offsets, at the end of the byte in BYTE units.",
+        "group": "bitmap",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "start",
+                "type": "integer"
+            },
+            {
+                "name": "end",
+                "type": "integer"
+            },
+            {
+                "name": "unit",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "byte",
+                        "type": "pure-token",
+                        "token": "BYTE"
+                    },
+                    {
+                        "name": "bit",
+                        "type": "pure-token",
+                        "token": "BIT"
+                    }
+                ]
+            },
+            {
+                "name": "count",
+                "type": "integer",
+                "token": "LIMIT",
+                "optional": true
+            },
+            {
+                "name": "zeros",
+                "type": "pure-token",
+                "token": "ZEROS",
+                "optional": true
+            }
+        ]
+    },
     "BLMOVEM": {
         "summary": "Moves several elements from one list to another, waiting until the source has them.",
         "complexity": "O(N), N being how many elements move.",
@@ -5489,6 +5539,160 @@
             }
         ]
     },
+    "ZMOVE": {
+        "summary": "Moves the highest- or lowest-scoring members, or the members in a range of scores, from one sorted set to another, with their scores. Deletes the source if its last member moved.",
+        "complexity": "O(log(N) + K*(log(N)+log(M))), N and M being the sizes of the source and the destination and K how many members move.",
+        "group": "sorted_set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "source",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "destination",
+                "type": "key",
+                "key_spec_index": 1
+            },
+            {
+                "name": "selection",
+                "type": "oneof",
+                "arguments": [
+                    {
+                        "name": "min",
+                        "type": "pure-token",
+                        "token": "MIN"
+                    },
+                    {
+                        "name": "max",
+                        "type": "pure-token",
+                        "token": "MAX"
+                    },
+                    {
+                        "name": "score-range",
+                        "type": "block",
+                        "arguments": [
+                            {
+                                "name": "byscore",
+                                "type": "pure-token",
+                                "token": "BYSCORE"
+                            },
+                            {
+                                "name": "score-min",
+                                "type": "double"
+                            },
+                            {
+                                "name": "score-max",
+                                "type": "double"
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "name": "count",
+                "type": "integer",
+                "token": "COUNT",
+                "optional": true
+            }
+        ]
+    },
+    "BZMOVE": {
+        "summary": "Moves the highest- or lowest-scoring members from one sorted set to another, with their scores, waiting until the source has them. Deletes the source if its last member moved.",
+        "complexity": "O(K*(log(N)+log(M))), K being how many members move and N and M the sizes of the source and the destination.",
+        "group": "sorted_set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "source",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "destination",
+                "type": "key",
+                "key_spec_index": 1
+            },
+            {
+                "name": "where",
+                "type": "oneof",
+                "arguments": [
+                    {
+                        "name": "min",
+                        "type": "pure-token",
+                        "token": "MIN"
+                    },
+                    {
+                        "name": "max",
+                        "type": "pure-token",
+                        "token": "MAX"
+                    }
+                ]
+            },
+            {
+                "name": "timeout",
+                "type": "double"
+            },
+            {
+                "name": "count",
+                "type": "integer",
+                "token": "COUNT",
+                "optional": true
+            }
+        ]
+    },
+    "ZMOVEMEMBER": {
+        "summary": "Moves the members named from one sorted set to another, with their scores, only those the destination lacks (NX) or has (XX) if asked. Deletes the source if its last member moved.",
+        "complexity": "O(K*(log(N)+log(M))), K being how many members are named and N and M the sizes of the source and the destination.",
+        "group": "sorted_set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "source",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "destination",
+                "type": "key",
+                "key_spec_index": 1
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "num-members",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
     "LMOVEM": {
         "summary": "Moves several elements from one list to another in one step.",
         "complexity": "O(N), N being how many elements move.",
@@ -8293,6 +8497,547 @@
                 "type": "pure-token",
                 "token": "FORCE",
                 "optional": true
+            }
+        ]
+    },
+    "SEXPIRE": {
+        "summary": "Sets a time to live in seconds on each given set member.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "seconds",
+                "type": "integer"
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX"
+                    },
+                    {
+                        "name": "gt",
+                        "type": "pure-token",
+                        "token": "GT"
+                    },
+                    {
+                        "name": "lt",
+                        "type": "pure-token",
+                        "token": "LT"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SPEXPIRE": {
+        "summary": "Sets a time to live in milliseconds on each given set member.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "milliseconds",
+                "type": "integer"
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX"
+                    },
+                    {
+                        "name": "gt",
+                        "type": "pure-token",
+                        "token": "GT"
+                    },
+                    {
+                        "name": "lt",
+                        "type": "pure-token",
+                        "token": "LT"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SEXPIREAT": {
+        "summary": "Sets the Unix time in seconds at which each given set member expires.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "unix-time-seconds",
+                "type": "unix-time"
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX"
+                    },
+                    {
+                        "name": "gt",
+                        "type": "pure-token",
+                        "token": "GT"
+                    },
+                    {
+                        "name": "lt",
+                        "type": "pure-token",
+                        "token": "LT"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SPEXPIREAT": {
+        "summary": "Sets the Unix time in milliseconds at which each given set member expires.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "unix-time-milliseconds",
+                "type": "unix-time"
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "nx",
+                        "type": "pure-token",
+                        "token": "NX"
+                    },
+                    {
+                        "name": "xx",
+                        "type": "pure-token",
+                        "token": "XX"
+                    },
+                    {
+                        "name": "gt",
+                        "type": "pure-token",
+                        "token": "GT"
+                    },
+                    {
+                        "name": "lt",
+                        "type": "pure-token",
+                        "token": "LT"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "STTL": {
+        "summary": "Returns the time to live in seconds of each given set member.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SPTTL": {
+        "summary": "Returns the time to live in milliseconds of each given set member.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SEXPIRETIME": {
+        "summary": "Returns the Unix time in seconds at which each given set member expires.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SPEXPIRETIME": {
+        "summary": "Returns the Unix time in milliseconds at which each given set member expires.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SPERSIST": {
+        "summary": "Removes the time to live of each given set member.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "SADDEX": {
+        "summary": "Adds members to a set and sets, keeps or removes their time to live.",
+        "complexity": "O(N), N being the number of members given.",
+        "group": "set",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "condition",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "mnx",
+                        "type": "pure-token",
+                        "token": "MNX"
+                    },
+                    {
+                        "name": "mxx",
+                        "type": "pure-token",
+                        "token": "MXX"
+                    }
+                ]
+            },
+            {
+                "name": "expiration",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "seconds",
+                        "type": "integer",
+                        "token": "EX"
+                    },
+                    {
+                        "name": "milliseconds",
+                        "type": "integer",
+                        "token": "PX"
+                    },
+                    {
+                        "name": "unix-time-seconds",
+                        "type": "unix-time",
+                        "token": "EXAT"
+                    },
+                    {
+                        "name": "unix-time-milliseconds",
+                        "type": "unix-time",
+                        "token": "PXAT"
+                    },
+                    {
+                        "name": "keepttl",
+                        "type": "pure-token",
+                        "token": "KEEPTTL"
+                    }
+                ]
+            },
+            {
+                "name": "members",
+                "type": "block",
+                "token": "MEMBERS",
+                "arguments": [
+                    {
+                        "name": "nummembers",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "member",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            }
+        ]
+    },
+    "BLESS": {
+        "summary": "Keeps keys out of eviction, and lists the keys kept. Use a subcommand.",
+        "complexity": "Depends on subcommand.",
+        "group": "generic",
+        "since": ""
+    },
+    "BLESS CLEAR": {
+        "summary": "Lets a key kept out of eviction be evicted again.",
+        "complexity": "O(1)",
+        "group": "generic",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "no-evict",
+                "type": "pure-token",
+                "token": "NO-EVICT"
+            }
+        ]
+    },
+    "BLESS GET": {
+        "summary": "Returns the flags that keep a key out of eviction.",
+        "complexity": "O(1)",
+        "group": "generic",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            }
+        ]
+    },
+    "BLESS SCAN": {
+        "summary": "Iterates over the keys of the database that are kept out of eviction.",
+        "complexity": "O(1) for every call. O(N) for a complete iteration, N being the number of keys kept out of eviction.",
+        "group": "generic",
+        "since": "",
+        "arguments": [
+            {
+                "name": "cursor",
+                "type": "integer"
+            },
+            {
+                "name": "no-evict",
+                "type": "pure-token",
+                "token": "NO-EVICT"
+            },
+            {
+                "name": "count",
+                "type": "integer",
+                "token": "COUNT",
+                "optional": true
+            }
+        ]
+    },
+    "BLESS SET": {
+        "summary": "Keeps a key out of eviction.",
+        "complexity": "O(1)",
+        "group": "generic",
+        "since": "",
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "no-evict",
+                "type": "pure-token",
+                "token": "NO-EVICT"
             }
         ]
     }

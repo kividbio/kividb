@@ -38,6 +38,23 @@ const KS_SUBKEY_ANY: u32 =
 
 pub static KS_FLAGS: AtomicU32 = AtomicU32::new(0);
 
+/// No class of events: values may be on disk (`store::promote`). Here because
+/// every command tests these flags before it runs, so that a server without a
+/// storage tier pays nothing for one.
+pub const KS_TIER: u32 = 1 << 31;
+
+/// The classes of events announced from now on.
+pub fn set_classes(flags: u32) {
+    // Each bit on its own: `tier_is_on` may run meanwhile.
+    KS_FLAGS.fetch_and(flags | KS_TIER, Ordering::Relaxed);
+    KS_FLAGS.fetch_or(flags & !KS_TIER, Ordering::Relaxed);
+}
+
+/// Values may be on disk from now on.
+pub fn tier_is_on() {
+    KS_FLAGS.fetch_or(KS_TIER, Ordering::Relaxed);
+}
+
 pub fn parse_ks_flags(s: &str) -> u32 {
     if s.is_empty() {
         return 0;

@@ -126,32 +126,34 @@ pub(super) fn read_dragonfly_value(
             hash_with_ttls(fields)
         }
         // RDB_TYPE_SET_WITH_EXPIRY (SADDEX): member, then its expiry as a
-        // number, in Dragonfly's member seconds, or -1.
+        // number, in Dragonfly's member seconds, or -1. A member's expiry is
+        // its TTL here; one already past its time is kept with it, as a hash
+        // field's is (see `rdb_dialect::field_deadline`). A set none of whose
+        // members has a TTL loads as a plain set.
         32 => {
             let count = rdb_read_plain_length(r)?;
-            let now_ms = super::unix_ms_now();
-            let mut set = crate::member_set::MemberSet::new();
+            let mut inner = crate::types::SetInner::new();
             for _ in 0..count {
                 let member = rdb_read_string(r)?;
-                match member_seconds_to_unix_ms(&rdb_read_string(r)?)? {
-                    // Run out: Dragonfly would not load it either.
-                    Some(at) if at <= now_ms => continue,
-                    Some(_) => {
-                        return Err(unrepresentable(format!(
-                            "the set{} has members with their own TTLs (Dragonfly's SADDEX): \
-                             KiviDB keeps no TTLs for set members, and loading them without \
-                             theirs would keep members Dragonfly is going to delete",
-                            named()
-                        )));
-                    }
-                    None => {}
+                let expiry = member_seconds_to_unix_ms(&rdb_read_string(r)?)?;
+                if !inner.members.insert_loaded(&member)? {
+                    return Err(rdb_invalid("duplicate set members"));
                 }
-                set.insert_loaded(&member)?;
+                if let Some(at) = expiry {
+                    inner.expiries.insert(&member, field_deadline(at));
+                }
             }
-            if set.is_empty() {
+            if inner.members.is_empty() {
                 return Ok(None);
             }
-            Ok(Some(KiviDBValue::Set(crate::member_set::shared(set))))
+            if inner.expiries.is_empty() {
+                return Ok(Some(KiviDBValue::Set(crate::member_set::shared(
+                    inner.members,
+                ))));
+            }
+            Ok(Some(KiviDBValue::SetEx(crate::member_set::shared_ex(
+                inner,
+            ))))
         }
         33 | 34 => Err(dragonfly_only(named(), "a Bloom filter", type_id)),
         35 => Err(dragonfly_only(named(), "a count-min sketch", type_id)),
@@ -265,8 +267,8 @@ fn hash_with_ttls(fields: Vec<(Vec<u8>, Vec<u8>, Option<u64>)>) -> io::Result<Op
 /// What became of a key KeyDB gave a member TTL to.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SubExpiry {
-    /// The key is there, the field with its TTL (one that has passed
-    /// too, for `field_expiry` to remove), or the field was not there.
+    /// The key is there, the field or set member with its TTL (one that has
+    /// passed too, for `field_expiry` to remove), or it was not there.
     Applied,
     /// The hash has no fields: the key is gone.
     Emptied,
@@ -275,7 +277,8 @@ pub(super) enum SubExpiry {
 /// A TTL KeyDB gave a member of `key` with `EXPIREMEMBER`, read from the
 /// `keydb-subexpire-key` and `keydb-subexpire-when` aux fields after the key:
 /// the member, and when it expires, in Unix milliseconds. A hash field's
-/// becomes the field's TTL; a set or sorted-set member's is refused.
+/// becomes the field's TTL, and a set member's the member's; a sorted-set
+/// member's is refused.
 pub(super) fn apply_keydb_subexpiry(
     value: &mut KiviDBValue,
     key: &str,
@@ -294,16 +297,26 @@ pub(super) fn apply_keydb_subexpiry(
             crate::types::HashInner::from_fields(fields)
         }
         KiviDBValue::HashEx(h) => std::mem::take(&mut *h.write()),
-        KiviDBValue::Set(_) | KiviDBValue::SortedSet(_) => {
-            let kind = if matches!(value, KiviDBValue::Set(_)) {
-                "set"
-            } else {
-                "sorted set"
-            };
+        KiviDBValue::Set(s) => {
+            let mut inner = crate::types::SetInner::from_members(std::mem::take(&mut *s.write()));
+            if inner.members.contains(member) {
+                inner.expiries.insert(member, field_deadline(at));
+            }
+            *value = KiviDBValue::SetEx(crate::member_set::shared_ex(inner));
+            return Ok(SubExpiry::Applied);
+        }
+        KiviDBValue::SetEx(s) => {
+            let mut inner = s.write();
+            if inner.members.contains(member) {
+                inner.expiries.insert(member, field_deadline(at));
+            }
+            return Ok(SubExpiry::Applied);
+        }
+        KiviDBValue::SortedSet(_) => {
             return Err(unrepresentable(format!(
-                "the {kind} {key} has a member with its own TTL (KeyDB's EXPIREMEMBER): \
-                 KiviDB keeps no TTLs for {kind} members, and loading the member without its \
-                 TTL would keep it after KeyDB deletes it"
+                "the sorted set {key} has a member with its own TTL (KeyDB's EXPIREMEMBER): \
+                 KiviDB keeps no TTLs for sorted-set members, and loading the member without \
+                 its TTL would keep it after KeyDB deletes it"
             )));
         }
         other => {

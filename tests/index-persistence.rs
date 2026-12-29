@@ -4457,6 +4457,125 @@ fn a_loaded_hnsw_graph_drops_a_document_refused_after_the_checkpoint() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The indexes of the snapshot 1.3.0 saved (`tests/fixtures/`), each with the
+/// documents 1.3.0 had in it: `d:1` t `US` and `n-` 5, `d:2` t `a\-b`, `d:3`
+/// t `a-b`, `d:4` t `1e2` and `n-` 5.0, `d:5` t `100`, `d:6` t `b`.
+const FILTERS_1_3_0: [(&str, &str, &[&str]); 6] = [
+    (
+        "case",
+        "!case(@t, 1, 1) && exists(@t)",
+        &["d:1", "d:2", "d:3", "d:4", "d:5", "d:6"],
+    ),
+    ("dash", "@n- == 5", &["d:1", "d:4"]),
+    ("loose", r#"@t == "100""#, &["d:4", "d:5"]),
+    ("order", r#"@t >= "a""#, &[]),
+    ("plain", r#"@t == "US""#, &["d:1"]),
+    ("slash", r#"@t == "a\-b""#, &["d:2"]),
+];
+
+/// The documents of `index`, and its `FILTER` as `FT.INFO` has it.
+fn filtered(c: &mut Conn, index: &str) -> (Vec<String>, String) {
+    let mut keys = found_keys(&c.cmds(&["FT.SEARCH", index, "*", "NOCONTENT"]));
+    keys.sort();
+    let info = format!("{:?}", c.cmds(&["FT.INFO", index]));
+    (keys, info)
+}
+
+/// An index's `FILTER` from 1.3.0 is read as 1.3.0 read it, and the same text
+/// given to `FT.CREATE` now as it is read now; both after a restart from the
+/// snapshot, and from the log alone.
+#[test]
+fn an_index_filter_means_what_it_meant_where_it_was_made() {
+    let _serial = persist_serial();
+    let dir = temp_dir("filter_1_3_0");
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/kividb-1.3.0-index-filters.kdb"
+        ),
+        dir.join("dump.kdb"),
+    )
+    .unwrap();
+    let today: [(&str, &str, &[&str]); 6] = [
+        ("new-case", "!case(@t, 1, 1) && exists(@t)", &[]),
+        ("new-loose", r#"@t == "100""#, &["d:5"]),
+        ("new-order", r#"@t >= "a""#, &["d:2", "d:3", "d:6"]),
+        ("new-plain", r#"@t == "US""#, &["d:1"]),
+        ("new-single", r"@t == 'a\-b'", &["d:3"]),
+        ("new-slash", r#"@t == "a\-b""#, &["d:3"]),
+    ];
+    for start in 0..4 {
+        let port = free_port();
+        let mut srv = start_aof_server(port, &dir, &[]);
+        assert!(wait_for_server(port, Duration::from_secs(10)), "{start}");
+        let mut c = Conn::connect(port);
+        if start == 0 {
+            for (index, filter, _) in today {
+                let r = c.cmds(&[
+                    "FT.CREATE",
+                    index,
+                    "PREFIX",
+                    "1",
+                    "d:",
+                    "FILTER",
+                    filter,
+                    "SCHEMA",
+                    "t",
+                    "TAG",
+                ]);
+                assert!(!format!("{r:?}").contains("Err"), "{index}: {r:?}");
+            }
+        }
+        for (index, filter, keys) in FILTERS_1_3_0.iter().chain(&today) {
+            let (found, info) = filtered(&mut c, index);
+            assert_eq!(found, *keys, "{index}, start {start}");
+            assert!(
+                info.contains(&format!("{:?}", filter.as_bytes())),
+                "{index}: {info}"
+            );
+        }
+        // The first restart reads the log, the ones after it the snapshot.
+        if start == 1 {
+            c.cmds(&["SAVE"]);
+        }
+        send_shutdown_nosave(port);
+        let _ = wait_for_exit(&mut srv, Duration::from_secs(8));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A server starts on a snapshot in which one index's `FILTER` does not read:
+/// everything else is there, and that index holds nothing.
+#[test]
+fn an_index_filter_that_does_not_read_stops_no_start() {
+    let _serial = persist_serial();
+    let dir = temp_dir("filter_unread");
+    let mut image = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/kividb-1.3.0-index-filters.kdb"
+    ))
+    .unwrap();
+    let was = br#"@t == "US""#;
+    let at = image.windows(was.len()).position(|w| w == was).unwrap();
+    image[at..at + was.len()].copy_from_slice(br#"@t == )US""#);
+    std::fs::write(dir.join("dump.kdb"), image).unwrap();
+    let port = free_port();
+    let mut srv = start_aof_server(port, &dir, &[]);
+    assert!(wait_for_server(port, Duration::from_secs(10)));
+    let mut c = Conn::connect(port);
+    for (index, _, keys) in FILTERS_1_3_0 {
+        let keys = if index == "plain" { &[] } else { keys };
+        assert_eq!(filtered(&mut c, index).0, keys, "{index}");
+    }
+    let r = c.cmds(&["HGET", "d:1", "t"]);
+    assert!(matches!(&r, RespValue::Bulk(b) if b == b"US"), "{r:?}");
+    c.cmds(&["HSET", "d:7", "t", "US"]);
+    assert!(filtered(&mut c, "plain").0.is_empty());
+    send_shutdown_nosave(port);
+    let _ = wait_for_exit(&mut srv, Duration::from_secs(8));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn filter_survives_snapshot_and_aof_restart() {
     let _serial = persist_serial();

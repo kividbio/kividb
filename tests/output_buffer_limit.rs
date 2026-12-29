@@ -1668,3 +1668,147 @@ fn a_replica_drains_after_its_sync_and_is_dropped_only_when_it_stays_over() {
         writing.join().unwrap();
     }
 }
+
+// ── client-query-buffer-limit ─────────────────────────────────────────────────
+
+/// How a request is taken under a `client-query-buffer-limit` of 1 MB: sent
+/// whole, whether the client is then closed, and what it was answered.
+fn sent_under_a_1mb_query_limit(server: &Server, request: Vec<u8>) -> (bool, Vec<u8>) {
+    let mut c = server.conn();
+    let mut writer = c.writer.try_clone().unwrap();
+    let sending = std::thread::spawn(move || {
+        // Refused part way when the server closes first.
+        let _ = writer.write_all(&request);
+        // The end of what is sent, for a client that is kept.
+        let _ = writer.write_all(&encode(&[b"ECHO", b"the end"]));
+    });
+    let mut got = Vec::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    let closed = loop {
+        match c.reader.read(&mut chunk) {
+            Ok(0) => break true,
+            Ok(n) => got.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(e) => panic!("neither closed nor answered: {e}"),
+        }
+        if got.ends_with(b"$7\r\nthe end\r\n") {
+            break false;
+        }
+    };
+    sending.join().unwrap();
+    (closed, got)
+}
+
+/// `client-query-buffer-limit` holds every client, waiting or not, by what
+/// Redis 8.12 counts: the argument still arriving, its line end included,
+/// and the arguments a transaction has queued. The arguments of a request
+/// that have arrived, and the commands of a pipeline, are not counted
+/// together. A client past it is closed without an error, after the replies
+/// it is owed, and counted.
+#[test]
+fn the_query_buffer_limit_holds_every_request() {
+    let _turn = serial();
+    for &io_model in io_models() {
+        let server = Server::start(io_model);
+        let limit = |value: &str| {
+            let set = server
+                .conn()
+                .cmd(&["CONFIG", "SET", "client-query-buffer-limit", value]);
+            assert!(set.ok(), "{set:?}");
+        };
+        limit("1mb");
+        let value = |len: usize| vec![b'x'; len];
+        let transaction = |commands: usize| {
+            let mut sent = encode(&[b"MULTI"]);
+            for _ in 0..commands {
+                sent.extend(encode(&[b"SET", b"t", &value(100_000)]));
+            }
+            sent.extend(encode(&[b"EXEC"]));
+            sent
+        };
+        let many: Vec<Vec<u8>> = (0..50)
+            .map(|i| format!("k{i}").into_bytes())
+            .flat_map(|key| [key, value(100_000)])
+            .collect();
+        let mut mset: Vec<&[u8]> = vec![b"MSET"];
+        mset.extend(many.iter().map(Vec::as_slice));
+
+        let mut closed_so_far = 0;
+        for (what, sent, closes) in [
+            // The argument and its line end come to the limit.
+            (
+                "at the limit",
+                encode(&[b"SET", b"k", &value(MB - 2)]),
+                false,
+            ),
+            ("a byte over", encode(&[b"SET", b"k", &value(MB - 1)]), true),
+            ("three times", encode(&[b"SET", b"k", &value(3 * MB)]), true),
+            ("5 MB of small arguments", encode(&mset), false),
+            (
+                "a 5 MB pipeline",
+                encode(&[b"SET", b"p", &value(50)]).repeat(5 * MB / 80),
+                false,
+            ),
+            (
+                "a 5 MB pipeline of 100 KB values",
+                encode(&[b"SET", b"p", &value(100_000)]).repeat(50),
+                false,
+            ),
+            ("a 500 KB transaction", transaction(5), false),
+            ("a 3 MB transaction", transaction(30), true),
+        ] {
+            let (closed, got) = sent_under_a_1mb_query_limit(&server, sent);
+            assert_eq!(closed, closes, "{io_model}: {what}");
+            assert!(
+                !got.windows(4).any(|w| w == b"-ERR"),
+                "{io_model}: {what}: {:?}",
+                String::from_utf8_lossy(&got)
+            );
+            closed_so_far += u32::from(closes);
+            assert_eq!(
+                server.info_field("client_query_buffer_limit_disconnections"),
+                closed_so_far.to_string(),
+                "{io_model}: {what}"
+            );
+        }
+        assert_eq!(server.conn().cmd(&["EXISTS", "t"]), V::Int(1));
+
+        // Set while a request is arriving: the next bytes are held to it.
+        limit("10mb");
+        let mut c = server.conn();
+        let big = encode(&[b"SET", b"live", &value(5 * MB)]);
+        c.writer.write_all(&big[..3 * MB]).unwrap();
+        assert_eq!(server.conn().cmd(&["EXISTS", "live"]), V::Int(0));
+        limit("1mb");
+        let _ = c.writer.write_all(&big[3 * MB..3 * MB + 100_000]);
+        assert!(c.closed_within(Duration::from_secs(10)), "{io_model}");
+        limit("10mb");
+        let mut c = server.conn();
+        c.writer.write_all(&big).unwrap();
+        assert_eq!(c.read(), Some(V::Str("OK".into())), "{io_model}");
+    }
+}
+
+/// What a master sends its replica is not held to the replica's
+/// `client-query-buffer-limit`, as in Redis.
+#[test]
+fn a_masters_stream_is_not_held_to_the_query_buffer_limit() {
+    let _turn = serial();
+    let master = Server::start("tokio");
+    let replica = Server::start_replica(&master);
+    let set = replica
+        .conn()
+        .cmd(&["CONFIG", "SET", "client-query-buffer-limit", "1mb"]);
+    assert!(set.ok(), "{set:?}");
+    let mut m = master.conn();
+    assert!(m.cmd(&["SET", "big", &"v".repeat(4 * MB)]).ok());
+    assert_eq!(m.cmd(&["WAIT", "1", "10000"]), V::Int(1));
+    assert_eq!(
+        replica.conn().cmd(&["STRLEN", "big"]),
+        V::Int(4 * MB as i64)
+    );
+    assert_eq!(
+        replica.info_field("client_query_buffer_limit_disconnections"),
+        "0"
+    );
+}

@@ -1489,3 +1489,380 @@ fn strings_written_in_place_converge_on_the_replica_and_the_aof() {
     let mut m = master.conn();
     assert_eq!(dataset(&mut m), want, "the AOF replayed");
 }
+
+// ── FT.SEARCH counts beside keys with a time to live ─────────────────────────
+//
+// `FT.SEARCH` without a KNN clause counts and pages its matches from the
+// postings (`page_from_postings`). The keys past their time that nothing
+// has deleted yet are found in the expiry lists, gone through only as far
+// as a key may be due (`ShardMap::due_looks`): after a sweep, the near list
+// alone, until its horizon; before the first one, all of them. Where that is
+// more keys than there are matches, the documents are read instead. Either
+// way the count is exact. No counter says which way a search went: these
+// tests check what it answers.
+
+/// An index `idx` of the hashes `doc:*`, with a TAG field `t`.
+fn tag_index(c: &mut Conn) {
+    c.ok(&[
+        "FT.CREATE",
+        "idx",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "doc:",
+        "SCHEMA",
+        "t",
+        "TAG",
+    ]);
+}
+
+/// `@t:{a}`: the count of `LIMIT 0 0`, and the keys of a page that holds
+/// every match, sorted.
+fn tagged(c: &mut Conn) -> (i64, Vec<String>) {
+    let count = match c.cmd(&["FT.SEARCH", "idx", "@t:{a}", "LIMIT", "0", "0"]) {
+        V::Array(parts) => parts[0].int(),
+        other => panic!("FT.SEARCH: {other:?}"),
+    };
+    let page = c.cmd(&[
+        "FT.SEARCH",
+        "idx",
+        "@t:{a}",
+        "NOCONTENT",
+        "LIMIT",
+        "0",
+        "100000",
+    ]);
+    let parts = match page {
+        V::Array(parts) => parts,
+        other => panic!("FT.SEARCH: {other:?}"),
+    };
+    assert_eq!(parts[0].int(), count, "the count of the page");
+    let mut keys: Vec<String> = parts[1..].iter().map(|k| k.text().unwrap()).collect();
+    keys.sort();
+    (count, keys)
+}
+
+/// `doc:{i}` for each `i`, sorted as [`tagged`] sorts them.
+fn doc_keys(ids: impl Iterator<Item = usize>) -> Vec<String> {
+    let mut keys: Vec<String> = ids.map(|i| format!("doc:{i}")).collect();
+    keys.sort();
+    keys
+}
+
+/// Every command of `commands`, in pipelines, none of them refused.
+fn write_all(c: &mut Conn, commands: &[Vec<String>]) {
+    for chunk in commands.chunks(500) {
+        let args: Vec<Vec<&str>> = chunk
+            .iter()
+            .map(|command| command.iter().map(String::as_str).collect())
+            .collect();
+        for (reply, args) in c.pipeline(&args).iter().zip(&args) {
+            assert!(!matches!(reply, V::Error(_)), "{args:?}: {reply:?}");
+        }
+    }
+}
+
+fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| a.to_string()).collect()
+}
+
+/// `count` keys `pad:*` (not documents) set to live an hour.
+fn hour_pads(count: usize) -> Vec<Vec<String>> {
+    (0..count)
+        .map(|i| owned(&["SET", &format!("pad:{i}"), "x", "EX", "3600"]))
+        .collect()
+}
+
+/// More keys set to live an hour than the search has matches, every
+/// document among them. Past the first sweep none of them may come due
+/// before the horizon, so the lists are not gone through and the count and
+/// the page come from the postings; they are exact. A matching document
+/// past its time (active expiry off, so nothing deletes it) is neither
+/// counted nor shown.
+#[test]
+fn a_search_counts_its_matches_among_keys_set_to_live_an_hour() {
+    let s = Server::start(&["--enable-debug-command", "yes"]);
+    let mut c = s.conn();
+    tag_index(&mut c);
+    let mut writes = Vec::new();
+    for i in 0..150 {
+        let key = format!("doc:{i}");
+        let tag = if i % 3 == 2 { "b" } else { "a" };
+        writes.push(owned(&["HSET", &key, "t", tag]));
+        writes.push(owned(&["EXPIRE", &key, "3600"]));
+    }
+    writes.extend(hour_pads(3_000));
+    write_all(&mut c, &writes);
+    let want = doc_keys((0..150).filter(|i| i % 3 != 2));
+    assert_eq!(want.len(), 100);
+    // The expiry cycle runs ten times a second, and sweeps each shard's
+    // lists on its first pass over keys with a time to live.
+    thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(tagged(&mut c), (100, want.clone()));
+
+    c.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
+    assert_eq!(c.cmd(&["HSET", "doc:gone", "t", "a"]).int(), 1);
+    assert_eq!(c.cmd(&["PEXPIRE", "doc:gone", "50"]).int(), 1);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(tagged(&mut c), (100, want.clone()));
+    // A document set to live an hour that matches comes in.
+    assert_eq!(c.cmd(&["HSET", "doc:new", "t", "a"]).int(), 1);
+    assert_eq!(c.cmd(&["EXPIRE", "doc:new", "3600"]).int(), 1);
+    let mut with_new = want;
+    with_new.push("doc:new".into());
+    with_new.sort();
+    assert_eq!(tagged(&mut c), (101, with_new));
+    c.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "1"]);
+}
+
+/// On a replica, which deletes nothing for its time and sweeps no lists: a
+/// matching document past its time is neither counted nor shown, with fewer
+/// keys with a time to live than there are matches (the lists gone through)
+/// and with more (the documents read). Then on the master, whose sweep is
+/// off: the replica is asked first, as a read of the document on the master
+/// would delete it and send the deletion on.
+#[test]
+fn a_replica_counts_no_match_past_its_time() {
+    let master = Server::start(&["--enable-debug-command", "yes"]);
+    let replica = Server::replica_of(&master);
+    let (mut m, mut r) = (master.conn(), replica.conn());
+    m.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
+    tag_index(&mut m);
+    let mut writes: Vec<Vec<String>> = (0..60)
+        .map(|i| owned(&["HSET", &format!("doc:{i}"), "t", "a"]))
+        .collect();
+    writes.push(owned(&["HSET", "doc:gone", "t", "a"]));
+    writes.push(owned(&["PEXPIRE", "doc:gone", "200"]));
+    write_all(&mut m, &writes);
+    caught_up(&mut m, &mut r);
+    thread::sleep(Duration::from_millis(400));
+    let want = doc_keys(0..60);
+    assert_eq!(tagged(&mut r), (60, want.clone()), "the replica");
+
+    write_all(&mut m, &hour_pads(2_000));
+    caught_up(&mut m, &mut r);
+    assert_eq!(tagged(&mut r), (60, want.clone()), "the replica, many keys");
+    assert_eq!(tagged(&mut m), (60, want), "the master");
+}
+
+/// Right after a start, before any sweep has sorted the keys with a time to
+/// live (active expiry off from the first command, before any key has one),
+/// and right after a restart that loads them: the count is exact, with
+/// fewer keys with a time to live than there are matches and with more.
+#[test]
+fn a_search_right_after_start_counts_exactly() {
+    let mut s = Server::start(&["--aof", "--enable-debug-command", "yes"]);
+    let mut c = s.conn();
+    c.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
+    tag_index(&mut c);
+    let mut writes: Vec<Vec<String>> = (0..60)
+        .map(|i| owned(&["HSET", &format!("doc:{i}"), "t", "a"]))
+        .collect();
+    writes.push(owned(&["HSET", "doc:gone", "t", "a"]));
+    writes.push(owned(&["PEXPIRE", "doc:gone", "100"]));
+    write_all(&mut c, &writes);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        tagged(&mut c),
+        (60, doc_keys(0..60)),
+        "few keys with a time"
+    );
+
+    let mut writes = Vec::new();
+    for i in 60..120 {
+        let key = format!("doc:{i}");
+        writes.push(owned(&["HSET", &key, "t", "a"]));
+        writes.push(owned(&["EXPIRE", &key, "3600"]));
+    }
+    writes.extend(hour_pads(2_000));
+    write_all(&mut c, &writes);
+    let want = doc_keys(0..120);
+    assert_eq!(tagged(&mut c), (120, want.clone()), "many keys with a time");
+
+    s.restart();
+    let mut c = s.conn();
+    assert_eq!(tagged(&mut c), (120, want), "after a restart");
+}
+
+/// `SORT ... STORE` by keys its patterns name, one of them past its time: a
+/// replica and a replay of the AOF have the list the master stored.
+#[test]
+fn a_sort_stored_by_keys_past_their_time_is_the_same_everywhere() {
+    let mut master = Server::start(&["--aof", "--enable-debug-command", "yes"]);
+    let replica = Server::replica_of(&master);
+    let mut m = master.conn();
+    let mut r = replica.conn();
+    // Nothing but a command that names the key deletes it.
+    m.ok(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
+    for db in ["0", "1"] {
+        m.ok(&["SELECT", db]);
+        m.cmd(&["RPUSH", "ids", "1", "2", "3"]);
+        m.cmd(&["RPUSH", "own", "1", "2", "3"]);
+        m.ok(&[
+            "MSET", "w_1", "9", "w_2", "2", "w_3", "3", "n_2", "two", "n_3", "three",
+        ]);
+        m.ok(&["SET", "n_1", "one"]);
+        for id in ["1", "2", "3"] {
+            m.cmd(&["HSET", &format!("h_{id}"), "f", &format!("f{id}")]);
+        }
+        m.ok(&["SET", "was_string", "x"]);
+        m.cmd(&["RPUSH", "emptied", "x"]);
+        for key in ["w_1", "n_1", "h_1"] {
+            assert_eq!(m.cmd(&["PEXPIRE", key, "50"]), V::Int(1));
+        }
+    }
+    thread::sleep(Duration::from_millis(100));
+
+    let mut stored = vec![
+        "by",
+        "get",
+        "field",
+        "was_string",
+        "own",
+        "emptied",
+        "queued",
+    ];
+    for db in ["0", "1"] {
+        m.ok(&["SELECT", db]);
+        for (sort, count) in [
+            (vec!["SORT", "ids", "BY", "w_*", "STORE", "by"], 3),
+            (
+                vec!["SORT", "ids", "GET", "#", "GET", "n_*", "STORE", "get"],
+                6,
+            ),
+            (vec!["SORT", "ids", "GET", "h_*->f", "STORE", "field"], 3),
+            (
+                vec!["sort", "ids", "by", "w_*", "desc", "store", "was_string"],
+                3,
+            ),
+            (vec!["SORT", "own", "BY", "w_*", "STORE", "own"], 3),
+            (
+                vec![
+                    "SORT", "ids", "BY", "w_*", "LIMIT", "9", "9", "STORE", "emptied",
+                ],
+                0,
+            ),
+        ] {
+            assert_eq!(m.cmd(&sort), V::Int(count), "{sort:?}");
+        }
+        m.ok(&["MULTI"]);
+        m.cmd(&["INCR", "with"]);
+        m.cmd(&["SORT", "ids", "BY", "w_*", "GET", "n_*", "STORE", "queued"]);
+        assert_eq!(m.cmd(&["EXEC"]), V::Array(vec![V::Int(1), V::Int(3)]));
+        if cfg!(feature = "lua") {
+            let script = "return redis.call('SORT', 'ids', 'BY', 'w_*', 'STORE', KEYS[1])";
+            assert_eq!(m.cmd(&["EVAL", script, "1", "scripted"]), V::Int(3));
+        }
+    }
+    if cfg!(feature = "lua") {
+        stored.push("scripted");
+    }
+
+    let texts = |c: &mut Conn, key: &str| -> Vec<String> {
+        match c.cmd(&["LRANGE", key, "0", "-1"]) {
+            V::Array(items) => items.iter().map(|v| v.text().unwrap()).collect(),
+            other => panic!("{key}: {other:?}"),
+        }
+    };
+    let lists = |c: &mut Conn| -> Vec<(String, Vec<String>)> {
+        let mut all = Vec::new();
+        for db in ["0", "1"] {
+            c.ok(&["SELECT", db]);
+            for key in &stored {
+                all.push((format!("{db}:{key}"), texts(c, key)));
+            }
+        }
+        all
+    };
+    let on_master = lists(&mut m);
+    assert_eq!(on_master[0].1, ["1", "2", "3"], "sorted without `w_1`");
+    assert_eq!(on_master[1].1, ["1", "", "2", "two", "3", "three"]);
+    assert_eq!(on_master[2].1, ["", "f2", "f3"]);
+    r.ok(&["SELECT", "1"]);
+    caught_up(&mut m, &mut r);
+    assert_eq!(lists(&mut r), on_master, "the replica");
+
+    // One step: what is deleted and what is pushed are not to be parted.
+    aof_holds(&master, "RPUSH", 2);
+    let mut aof = master.aof();
+    aof.retain(|command| command[0] != "SELECT");
+    for at in positions(&aof, "RPUSH", "by") {
+        let around: Vec<&str> = [at - 2, at - 1, at + 1]
+            .iter()
+            .map(|&i| aof[i][0].as_str())
+            .collect();
+        assert_eq!(around, ["MULTI", "DEL", "EXEC"]);
+    }
+    drop(m);
+    master.restart();
+    assert_eq!(lists(&mut master.conn()), on_master, "a replay of the AOF");
+}
+
+/// What a `SORT ... STORE` stores, on the master, its replica and the master
+/// after a replay of its AOF: the first of a set in the order it is kept in
+/// (`BY nosort`), and members that are the same number, which sort alike.
+#[test]
+fn a_sort_stored_in_a_sets_own_order_is_the_same_everywhere() {
+    let mut master = Server::with_aof();
+    let replica = Server::replica_of(&master);
+    let mut m = master.conn();
+    let mut r = replica.conn();
+
+    let words: Vec<String> = (0..1000).map(|i| format!("member-{i}")).collect();
+    let ties: Vec<String> = (0..600)
+        .flat_map(|i| [format!("{i}"), format!("{i}.0"), format!("0{i}")])
+        .collect();
+    for (key, members) in [("words", &words), ("ties", &ties)] {
+        let mut add = vec!["SADD", key];
+        add.extend(members.iter().map(String::as_str));
+        assert_eq!(m.cmd(&add), V::Int(members.len() as i64));
+    }
+    // From a list, a sorted set and a set of integers as well: every
+    // `STORE` is sent alike.
+    m.cmd(&["RPUSH", "list", "3", "1", "2"]);
+    m.cmd(&["ZADD", "scores", "3", "a", "1", "b", "2", "c"]);
+    m.cmd(&["SADD", "numbers", "3", "1", "2"]);
+    let mut stored = Vec::new();
+    for (i, sort) in [
+        &["SORT", "words", "BY", "nosort", "LIMIT", "0", "10"][..],
+        &["SORT", "words", "BY", "nosort"],
+        &["SORT", "ties"],
+        &["SORT", "ties", "DESC", "LIMIT", "5", "100"],
+        &[
+            "SORT", "ties", "BY", "nosort", "GET", "#", "LIMIT", "0", "7",
+        ],
+        &["SORT", "words", "ALPHA"],
+        &["SORT", "list"],
+        &["SORT", "scores", "BY", "nosort", "DESC"],
+        &["SORT", "numbers", "DESC"],
+        &["SORT", "absent"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("stored-{i}");
+        let mut sort = sort.to_vec();
+        sort.extend(["STORE", &key]);
+        assert!(m.cmd(&sort).int() >= 0, "{sort:?}");
+        stored.push(key);
+    }
+    let lists = |c: &mut Conn| -> Vec<(String, V)> {
+        stored
+            .iter()
+            .map(|key| (key.clone(), c.cmd(&["LRANGE", key, "0", "-1"])))
+            .collect()
+    };
+    let on_master = lists(&mut m);
+    assert!(matches!(&on_master[0].1, V::Array(items) if items.len() == 10));
+    caught_up(&mut m, &mut r);
+    assert!(lists(&mut r) == on_master, "the replica stored other lists");
+    aof_holds(&master, "RPUSH", stored.len() - 1);
+    assert!(positions(&master.aof(), "SORT", "words").is_empty());
+    drop(m);
+    master.restart();
+    assert!(
+        lists(&mut master.conn()) == on_master,
+        "a replay of the AOF stored other lists"
+    );
+}

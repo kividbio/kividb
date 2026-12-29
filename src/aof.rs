@@ -1,5 +1,6 @@
 use crate::cpus::BuilderExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Bytes of the records queued for the AOF so far. Counted by whoever
@@ -115,10 +116,46 @@ pub const SNAPSHOT_PATH: &str = "dump.kdb";
 // something on disk, can only do that through `INFO persistence` — and until
 // now that section reported a hardcoded `-1` and no size at all.
 
-/// Wall-clock duration of the last *completed* rewrite, in milliseconds.
-/// `u64::MAX` is the sentinel for "no rewrite has run in this process", which
-/// `INFO` renders as Redis's `-1`.
-static AOF_LAST_REWRITE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Publish a successful rewrite's timings together, after the dump is
+/// installed. A failed attempt changes the status but leaves this sample intact.
+#[derive(Clone, Copy)]
+pub(crate) struct RewriteTimes {
+    pub total: Duration,
+    pub gate: Option<Duration>,
+    pub capture: Duration,
+    pub handoff: Duration,
+    pub workers: usize,
+    pub worker_median: Duration,
+    pub worker_max: Duration,
+}
+
+static LAST_REWRITE: parking_lot::Mutex<Option<RewriteTimes>> = parking_lot::Mutex::new(None);
+
+pub(crate) fn last_rewrite() -> Option<RewriteTimes> {
+    *LAST_REWRITE.lock()
+}
+
+fn worker_times(times: &mut [Duration]) -> (Duration, Duration) {
+    times.sort_unstable();
+    let n = times.len();
+    if n == 0 {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let median = (times[(n - 1) / 2] + times[n / 2]) / 2;
+    (median, times[n - 1])
+}
+
+#[test]
+fn capture_worker_median_and_max() {
+    let us = Duration::from_micros;
+    assert_eq!(worker_times(&mut []), (us(0), us(0)));
+    assert_eq!(worker_times(&mut [us(7)]), (us(7), us(7)));
+    assert_eq!(worker_times(&mut [us(9), us(1), us(4)]), (us(4), us(9)));
+    assert_eq!(
+        worker_times(&mut [us(10), us(6), us(2), us(4)]),
+        (us(5), us(10))
+    );
+}
 
 /// AOF size in bytes immediately after the last rewrite swap — or, if none has
 /// run, the size the writer found at startup.
@@ -142,7 +179,20 @@ static AOF_LAST_REWRITE_OK: std::sync::atomic::AtomicBool =
 /// an operator truncating it, a restart), and a *wrong* durability metric is
 /// worse than a slightly more expensive one. `INFO` is not a hot path.
 pub fn current_size() -> u64 {
-    std::fs::metadata(AOF_PATH).map(|m| m.len()).unwrap_or(0)
+    std::fs::metadata(log_path()).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The name of the file the writer appends to: `appendonly.aof`, or
+/// `appendonly.aof.prev` from a checkpoint's move of the log aside to its
+/// turn-over (see [`prepare_new_log`]), and after a checkpoint that failed
+/// before its turn-over could not give the log its name back (see
+/// [`put_log_back`]).
+fn log_path() -> &'static str {
+    if LOG_MOVED_ASIDE.load(Ordering::Relaxed) {
+        AOF_PREV_PATH
+    } else {
+        AOF_PATH
+    }
 }
 
 /// Bytes the AOF held at the last rewrite (or at startup). See [`AOF_BASE_SIZE`].
@@ -153,14 +203,6 @@ pub fn base_size() -> u64 {
 /// Latch the current on-disk size as the new rewrite baseline.
 pub fn record_base_size() {
     AOF_BASE_SIZE.store(current_size(), Ordering::Relaxed);
-}
-
-/// Duration of the last completed rewrite, or `None` if none has run.
-pub fn last_rewrite_duration() -> Option<std::time::Duration> {
-    match AOF_LAST_REWRITE_MS.load(Ordering::Relaxed) {
-        u64::MAX => None,
-        ms => Some(std::time::Duration::from_millis(ms)),
-    }
 }
 
 /// Did the last rewrite attempt succeed? True when none has run yet.
@@ -568,6 +610,58 @@ fn old_log_end_on_disk(log: &[u8]) -> std::io::Result<OldLogEnd> {
     let prev = std::fs::File::open(AOF_PREV_PATH)?;
     let prev_len = prev.metadata()?.len();
     old_log_end(log, prev_len, |len| hash_of_end_of(&prev, len))
+}
+
+/// The length the record at the start of `log` gives the old log it goes on
+/// from (see [`old_log_end_record`]); `None` if it has no such record.
+fn recorded_old_log_len(log: &[u8]) -> Option<u64> {
+    aof_delta_generation(log)?;
+    let (cmd, _) = parse_one_command(&log[AOF_DELTA_HEADER_LEN..])?;
+    as_old_log_end(&cmd).map(|(len, _)| len)
+}
+
+/// Stop a start whose log, `log`, goes on from save number `aof_generation`,
+/// past `dump_generation`, the save number on disk (0: none), with no old log
+/// beside it: the dump it goes on from is not here, nor, for the new log of a
+/// checkpoint that did not finish, the old log. Its writes would be applied
+/// over a dataset without the ones before them. Nothing is changed on disk,
+/// and the message says which files were found and what can be done.
+fn refuse_log_after_another_save(log: &[u8], aof_generation: u64, dump_generation: u64) -> ! {
+    let found = if dump_generation == 0 {
+        format!(
+            "{AOF_PATH} continues from save number {aof_generation}, but there is no save number \
+             on disk (no {AOF_GEN_PATH}: no checkpoint has finished in this data directory): the \
+             log and the dataset on disk do not belong together, and the writes made before \
+             save number {aof_generation} are in neither"
+        )
+    } else {
+        format!(
+            "{AOF_PATH} continues from save number {aof_generation}, but dump.kdb is save number \
+             {dump_generation}: the two files do not belong together, and the writes made \
+             between those saves are in neither"
+        )
+    };
+    let started = match recorded_old_log_len(log) {
+        Some(len) => format!(
+            " {AOF_PATH} was started by a checkpoint after {AOF_PREV_PATH}, which was {len} bytes \
+             long then and holds the writes made since the dump that checkpoint started from; \
+             there is no {AOF_PREV_PATH} in the data directory."
+        ),
+        None => format!(
+            " Neither the dump of save number {aof_generation} nor an {AOF_PREV_PATH} that \
+             {AOF_PATH} goes on from is in the data directory."
+        ),
+    };
+    log_fatal!(
+        "{found}.{started} To load those writes, put {AOF_PREV_PATH} back (or the dump.kdb and \
+         {AOF_GEN_PATH} of save number {aof_generation}) and start again: {AOF_PATH} is left \
+         as it is. To start without them, move {AOF_PATH} out of the data directory: the \
+         server then starts from what dump.kdb holds (empty if there is none), and the writes \
+         in the file moved can be sent to it (`tail -c +17 <file> | redis-cli --pipe`; a first \
+         record KIVIDB.AOF-OLD-LOG-END is refused as an unknown command and changes nothing), \
+         knowing that the writes before them are not in the dataset"
+    );
+    std::process::exit(1);
 }
 
 /// Say, at a start, that the old log of a checkpoint that did not finish
@@ -1263,6 +1357,69 @@ pub(crate) fn dump_saved_without_log() {
     LOG_SUPERSEDED.store(true, Ordering::Relaxed);
 }
 
+/// What `item` takes while it is queued for the writer: its bytes, and its
+/// slot in the queue, taken as the size of a `Vec` (24 bytes). The queue's
+/// own node is larger, so `mem_aof_buffer` is an approximation, a little
+/// under what the queue holds.
+#[inline]
+fn queued_size(item: &Vec<u8>) -> isize {
+    (item.capacity() + std::mem::size_of::<Vec<u8>>()) as isize
+}
+
+/// `bytes` put on the writer's queue (taken off, if negative): not counted
+/// against `maxmemory` while there, as Redis does not count its AOF buffer
+/// (see `memory_use::in_flight`). Everything put on the queue is counted
+/// as it is sent ([`AofTx`]), and taken off as it is taken ([`drain_into`]):
+/// records, barriers and turn-over marks alike.
+#[inline]
+fn queued_for_writer(bytes: isize) {
+    crate::memory_use::in_flight(crate::memory_use::Queue::Aof, bytes);
+}
+
+/// The sending end of the AOF writer's queue. The only way onto the queue:
+/// what it sends is counted as queued ([`queued_for_writer`]) until
+/// [`drain_into`] takes it, so a sender cannot put a record on the queue
+/// without it.
+#[derive(Clone, Debug)]
+pub struct AofTx(mpsc::UnboundedSender<Vec<u8>>);
+
+/// The AOF writer's queue: [`AofTx`] for the connections, the receiver for
+/// [`start_aof_writer`].
+pub fn queue() -> (AofTx, mpsc::UnboundedReceiver<Vec<u8>>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (AofTx(tx), rx)
+}
+
+impl AofTx {
+    /// Put `item` on the queue, counted as queued. False if the writer is
+    /// gone, and `item` with it.
+    #[inline]
+    fn send(&self, item: Vec<u8>) -> bool {
+        // Before it is sent: it may be taken off at once.
+        let queued = queued_size(&item);
+        queued_for_writer(queued);
+        if self.0.send(item).is_err() {
+            queued_for_writer(-queued);
+            return false;
+        }
+        true
+    }
+}
+
+impl crate::commands::ctx::AofSender for AofTx {
+    fn send_aof(&self, data: Vec<u8>) {
+        if self.send(data) {
+            records_queued();
+        } else {
+            record_lost_aof_record();
+        }
+    }
+
+    fn try_send_aof(&self, data: Vec<u8>) -> bool {
+        self.send(data)
+    }
+}
+
 /// Wakes the writer thread: a record or a barrier has been queued. Kept as a
 /// permit if it is busy, so nothing queued is left behind.
 static QUEUED: std::sync::LazyLock<tokio::sync::Notify> =
@@ -1287,7 +1444,10 @@ pub fn records_queued() {
 
 /// A replica has applied a batch of its master's stream. Its records have no
 /// reply waiting for them to write them, and a read-only replica takes no
-/// writes of its own whose replies would: the writer thread writes them. Left to the
+/// writes of its own whose replies would: the writer thread writes them.
+/// While acknowledgements wait for the AOF ([`acks_wait`]), the replica's
+/// acknowledgement to its master waits for them too, on a barrier of its
+/// own ([`barrier_behind_queued`]). Left to the
 /// writer's sync once a second, a replica under sustained writes fell behind
 /// its master, its queue (and with it its memory) grew by the second, and
 /// its checkpoints, queued behind the backlog, did not finish for minutes.
@@ -1304,6 +1464,15 @@ fn write_what_is_queued(block: bool) -> Option<bool> {
     let mut log = if block { LOG.lock() } else { LOG.try_lock()? };
     let log = log.as_mut()?;
     Some(write_queued(&mut log.file, &mut log.rx, None, false).1)
+}
+
+/// [`write_what_is_queued`] without waiting for the log, and no more than
+/// one batch ([`MAX_AOF_BATCH_BYTES`]): the writer thread is woken for the
+/// rest. `None` if someone else is writing now.
+fn write_a_batch_of_what_is_queued() -> Option<bool> {
+    let mut log = LOG.try_lock()?;
+    let log = log.as_mut()?;
+    Some(write_queued_up_to(&mut log.file, &mut log.rx, None, false, MAX_AOF_BATCH_BYTES).1)
 }
 
 /// A barrier in the queue, followed by its number.
@@ -1440,7 +1609,7 @@ pub fn may_log(cmd: &[&[u8]]) -> bool {
     // EVAL, EVALSHA, FCALL and EXEC may write from what they run.
     match cmd0.len() {
         4 => is("EVAL") || is("EXEC"),
-        5 => is("FCALL"),
+        5 => is("FCALL") || by_arguments("BLESS"),
         6 => by_arguments("SCRIPT"),
         7 => is("EVALSHA") || by_arguments("MIGRATE"),
         8 => by_arguments("FUNCTION"),
@@ -1460,7 +1629,7 @@ const ACK_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// [`ACK_WAIT_LIMIT`] behind, a reply is late, not lost — and is sent
 /// without its write, which a process killed then can lose. With the AOF
 /// off, or no writer, nothing to wait for.
-pub async fn written(tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
+pub async fn written(tx: &AofTx) {
     if !acks_wait() || !WRITER_RUNNING.load(Ordering::Acquire) {
         return;
     }
@@ -1469,7 +1638,7 @@ pub async fn written(tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
     BARRIERS.lock().insert(id, done);
     let mut mark = BARRIER_MARK.to_vec();
     mark.extend_from_slice(&id.to_le_bytes());
-    if tx.send(mark).is_err() {
+    if !tx.send(mark) {
         BARRIERS.lock().remove(&id);
         return;
     }
@@ -1562,6 +1731,80 @@ pub fn written_blocking(deadline: std::time::Instant) -> bool {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// For a replica's acknowledgement to its master: a barrier behind every
+/// record queued on the AOF so far, answered once they are in the file, and
+/// under `appendfsync always` synced to disk, as a reply's is ([`written`]).
+/// One batch of what is queued ([`MAX_AOF_BATCH_BYTES`]) is written here,
+/// as a reply's waiting connection writes it, unless someone else is
+/// writing; the writer thread is woken for the rest. The barrier does not
+/// wait for the writer thread's sync of the second, which holds that thread
+/// for as long as the disk takes, unless more than a batch is queued ahead
+/// of it. The sync `appendfsync always` asks for is the writer thread's,
+/// and the replica does not wait for it here: it goes on applying its
+/// master's stream meanwhile. Unlike a reply's wait, never given up after
+/// [`ACK_WAIT_LIMIT`]: an acknowledgement is sent later, never ahead of its
+/// records.
+///
+/// `None` when there is nothing to wait for: acknowledgements do not wait
+/// for the AOF ([`acks_wait`]), there is no writer, or the barrier could
+/// not be queued (the writer has gone, as [`written`] finds it).
+pub fn barrier_behind_queued() -> Option<tokio::sync::oneshot::Receiver<()>> {
+    if !acks_wait() || !WRITER_RUNNING.load(Ordering::Acquire) {
+        return None;
+    }
+    let tx = GLOBAL_AOF_TX.get()?;
+    let id = NEXT_BARRIER.fetch_add(1, Ordering::Relaxed);
+    let (done, wait) = tokio::sync::oneshot::channel();
+    BARRIERS.lock().insert(id, done);
+    let mut mark = BARRIER_MARK.to_vec();
+    mark.extend_from_slice(&id.to_le_bytes());
+    if !tx.try_send_aof(mark) {
+        BARRIERS.lock().remove(&id);
+        return None;
+    }
+    if write_a_batch_of_what_is_queued().is_none() {
+        QUEUED.notify_one();
+    }
+    Some(wait)
+}
+
+/// Even while the AOF describes the dataset in memory; odd from the moment
+/// it does not (`CONFIG SET appendonly yes`, from the flag up to the end of
+/// its checkpoint; a replica's rebase onto a full sync that failed) until a
+/// checkpoint with the AOF on completes. A replica acknowledges nothing new
+/// of its master's stream while it is odd, and counts a barrier only if
+/// the number has not moved between the barrier and its answer.
+static LOG_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// See [`LOG_EPOCH`].
+pub fn log_epoch() -> u64 {
+    LOG_EPOCH.load(Ordering::Acquire)
+}
+
+/// The AOF does not describe the dataset in memory from now on, until a
+/// checkpoint with the AOF on completes. See [`LOG_EPOCH`].
+pub fn log_set_apart() {
+    move_log_epoch_to(false);
+}
+
+/// A checkpoint with the AOF on has completed: the AOF describes the
+/// dataset in memory. See [`LOG_EPOCH`].
+fn log_describes_dataset() {
+    move_log_epoch_to(true);
+}
+
+/// [`LOG_EPOCH`] moved on to the next even number (`describes`) or odd one,
+/// unless it is one already.
+fn move_log_epoch_to(describes: bool) {
+    let mut epoch = LOG_EPOCH.load(Ordering::Acquire);
+    while epoch.is_multiple_of(2) != describes {
+        match LOG_EPOCH.compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(now) => epoch = now,
+        }
     }
 }
 
@@ -1925,13 +2168,29 @@ fn sync_old_log() -> std::io::Result<()> {
 fn write_queued(
     file: &mut std::fs::File,
     rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    first: Option<Vec<u8>>,
+    retry: bool,
+) -> (bool, bool) {
+    write_queued_up_to(file, rx, first, retry, MAX_AOF_PASS_BYTES)
+}
+
+/// [`write_queued`], taking no more than about `pass` bytes off the queue
+/// before the writer thread is woken for the rest.
+fn write_queued_up_to(
+    file: &mut std::fs::File,
+    rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     mut first: Option<Vec<u8>>,
     retry: bool,
+    pass: usize,
 ) -> (bool, bool) {
     let mut wrote = false;
     let mut released = false;
     let mut barriers = Vec::new();
     let mut drained = 0usize;
+    // `first` is not taken off what is queued here: only what
+    // `drain_into` takes from the queue is, once. From then on it is
+    // counted against `maxmemory` like any other allocation, until it is
+    // written and freed. (Every caller passes `None` today.)
     loop {
         let mut batch = Vec::new();
         let mark = match first.take() {
@@ -1975,7 +2234,7 @@ fn write_queued(
             if let Some(generation) = mark {
                 refuse_turn_over(generation);
             }
-            if more_queued && drained < MAX_AOF_PASS_BYTES {
+            if more_queued && drained < pass {
                 continue;
             }
             return (wrote, released);
@@ -2028,7 +2287,7 @@ fn write_queued(
         }
         let Some(generation) = mark else {
             if more_queued {
-                if drained < MAX_AOF_PASS_BYTES {
+                if drained < pass {
                     continue;
                 }
                 QUEUED.notify_one();
@@ -2071,32 +2330,62 @@ const TURN_OVER_APPENDING: &str = "appendonly.aof.prev.len";
 // Stopped at any point, a turn-over leaves files that recovery reads as they
 // were before it or as they are after it (see [`recover_turn_over`]). The
 // new, empty log is written in full first, under a name of its own; then the
-// log is moved aside, and the new one takes its name. It used to be the
-// other way round: a crash after the log was moved aside left
-// `appendonly.aof.prev` and no log at all, and a start that found no log
-// replayed nothing, `.prev` included — every write since the snapshot lost.
+// log is moved aside, and the new one takes its name. Stopped in between,
+// the new log is there to take the name, and a start that finds
+// `appendonly.aof.prev` with no log beside it (or an empty one) completes
+// the turn-over and replays `appendonly.aof.prev` before the new log.
 //
-// Three steps: [`prepare_new_log`], [`move_log_aside`], and the syncs
-// ([`finish_turn_over`]). Only the second runs with the log locked.
+// Each of the two renames is on disk before the next step: the log is moved
+// aside, and the directory synced, before the checkpoint places its mark,
+// and the directory is synced again after the new log takes the log's name,
+// before any of the new log's records is reported synced. A power cut leaves
+// the names of one step or of the next, and every log the dataset on disk
+// goes on from is under a name recovery reads: `appendonly.aof`,
+// `appendonly.aof.prev` or the new log's own.
+//
+// Three steps: [`prepare_new_log`] (the new log written, the log moved
+// aside), [`move_log_aside`] (the new log takes the log's name), and the
+// syncs ([`finish_turn_over`]). Only the second runs with the log locked,
+// and it renames one file and syncs nothing: but for a log that was not
+// there when the new one was prepared and is there at the turn-over, which
+// is moved aside, and the directory synced, there (see [`move_log_aside`]).
 
 /// The first step of a turn-over: the new, empty log for save number
-/// `generation`, written in full and synced under a name of its own.
+/// `generation`, written in full and synced under a name of its own, and the
+/// log moved aside to `appendonly.aof.prev`, the directory synced (see
+/// [`move_log_aside_now`]).
 ///
 /// Done by the checkpoint before it places its mark, with nothing locked:
-/// it waits for the disk, and on a disk running behind that is seconds.
-/// Stopped after this, the files read as they did before it: recovery
-/// removes the new log (see [`recover_turn_over`]).
+/// it waits for the disk, and on a disk running behind that is seconds. The
+/// writer goes on appending to the log through the file it has open, under
+/// its new name: what is written until the turn-over is the old log's, as it
+/// is to be. Stopped after this, the files read as those of a turn-over
+/// stopped before the new log took the log's name: recovery puts the new log
+/// in place, and replays the old log and then the new one (see
+/// [`recover_turn_over`]). A checkpoint that fails before its turn-over puts
+/// the log back (see [`put_log_back`]).
+///
+/// With an old log still needed (a checkpoint before this one did not
+/// finish), the log is not moved: the turn-over adds its records to that old
+/// log instead (see [`move_log_aside`]).
 fn prepare_new_log(generation: u64) -> std::io::Result<()> {
     use std::io::Write;
     settle_turn_over()?;
-    // The old log of a checkpoint that finished is removed by the turn-over
-    // (see [`move_log_aside`]), and may have to be kept aside first: that
-    // links or copies it, and syncs the directory, so it is done here, with
-    // nothing locked (#375). The turn is held from here to the turn-over, and
-    // nothing else changes the save number, the dump or the old log: the
-    // turn-over sees what this saw.
+    // Still set, a checkpoint before this one failed before its turn-over
+    // and could not give the log its name back: the log is moved aside
+    // already, and is turned over from there.
+    let moved_already = LOG_MOVED_ASIDE.load(Ordering::Acquire);
+    // The old log of a checkpoint that finished is replaced when the log is
+    // moved aside (see [`move_log_aside_now`]), and may have to be kept aside
+    // first: that links or copies it, and syncs the directory, so it is done
+    // here, with nothing locked (#375). The turn is held from here to the
+    // turn-over, and nothing else changes the save number, the dump or the
+    // old log: the turn-over sees what this saw.
     FINISHED_OLD_LOG_KEPT.store(false, Ordering::Relaxed);
-    if std::path::Path::new(AOF_PREV_PATH).exists() && checkpoint_completed(&read_head(AOF_PATH)) {
+    let finished = !moved_already
+        && std::path::Path::new(AOF_PREV_PATH).exists()
+        && checkpoint_completed(&read_head(AOF_PATH));
+    if finished {
         keep_finished_old_log()?;
         FINISHED_OLD_LOG_KEPT.store(true, Ordering::Relaxed);
     }
@@ -2109,14 +2398,84 @@ fn prepare_new_log(generation: u64) -> std::io::Result<()> {
     // where every reply's sync has synced the log already: one more sync
     // there only took the disk from the replies waiting for theirs.
     if !fsync_always()
-        && let Ok(log) = std::fs::File::open(AOF_PATH)
+        && let Ok(log) = std::fs::File::open(log_path())
     {
         let _ = sync_log(&log, false);
     }
     let mut fresh = std::fs::File::create(TURN_OVER_TMP)?;
     fresh.write_all(AOF_DELTA_MAGIC)?;
     fresh.write_all(&generation.to_le_bytes())?;
-    sync_log(&fresh, true)
+    sync_log(&fresh, true)?;
+    if moved_already {
+        // The new log's name on disk before it takes the log's.
+        return sync_dir();
+    }
+    if !finished && std::path::Path::new(AOF_PREV_PATH).exists() {
+        return Ok(());
+    }
+    move_log_aside_now()
+}
+
+/// Set by [`prepare_new_log`] once it has moved the log aside to
+/// `appendonly.aof.prev`, and cleared once the new log has the log's name,
+/// or the log has it again (see [`put_log_back`]).
+static LOG_MOVED_ASIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Move the log aside to `appendonly.aof.prev` (in place of the old log of a
+/// checkpoint that finished, if there is one: the dump holds its records,
+/// and it has been kept aside if it had to be), and sync the directory. The
+/// move, and the new log's name, are on disk before the new log takes the
+/// log's name at the turn-over.
+fn move_log_aside_now() -> std::io::Result<()> {
+    if std::path::Path::new(AOF_PATH).exists() {
+        std::fs::rename(AOF_PATH, AOF_PREV_PATH)?;
+        LOG_MOVED_ASIDE.store(true, Ordering::Release);
+        if noting_syncs() {
+            note_sync("moved-aside");
+        }
+    }
+    // A test stops here, the move and the new log's name not yet synced.
+    failpoint("turn-over-moving");
+    sync_dir()?;
+    failpoint("turn-over-moved-aside");
+    Ok(())
+}
+
+/// After a checkpoint that moved the log aside (see [`prepare_new_log`]) has
+/// failed before its turn-over: the log takes its name again, and the
+/// directory is synced. The writer appends to the same file all along.
+///
+/// Should the rename fail, the log stays `appendonly.aof.prev`: the writer
+/// goes on appending to it, [`current_size`] reads it, a start replays it as
+/// the old log of a checkpoint that did not finish, and the next checkpoint
+/// turns it over from there (see [`prepare_new_log`]).
+fn put_log_back() {
+    if !LOG_MOVED_ASIDE.load(Ordering::Acquire) {
+        return;
+    }
+    let renamed = if injected_failure_for_now("log-put-back-fails") {
+        Err(eio())
+    } else {
+        std::fs::rename(AOF_PREV_PATH, AOF_PATH)
+    };
+    if let Err(e) = renamed {
+        log_warn!(
+            "AOF: {AOF_PREV_PATH}, the log moved aside for a checkpoint that did not turn it \
+             over, could not take the name {AOF_PATH} again: {e} — writes go on to \
+             {AOF_PREV_PATH}, a start replays it as the old log of a checkpoint that did not \
+             finish, and the next checkpoint turns it over from there"
+        );
+        return;
+    }
+    LOG_MOVED_ASIDE.store(false, Ordering::Release);
+    if let Err(e) = sync_dir() {
+        log_warn!(
+            "AOF: {AOF_PATH} has its name back after a checkpoint that did not turn it over, but \
+             the directory could not be synced: {e} — writes go on to {AOF_PATH}; should the \
+             power fail before the directory is synced, a start may find the log as \
+             {AOF_PREV_PATH}, and replays it from there"
+        );
+    }
 }
 
 /// What [`move_log_aside`] left to sync.
@@ -2127,14 +2486,25 @@ enum MovedAside {
     Synced,
 }
 
-/// The rest of a turn-over, once [`prepare_new_log`] has run: the log is
-/// moved aside, and the new one takes its name.
+/// The rest of a turn-over, once [`prepare_new_log`] has run: the new log
+/// takes the log's name, the log having been moved aside already.
 ///
 /// Neither the old log nor the directory is synced in the usual case: that
 /// is left to the caller ([`MovedAside::ToSync`]), so that a writer holding
 /// the log's lock does not wait for the disk.
 fn move_log_aside() -> std::io::Result<MovedAside> {
     use std::io::Write;
+    if LOG_MOVED_ASIDE.load(Ordering::Acquire) {
+        if let Err(e) = std::fs::rename(TURN_OVER_TMP, AOF_PATH) {
+            // The writer goes on in the log: with its name back, it is the
+            // file opened again.
+            put_log_back();
+            return Err(e);
+        }
+        LOG_MOVED_ASIDE.store(false, Ordering::Release);
+        failpoint("turn-over-renamed");
+        return Ok(MovedAside::ToSync);
+    }
     let prev = std::path::Path::new(AOF_PREV_PATH);
     let mut current = Vec::new();
     if prev.exists() {
@@ -2179,11 +2549,18 @@ fn move_log_aside() -> std::io::Result<MovedAside> {
         std::fs::remove_file(TURN_OVER_APPENDING)?;
         Ok(MovedAside::Synced)
     } else {
+        // There was no log to move aside when the new one was prepared. One
+        // there now is moved aside, and on disk, before the new log takes
+        // its name.
         if std::path::Path::new(AOF_PATH).exists() {
             std::fs::rename(AOF_PATH, prev)?;
-            failpoint("turn-over-moved-aside");
+            if noting_syncs() {
+                note_sync("moved-aside");
+            }
+            sync_dir()?;
         }
         std::fs::rename(TURN_OVER_TMP, AOF_PATH)?;
+        failpoint("turn-over-renamed");
         Ok(MovedAside::ToSync)
     }
 }
@@ -2400,17 +2777,30 @@ fn drain_into(
     rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     barriers: &mut Vec<u64>,
 ) -> Option<u64> {
+    // Taken off the queue: counted again (see [`queued_for_writer`]), once
+    // for the batch.
+    let mut taken = 0isize;
+    let mut mark = None;
     while batch.len() < MAX_AOF_BATCH_BYTES {
         match rx.try_recv() {
-            Ok(more) => match (as_turn_over_mark(&more), as_barrier(&more)) {
-                (Some(generation), _) => return Some(generation),
-                (None, Some(id)) => barriers.push(id),
-                (None, None) => batch.extend_from_slice(&more),
-            },
+            Ok(more) => {
+                taken += queued_size(&more);
+                match (as_turn_over_mark(&more), as_barrier(&more)) {
+                    (Some(generation), _) => {
+                        mark = Some(generation);
+                        break;
+                    }
+                    (None, Some(id)) => barriers.push(id),
+                    (None, None) => batch.extend_from_slice(&more),
+                }
+            }
             Err(_) => break,
         }
     }
-    None
+    if taken != 0 {
+        queued_for_writer(-taken);
+    }
+    mark
 }
 
 /// Records the writer could not write, in order, and the barriers waiting
@@ -2799,6 +3189,8 @@ fn write_batch(file: &mut std::fs::File, batch: &[u8]) -> bool {
     if batch.is_empty() {
         return true;
     }
+    // A test holds the writer here, and the queue grows behind it.
+    failpoint("aof-write");
     let mut done = 0;
     let failed = loop {
         if done == batch.len() {
@@ -3097,7 +3489,7 @@ pub fn checkpoint(
     index_store: &crate::vector::IndexStore,
 ) -> std::io::Result<()> {
     let turn = checkpoint_turn()?;
-    checkpoint_noting(&turn, store, index_store, &mut || {})
+    checkpoint_noting(&turn, store, index_store, None, &mut || {})
 }
 
 /// Held by whatever writes `dump.kdb`, from a checkpoint's choice of save
@@ -3141,10 +3533,18 @@ pub fn checkpoint_turn() -> std::io::Result<CheckpointTurn> {
 /// [`checkpoint`], with its turn already taken, calling `at_cut` while
 /// writes are held for the capture: what it reads is as of the dataset
 /// written.
+///
+/// `applier`: a replica's applier lock (`ReplState::apply_lock`), taken for
+/// the capture alone, right before writes are held and until they go on, so
+/// that `at_cut` finds the applier between two commands. Not for the write
+/// to disk: the applier waits for the lock holding a slot of the command
+/// gate, or all of it, and an `EXEC` or a script waiting for the gate alone
+/// then holds up every other client for as long.
 pub fn checkpoint_noting(
     _turn: &CheckpointTurn,
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
+    applier: Option<&parking_lot::Mutex<()>>,
     at_cut: &mut dyn FnMut(),
 ) -> std::io::Result<()> {
     /// Cleared however the checkpoint ends, a panic included.
@@ -3162,44 +3562,60 @@ pub fn checkpoint_noting(
     let _active = Active;
     let aof_on = AOF_ENABLED.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let result = checkpoint_inner(store, index_store, at_cut);
+    let result = checkpoint_inner(store, index_store, applier, at_cut, started);
     // With the AOF on, a checkpoint is its rewrite (#149): these were never
     // set.
     if aof_on {
         AOF_LAST_REWRITE_OK.store(result.is_ok(), Ordering::Relaxed);
-        if result.is_ok() {
-            AOF_LAST_REWRITE_MS.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        if let Ok(times) = &result {
+            *LAST_REWRITE.lock() = Some(*times);
         }
     }
     if result.is_ok() {
         crate::stats::record_save();
+        if aof_on && AOF_ENABLED.load(Ordering::Relaxed) {
+            log_describes_dataset();
+        }
     }
-    result
+    result.map(|_| ())
 }
 
 fn checkpoint_inner(
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
+    applier: Option<&parking_lot::Mutex<()>>,
     at_cut: &mut dyn FnMut(),
-) -> std::io::Result<()> {
+    rewrite_started: std::time::Instant,
+) -> std::io::Result<RewriteTimes> {
     let aof_on = AOF_ENABLED.load(Ordering::Relaxed);
     let generation = next_generation();
     failpoint("checkpoint-cutting");
     if aof_on {
         // Before writes are held, and before the log is locked to turn it
         // over: it waits for the disk.
-        prepare_new_log(generation)?;
+        if let Err(e) = prepare_new_log(generation) {
+            put_log_back();
+            return Err(e);
+        }
         // A test holds the checkpoint here to write records the old log has
         // not synced by its turn-over, as a busy server would.
         failpoint("turn-over-prepared");
     }
 
+    // Before the cut, as the applier takes the two: its lock, then the write
+    // gate for each command.
+    let applying = applier.map(|lock| lock.lock());
+    if applying.is_some() {
+        failpoint("save-applying");
+    }
     // Between whole writes: a write is either in what is captured, with its
     // record in the old log, or after it, with its record in the new one.
     let cut = crate::write_gate::cut();
     let started = std::time::Instant::now();
     at_cut();
-    let frozen = crate::snapshot::freeze_dataset_for_disk(store, Some(index_store));
+    let capturing = std::time::Instant::now();
+    let frozen = crate::snapshot::freeze_disk_at_cut(store, Some(index_store), cut.as_ref());
+    let captured = std::time::Instant::now();
     let turn_over = match (&frozen, aof_on) {
         (Ok(_), true) => {
             // The new log goes on from the dataset captured: cleared here,
@@ -3210,15 +3626,22 @@ fn checkpoint_inner(
         }
         _ => None,
     };
+    // Only the first part of the handoff holds writes. The returned
+    // closure finishes syncing the log after the gate opens.
+    let handoff = captured.elapsed();
+    let exclusive = cut.is_some();
     drop(cut);
+    drop(applying);
     let held = started.elapsed();
-    let frozen = match frozen {
+    let mut frozen = match frozen {
         Ok(frozen) => frozen,
         Err(e) => {
             // Nothing turned over to the log prepared for it, which holds
-            // only its header: removed, so that a capture that failed (a
-            // spill write, #825) leaves nothing in the directory.
+            // only its header: the log takes its name back, and the new one
+            // is removed, so that a capture that failed (a spill write, #825)
+            // leaves nothing in the directory.
             if aof_on {
+                put_log_back();
                 let _ = remove_if_there(TURN_OVER_TMP);
             }
             return Err(e);
@@ -3227,6 +3650,9 @@ fn checkpoint_inner(
     if let Some(turned) = turn_over
         && let Err(e) = turned()
     {
+        // Refused before the new log took the log's name (records before
+        // the mark not written): the log takes its name back.
+        put_log_back();
         LOG_SUPERSEDED.store(true, Ordering::Relaxed);
         return Err(e);
     }
@@ -3238,6 +3664,8 @@ fn checkpoint_inner(
         );
     }
 
+    let workers = frozen.worker_times.len();
+    let (worker_median, worker_max) = worker_times(&mut frozen.worker_times);
     let tmp_path = temp_dump_name();
     let written = frozen
         .write_file(&tmp_path)
@@ -3272,7 +3700,15 @@ fn checkpoint_inner(
         dump_saved_without_log();
     }
     failpoint("checkpoint-finished");
-    Ok(())
+    Ok(RewriteTimes {
+        total: rewrite_started.elapsed(),
+        gate: exclusive.then_some(held),
+        capture: captured.duration_since(capturing),
+        handoff,
+        workers,
+        worker_median,
+        worker_max,
+    })
 }
 
 /// The length of a file and a hash of its first and last 64 KiB: enough to
@@ -4281,7 +4717,8 @@ impl Drop for DeferIndexing {
 /// Two things are deliberately *not* done per record. Records a later flush
 /// invalidates are never applied ([`live_after_flushes`]), and index
 /// maintenance is suppressed ([`DeferIndexing`]) so the caller can rebuild the
-/// indexes in one pass — see [`recover_from_aof`], which must run that pass.
+/// indexes in one pass — see [`recover_local`], which names the indexes that
+/// pass is to walk.
 #[allow(clippy::too_many_arguments)]
 pub fn replay_aof(
     path: &str,
@@ -4353,17 +4790,22 @@ pub fn replay_aof(
         commands.truncate(multi);
     }
     let live = live_after_flushes(&commands);
+    let flushes_all = commands.iter().any(|c| {
+        c.first()
+            .is_some_and(|n| n.eq_ignore_ascii_case(b"FLUSHALL"))
+    });
+    // What was loaded before a `FLUSHALL` is gone with it, and the rules of
+    // its time series with it: the rest are the log's, linked as they are
+    // replayed.
+    if flushes_all {
+        crate::snapshot::note_dataset_links(crate::snapshot::TsLinks::AsWritten);
+    }
 
     // A `FLUSHALL` in the tail discards the image along with everything else
     // before it, so loading it would be pure cost. `live_after_flushes` has
     // already dropped the records on the same side of that line.
     let image = match image {
-        Some(_)
-            if commands.iter().any(|c| {
-                c.first()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(b"FLUSHALL"))
-            }) =>
-        {
+        Some(_) if flushes_all => {
             log_info!("AOF preamble skipped — a FLUSHALL later in the log discards it anyway");
             None
         }
@@ -4381,10 +4823,14 @@ pub fn replay_aof(
             expiries,
             functions,
             document_orders,
+            ts_links,
+            blessed,
         } = loaded;
+        crate::snapshot::note_image_links(ts_links);
         crate::vector::restore_dictionaries(index_store, dictionaries);
         stats.preamble_keys = crate::snapshot::restore_into_store(dbs, store) as u64;
         crate::snapshot::restore_expiries_into_store(expiries, store);
+        crate::snapshot::restore_blessed_into_store(blessed, store);
         // Schemas and graphs travel inside the image, so the replay never has
         // to re-execute an `FT.CREATE` or rebuild a graph it already has.
         crate::vector::register_index_schemas(index_store, &index_schemas, &hnsw_graphs);
@@ -4498,6 +4944,206 @@ pub struct LocalRecovery {
     pub dump_fingerprint: Option<crate::replication::DumpFingerprint>,
 }
 
+/// What Redis leaves in a data directory that KiviDB does not read: its
+/// append-only folder (`appendonlydir`, or the name `appenddirname` gives it;
+/// Redis 7 and later, Valkey) and a log written by Redis 6 or older with an
+/// RDB preamble (`appendonly.aof` beginning with `REDIS`). A start on such a
+/// directory would load `dump.rdb`, which can be older than the log, or
+/// nothing, and then serve as if that were the dataset.
+///
+/// Called once, from [`recover_local`], before anything is written:
+///
+/// 1. With a `dump.kdb` the directory is KiviDB's own: no check.
+/// 2. With no `dump.kdb` but an `appendonly.aof` KiviDB wrote (its own
+///    header, or, beside a folder, a first command: an earlier release
+///    wrote none), the directory was started on before: one warning, and
+///    the start goes on.
+/// 3. Otherwise a folder holding a `.manifest` file, or a log with a
+///    preamble, is refused, unless `dump.rdb` holds everything: its `ctime`
+///    (the second Redis began the save, in the file itself, so a copy keeps
+///    it) is later than the modification time of every file that is not
+///    read, or the files hold no data. A node with `replicaof` syncs from
+///    its master anyway: it is warned, not refused.
+///
+/// The start is refused with the exit code of a `dump.rdb` that cannot be
+/// read. Moving the folder away is the way to start without it.
+fn check_unread_redis_files(aof_enabled: bool, config: &crate::config::Config) {
+    use std::io::Read as _;
+    if std::path::Path::new(SNAPSHOT_PATH).exists() {
+        return;
+    }
+    // The first bytes of the log: whose it is. A log that cannot be opened or
+    // read is not reported here: with the AOF on, the load below does.
+    let mut head = [0u8; 8];
+    let mut n = 0;
+    if let Ok(mut file) = std::fs::File::open(AOF_PATH) {
+        while n < head.len() {
+            match file.read(&mut head[n..]) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => n += read,
+            }
+        }
+    }
+    let head = &head[..n];
+
+    let folder = std::path::Path::new(&config.appenddirname);
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut manifest = false;
+    // A folder that cannot be listed is taken for Redis's: it has its name.
+    let mut unreadable: Option<std::io::Error> = None;
+    if folder.is_dir() {
+        match std::fs::read_dir(folder) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let path = entry.path();
+                            manifest |= is_manifest(&path);
+                            if path.is_file() {
+                                files.push(path);
+                            }
+                        }
+                        Err(e) => {
+                            unreadable = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => unreadable = Some(e),
+        }
+    }
+    manifest |= unreadable.is_some();
+    // Beside Redis's folder, a log that begins with a command is KiviDB's
+    // (Redis 7 moves its own old log into the folder): one an earlier release
+    // wrote has no header.
+    let kividb_log = head.starts_with(AOF_MAGIC)
+        || head.starts_with(AOF_DELTA_MAGIC)
+        || (manifest && head.starts_with(b"*"));
+    let redis_log = head.starts_with(b"REDIS");
+    if kividb_log {
+        if manifest {
+            log_warn!(
+                "{} is a Redis append-only folder and is not read: {AOF_PATH} was written by \
+                 KiviDB, which started here before",
+                config.appenddirname
+            );
+        }
+        return;
+    }
+    if !manifest && !redis_log {
+        // Written by Redis 6 or older without a preamble, or by an earlier
+        // KiviDB: replayed with the AOF on, and not read with it off.
+        if !aof_enabled && head.starts_with(b"*") {
+            log_warn!("{AOF_PATH} is not read: the append-only file is off");
+        }
+        return;
+    }
+    if !manifest {
+        files.clear();
+    }
+    let mut names = Vec::new();
+    if manifest {
+        names.push(config.appenddirname.as_str());
+    }
+    if redis_log {
+        files.push(AOF_PATH.into());
+        names.push(AOF_PATH);
+    }
+    let at = std::env::current_dir().unwrap_or_default();
+    let unread = names
+        .iter()
+        .map(|name| at.join(name).display().to_string())
+        .collect::<Vec<_>>()
+        .join(" and ");
+
+    if !redis_log && unreadable.is_none() && files_hold_nothing(&files) {
+        log_info!(
+            "{} is a Redis append-only folder with no data in it: it is not read",
+            config.appenddirname
+        );
+        return;
+    }
+    // A log with a preamble is read when the AOF is on, and cannot be.
+    if unreadable.is_none() && (!redis_log || !aof_enabled) && redis_dump_is_newer(&files) {
+        log_info!(
+            "{unread}: not read, dump.rdb was saved after the last change to it, and holds the \
+             same data"
+        );
+        return;
+    }
+    if config.replicaof.is_some() {
+        log_warn!(
+            "{unread} is not read, and dump.rdb may be older than it. This server is a replica: \
+             what it starts with is replaced when it syncs from its master"
+        );
+        return;
+    }
+    let cannot = unreadable
+        .map(|e| format!(" It cannot be read either: {e}."))
+        .unwrap_or_default();
+    log_fatal!(
+        "{unread} is Redis's, and KiviDB does not read it. Nothing in the data directory has \
+         been changed. Starting now would give an empty dataset, or the older data of \
+         dump.rdb.{cannot}"
+    );
+    log_fatal!(
+        "To go on: (a) in Redis run SAVE, stop it cleanly (SHUTDOWN), move {} out of the data \
+         directory and start KiviDB again: it loads dump.rdb. If the files were copied, KiviDB \
+         can only tell that dump.rdb is current when the copy kept the files' times (cp -p, \
+         rsync -a). (b) Or start KiviDB on an empty directory with REPLICAOF to the running \
+         Redis. (c) Or, to start without that data, move {} out of the data directory.",
+        names.join(" and "),
+        names.join(" and "),
+    );
+    std::process::exit(1);
+}
+
+/// Whether `dump.rdb` was saved after every one of `files` was last written:
+/// its `ctime` is a whole second later than theirs (a save and a write in
+/// one second cannot be told apart). Redis's clock against the file system's:
+/// a copy that gave the files an older time than their data is not met. The
+/// manifest only lists the files that hold the data, and Redis 8.12 writes it
+/// again as it stops, after the save: its time is not asked.
+fn redis_dump_is_newer(files: &[std::path::PathBuf]) -> bool {
+    let Ok(Some(saved)) = crate::snapshot::rdb_ctime("dump.rdb") else {
+        return false;
+    };
+    files.iter().filter(|file| !is_manifest(file)).all(|file| {
+        file.metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| {
+                time.duration_since(std::time::UNIX_EPOCH)
+                    .map_or(true, |since| since.as_secs() < saved)
+            })
+    })
+}
+
+fn is_manifest(file: &std::path::Path) -> bool {
+    file.extension().is_some_and(|ext| ext == "manifest")
+}
+
+/// Whether the files of a Redis append-only folder hold no data: each is
+/// empty, the manifest, or a small RDB (the base file Redis writes at its
+/// first start) with no key and no function.
+fn files_hold_nothing(files: &[std::path::PathBuf]) -> bool {
+    files.iter().all(|file| {
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if meta.len() == 0 || is_manifest(file) {
+            return true;
+        }
+        meta.len() <= 4096
+            && file.extension().is_some_and(|ext| ext == "rdb")
+            && std::fs::File::open(file)
+                .and_then(|f| crate::snapshot::load_redis_rdb_from(std::io::BufReader::new(f)))
+                .is_ok_and(|(dbs, _, functions)| {
+                    dbs.iter().all(|db| db.is_empty()) && functions.is_none()
+                })
+    })
+}
+
 /// Load `dump.kdb` (or `dump.rdb`) first, then replay the AOF on top.
 ///
 /// The dump is the bulk of the dataset. The AOF is the delta since the last
@@ -4522,6 +5168,9 @@ pub fn recover_local(
     // though the expiry threads are running already.
     let _hold = crate::expiry::hold();
     let _loading = crate::expiry::Loading::start();
+    // Each image loaded below says whether its compaction rules are kept as
+    // 1.1 kept them (`snapshot::note_image_links`), once it is read whole.
+    crate::snapshot::note_dataset_links(crate::snapshot::TsLinks::AsWritten);
     let mut recovery = LocalRecovery {
         index_names: Vec::new(),
         hnsw_loaded: false,
@@ -4558,6 +5207,7 @@ pub fn recover_local(
         }
     }
 
+    check_unread_redis_files(aof_enabled, config);
     warn_of_kept_logs();
     let kdb_path = std::path::Path::new("dump.kdb");
     let rdb_path = std::path::Path::new("dump.rdb");
@@ -4581,7 +5231,10 @@ pub fn recover_local(
                     expiries,
                     functions,
                     document_orders,
+                    ts_links,
+                    blessed,
                 } = loaded;
+                crate::snapshot::note_image_links(ts_links);
                 if let Err(e) = crate::snapshot::restore_functions(functions) {
                     fatal_persistence(&format!("dump.kdb cannot be loaded: {e}"));
                 }
@@ -4589,6 +5242,7 @@ pub fn recover_local(
                 if !dbs.is_empty() {
                     let total = crate::snapshot::restore_into_store(dbs, store);
                     let with_ttl = crate::snapshot::restore_expiries_into_store(expiries, store);
+                    crate::snapshot::restore_blessed_into_store(blessed, store);
                     log_info!("Loaded {total} keys from snapshot ({with_ttl} with a TTL)");
                     dump_loaded = true;
                 }
@@ -4610,13 +5264,16 @@ pub fn recover_local(
         }
     } else if rdb_path.exists() {
         log_info!("Found dump.rdb — loading Redis RDB snapshot");
-        match crate::snapshot::load_redis_rdb_with_expiry("dump.rdb") {
-            Ok((dbs, expiries, functions)) if !dbs.is_empty() => {
+        let loaded = std::fs::File::open("dump.rdb")
+            .and_then(|file| crate::snapshot::load_redis_rdb_marked(std::io::BufReader::new(file)));
+        match loaded {
+            Ok(((dbs, expiries, functions), blessed)) if !dbs.is_empty() => {
                 if let Err(e) = crate::snapshot::restore_functions(functions) {
                     fatal_persistence(&format!("dump.rdb cannot be loaded: {e}"));
                 }
                 let total = crate::snapshot::restore_into_store(dbs, store);
                 let with_ttl = crate::snapshot::restore_expiries_into_store(expiries, store);
+                crate::snapshot::restore_blessed_into_store(blessed, store);
                 log_info!("Loaded {total} keys from snapshot ({with_ttl} with a TTL)");
                 dump_loaded = true;
             }
@@ -4787,20 +5444,24 @@ pub fn recover_local(
         }
         // A delta written on top of a *later* dump than the one here: the two
         // files are not from the same moment — copied separately, with a save
-        // in between. What was written between the two dumps is in neither.
+        // in between, or the new log of a checkpoint without the old log it
+        // goes on from. What was written before the log was started is in
+        // neither. With no save number on disk and no dump either (no
+        // checkpoint has finished in this data directory), a log on save
+        // number 1 or later is the new log of a checkpoint too: refused the
+        // same. With a dump and no save number, it is replayed on the dump:
+        // a dump and a log copied without `dump.kdb.gen` (a restore keeps
+        // these two files only) are a pair nothing on disk can tell apart.
+        let a_dump = std::path::Path::new("dump.kdb").exists() || rdb_path.exists();
         if let (Some(aof_generation), dump_generation) =
             (aof_delta_generation(&buf), read_generation())
             && !resumed_checkpoint
             && !left_out
             && added.is_none()
-            && dump_generation > 0
             && aof_generation > dump_generation
+            && (dump_generation > 0 || !a_dump)
         {
-            fatal_persistence(&format!(
-                "{AOF_PATH} continues from save number {aof_generation}, but dump.kdb is save \
-                 number {dump_generation}: the two files do not belong together, and the writes \
-                 made between those saves are in neither"
-            ));
+            refuse_log_after_another_save(&buf, aof_generation, dump_generation);
         }
         if !left_out && !resumed_checkpoint && added.is_none() {
             match on_disk.age_of(AOF_PATH) {
@@ -4850,14 +5511,9 @@ pub fn recover_local(
                 Err(e) => fatal_persistence(&format!("{AOF_PATH} cannot be read: {e}")),
             };
         }
-        if cut_at_old_log_end {
-            // As the replay of a log would have: every index there is now,
-            // and the snapshot's graphs brought up to date by the walk.
-            recovery.index_names = crate::vector::index_names(index_store);
-            if dump_loaded {
-                recovery.hnsw_loaded = false;
-            }
-        } else if !left_out {
+        // Whether records were replayed, of the old log or of the log.
+        let mut replayed = resumed_checkpoint;
+        if !cut_at_old_log_end && !left_out {
             if dump_loaded {
                 log_info!("Replaying {AOF_PATH} on top of the snapshot (writes since the dump)");
                 if aof_delta_generation(&buf).is_none() {
@@ -4870,11 +5526,12 @@ pub fn recover_local(
             }
             let empty_delta =
                 aof_delta_generation(&buf).is_some() && buf.len() <= records_start(&buf);
-            if empty_delta {
-                // dump.kdb is the whole dataset; the log has nothing to add.
-            } else {
+            // An empty one has nothing to add: the dump, with the old log if
+            // its checkpoint did not finish, is the whole dataset.
+            if !empty_delta {
                 recovery.exact_dump = false;
-                let names = recover_from_aof(
+                replayed = true;
+                recover_from_aof(
                     store,
                     index_store,
                     dict_store,
@@ -4885,16 +5542,20 @@ pub fn recover_local(
                     repl_state,
                     dump_loaded,
                 );
-                // Every index there is now, not the snapshot's alone: one
-                // created since the dump is in the log, and its documents
-                // are indexed by the walk after this as well.
-                recovery.index_names = names;
-                // Delta writes are not in the snapshot's HNSW graph: the
-                // backfill after this brings it up to date with the keys.
-                if dump_loaded {
-                    recovery.hnsw_loaded = false;
-                }
             }
+        }
+        // A replay indexes nothing ([`DeferIndexing`]), whichever log it was
+        // of: the walk after this indexes the documents.
+        if replayed {
+            // Every index there is now, not the snapshot's alone: one created
+            // since the dump is in a log.
+            recovery.index_names = crate::vector::index_names(index_store);
+            // The writes replayed are not in the snapshot's HNSW graphs: the
+            // walk brings them up to date with the keys.
+            recovery.hnsw_loaded = false;
+            // Nor is any vector set's graph written: they are made now, in
+            // the background, as after a snapshot load.
+            crate::vector::vset_graph::request_builds(store);
         }
         if left_out && let Err(e) = start_new_log(NewLogWhy::Older, &[]) {
             fatal_persistence(&format!(
@@ -4967,7 +5628,9 @@ fn preload(
         .is_ok_and(|magic| crate::snapshot::is_rdb_header(&magic));
     let mut index_names = Vec::new();
     let keys = if is_redis_rdb {
-        let (dbs, expiries, functions) = crate::snapshot::load_redis_rdb_with_expiry(&base_str)?;
+        let ((dbs, expiries, functions), blessed) = crate::snapshot::load_redis_rdb_marked(
+            std::io::BufReader::new(std::fs::File::open(&base)?),
+        )?;
         // A Dragonfly file with no keys at all is what the summary file of a
         // snapshot in Dragonfly's own format is, renamed; up to Dragonfly
         // 1.31 nothing else tells them apart. Either way there is nothing to
@@ -4985,6 +5648,7 @@ fn preload(
         crate::snapshot::restore_functions(functions)?;
         let keys = crate::snapshot::restore_into_store(dbs, store);
         crate::snapshot::restore_expiries_into_store(expiries, store);
+        crate::snapshot::restore_blessed_into_store(blessed, store);
         keys
     } else {
         let crate::snapshot::LoadedSnapshot {
@@ -4995,11 +5659,15 @@ fn preload(
             expiries,
             functions,
             document_orders,
+            ts_links,
+            blessed,
         } = crate::snapshot::load_snapshot(&base_str)?;
+        crate::snapshot::note_image_links(ts_links);
         crate::snapshot::restore_functions(functions)?;
         crate::vector::restore_dictionaries(index_store, dictionaries);
         let keys = crate::snapshot::restore_into_store(dbs, store);
         crate::snapshot::restore_expiries_into_store(expiries, store);
+        crate::snapshot::restore_blessed_into_store(blessed, store);
         crate::vector::register_index_schemas(index_store, &index_schemas, &hnsw_graphs);
         crate::vector::restore_document_orders(index_store, document_orders);
         index_names = index_schemas.into_iter().map(|s| s.name).collect();
@@ -5027,7 +5695,7 @@ fn preload(
             incr.display()
         );
         // The replay wrote no vector set's graph: they are made now, in the
-        // background, as after `recover_from_aof`'s replay.
+        // background, as after a log's replay ([`recover_local`]).
         crate::vector::vset_graph::request_builds(store);
         if stats.truncated_tail {
             return Err(std::io::Error::new(
@@ -5046,9 +5714,11 @@ fn preload(
 ///
 /// When `dump_already_loaded` is set, a KDB preamble in the AOF is skipped —
 /// the dump is the base, the command stream is the delta.
+///
+/// The indexes are left as the replay leaves them, without the documents it
+/// wrote: [`recover_local`] says which are to be walked.
 #[allow(clippy::too_many_arguments)]
-#[must_use = "indexes are left empty by the replay and must be backfilled"]
-pub fn recover_from_aof(
+fn recover_from_aof(
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
     dict_store: &crate::vector::DictStore,
@@ -5058,7 +5728,7 @@ pub fn recover_from_aof(
     compaction_tx: &crate::vector::CompactionTx,
     repl_state: &std::sync::Arc<crate::replication::ReplState>,
     dump_already_loaded: bool,
-) -> Vec<String> {
+) {
     log_info!("Found {AOF_PATH} — recovering from the append-only file");
     let started = std::time::Instant::now();
     match replay_aof(
@@ -5074,9 +5744,6 @@ pub fn recover_from_aof(
         dump_already_loaded,
     ) {
         Ok(stats) => {
-            // The replay wrote no vector set's graph: they are made now, in
-            // the background, as after a snapshot load.
-            crate::vector::vset_graph::request_builds(store);
             let keys: usize = store
                 .iter()
                 .map(|db| {
@@ -5147,8 +5814,6 @@ pub fn recover_from_aof(
         }
         Err(e) => fatal_persistence(&format!("{AOF_PATH} cannot be loaded: {e}")),
     }
-
-    crate::vector::index_names(index_store)
 }
 
 // ── Test hooks ───────────────────────────────────────────────────────────────
@@ -5229,7 +5894,7 @@ pub(crate) fn injected(name: &str) -> bool {
 
 /// As [`injected_failure`], but only while the test has `inject.<name>` in
 /// the data directory: the step fails for as long as the file is there.
-fn injected_failure_for_now(name: &str) -> bool {
+pub(crate) fn injected_failure_for_now(name: &str) -> bool {
     failpoint_named(name) && std::path::Path::new(&format!("inject.{name}")).exists()
 }
 
@@ -6107,11 +6772,11 @@ mod backlog_tests {
             .append(true)
             .open(&path)
             .expect("open");
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = queue();
         let record = vec![b'x'; 64 * 1024];
         let records = 3 * MAX_AOF_BATCH_BYTES / record.len() + 7;
         for _ in 0..records {
-            tx.send(record.clone()).expect("send");
+            crate::commands::ctx::AofSender::send_aof(&tx, record.clone());
         }
         let (wrote, released) = write_queued(&mut file, &mut rx, None, true);
         assert!(wrote);
@@ -6133,11 +6798,11 @@ mod backlog_tests {
             .append(true)
             .open(&path)
             .expect("open");
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = queue();
         let record = vec![b'x'; MAX_AOF_BATCH_BYTES];
         let records = MAX_AOF_PASS_BYTES / record.len() + 3;
         for _ in 0..records {
-            tx.send(record.clone()).expect("send");
+            crate::commands::ctx::AofSender::send_aof(&tx, record.clone());
         }
         write_queued(&mut file, &mut rx, None, true);
         let len = std::fs::metadata(&path).expect("metadata").len();
@@ -6376,6 +7041,58 @@ mod ts_option_replay_tests {
         assert_eq!(w.rules[0].dest_key, "b");
         assert_eq!(series("b").source.as_deref(), Some("w"));
         assert_eq!(series("b").samples.get(&0), Some(&1.0));
+    }
+
+    /// `TS.DEL` as 1.3.1 logged it, where this version refuses it: the
+    /// samples go, and a bucket that starts before what the retention keeps
+    /// stays as it is, unless it is the open one again (#1249).
+    #[test]
+    fn a_ts_del_past_the_retention_replays() {
+        let mut records = vec![
+            vec!["TS.CREATE", "s", "RETENTION", "15"],
+            vec!["TS.CREATE", "d"],
+            vec!["TS.CREATERULE", "s", "d", "AGGREGATION", "sum", "10"],
+            vec!["TS.ADD", "s", "12", "4"],
+            vec!["TS.ADD", "s", "15", "6"],
+            vec!["TS.ADD", "s", "17", "1"],
+            vec!["TS.ADD", "s", "18", "2"],
+            vec!["TS.ADD", "s", "23", "7"],
+            vec!["TS.ADD", "s", "31", "8"],
+        ];
+        let samples = |records: &[Vec<&str>], key: &str| {
+            let store = replayed(records);
+            let shard = crate::store::get_shard(&store[0], key);
+            let map = shard.read();
+            match map.get(key.as_bytes()) {
+                Some(ValueRef::TimeSeries(inner)) => inner
+                    .read()
+                    .samples
+                    .iter()
+                    .map(|(t, v)| (*t, *v))
+                    .collect::<Vec<_>>(),
+                _ => panic!("{key} is not a series"),
+            }
+        };
+        assert_eq!(samples(&records, "d"), [(10, 13.0), (20, 7.0)]);
+        records.push(vec!["TS.DEL", "s", "17", "17"]);
+        assert_eq!(
+            samples(&records, "s"),
+            [(12, 4.0), (15, 6.0), (18, 2.0), (23, 7.0), (31, 8.0)]
+        );
+        assert_eq!(samples(&records, "d"), [(10, 13.0), (20, 7.0)]);
+        records.push(vec!["TS.DEL", "s", "23", "31"]);
+        assert_eq!(samples(&records, "s"), [(12, 4.0), (15, 6.0), (18, 2.0)]);
+        assert_eq!(samples(&records, "d"), []);
+        records.push(vec!["TS.ADD", "s", "33", "1"]);
+        assert_eq!(samples(&records, "d"), [(10, 12.0)]);
+
+        // With the window back before the bucket, the command changes the
+        // compaction.
+        records.truncate(9);
+        records.push(vec!["TS.DEL", "s", "31", "31"]);
+        assert_eq!(samples(&records, "d"), [(10, 13.0)]);
+        records.push(vec!["TS.DEL", "s", "17", "17"]);
+        assert_eq!(samples(&records, "d"), [(10, 12.0)]);
     }
 
     #[test]

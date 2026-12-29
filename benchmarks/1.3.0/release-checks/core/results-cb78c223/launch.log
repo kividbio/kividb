@@ -1,0 +1,18 @@
+2026-12-15T11:53:39Z  kividb-130  [kividb 1.3.0 (default build: no Lua, no TLS)]
+    /home/azureuser/bin/kividb-130 --port 6379 --bind 0.0.0.0 --threads 32
+2026-12-15T12:01:00Z  kividb-130d  [kividb 1.3.0 (default build: no Lua, no TLS)]
+    /home/azureuser/bin/kividb-130 --port 6379 --bind 0.0.0.0
+2026-12-15T12:08:14Z  kividb-122  [kividb 1.2.2]
+    /home/azureuser/bin/kividb-122 --port 6379 --bind 0.0.0.0 --threads 32
+2026-12-15T12:15:37Z  kividb-130  [kividb 1.3.0 (default build: no Lua, no TLS)]
+    /home/azureuser/bin/kividb-130 --port 6379 --bind 0.0.0.0 --threads 32
+2026-12-15T12:22:53Z  kividb-130d  [kividb 1.3.0 (default build: no Lua, no TLS)]
+    /home/azureuser/bin/kividb-130 --port 6379 --bind 0.0.0.0
+2026-12-15T12:30:08Z  kividb-122  [kividb 1.2.2]
+    /home/azureuser/bin/kividb-122 --port 6379 --bind 0.0.0.0 --threads 32
+2026-12-15T12:37:31Z  kividb-130  [kividb 1.3.0 (default build: no Lua, no TLS)]
+    /home/azureuser/bin/kividb-130 --port 6379 --bind 0.0.0.0 --threads 32
+2026-12-15T12:44:45Z  kividb-130d  [kividb 1.3.0 (default build: no Lua, no TLS)]
+    /home/azureuser/bin/kividb-130 --port 6379 --bind 0.0.0.0
+2026-12-15T12:52:03Z  kividb-122  [kividb 1.2.2]
+    /home/azureuser/bin/kividb-122 --port 6379 --bind 0.0.0.0 --threads 32

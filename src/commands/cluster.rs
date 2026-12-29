@@ -1395,6 +1395,19 @@ fn cmd_replicate(ctx: &mut Ctx) -> Vec<u8> {
         None => return resp_error("ERR Invalid node id"),
     };
 
+    // `dataset_commit` is taken first and held until the replication epoch
+    // is claimed below: the bus, which starts a session when the cluster
+    // view names a master this node does not follow yet, looks again under
+    // it (`reconcile_replication`), so that the two do not each start one.
+    // Inside `EXEC`, only if it is free within a moment: a full sync putting
+    // a dataset in place holds it while it cuts through the write gate this
+    // thread holds. Busy, nothing is changed.
+    let repl = Arc::clone(ctx.repl_state);
+    let commit = match repl.dataset_commit_for_command() {
+        Ok(commit) => commit,
+        Err(why) => return resp_error(&format!("ERR {why}")),
+    };
+
     // Update cluster topology — returns the master's address so we can
     // hand it to the replication client.
     let (master_ip, master_port) = match ctx.cluster.set_replica_of(master_id) {
@@ -1412,7 +1425,8 @@ fn cmd_replicate(ctx: &mut Ctx) -> Vec<u8> {
     // Start (or restart) the replication client — same path REPLICAOF uses.
     // It flips the ReplState role synchronously, so INFO replication agrees
     // with the cluster view before this command returns.
-    crate::replication::replica_client::ReplicaStarter::from_ctx(ctx).start(master_ip, master_port);
+    let starter = crate::replication::replica_client::ReplicaStarter::from_ctx(ctx);
+    starter.start_holding(commit, master_ip, master_port);
 
     resp_simple("OK")
 }
@@ -1462,22 +1476,51 @@ fn cmd_failover(ctx: &mut Ctx) -> Vec<u8> {
 
     match mode {
         "takeover" => {
+            // Inside `EXEC`, the locks a promotion takes are taken first,
+            // and only if they are free within a moment: a full sync putting
+            // a dataset in place and a save hold them while they cut through
+            // the write gate this thread holds. Busy, nothing is changed.
+            // Held until the replication layer is a master too.
+            let repl = Arc::clone(ctx.repl_state);
+            let held = if crate::write_gate::held_by_this_thread() {
+                match repl.promotion_locks_in_write() {
+                    Some(locks) => Some(locks),
+                    None => {
+                        return resp_error(&format!(
+                            "ERR not taking over: {}",
+                            crate::replication::SYNC_OR_SAVE_IN_PROGRESS
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
             // Bypass quorum entirely: bump epoch, claim slots, broadcast.
             let epoch = ctx.cluster.bump_epoch();
-            let repl_state = Some(ctx.repl_state.as_ref());
+            let repl_state = Some(repl.as_ref());
             // With the guard off the operator has accepted that a dataset
             // only partly loaded is what this node serves.
-            let accept_partial =
-                ctx.repl_state.full_sync_guard() == crate::replication::FullSyncGuard::Off;
-            let claimed =
-                match ctx
+            let accept_partial = repl.full_sync_guard() == crate::replication::FullSyncGuard::Off;
+            let promoted = match &held {
+                Some(locks) => ctx.cluster.promote_self_holding(
+                    master_id,
+                    epoch,
+                    repl_state,
+                    Some(locks.commit()),
+                    accept_partial,
+                ),
+                None => ctx
                     .cluster
-                    .promote_self(master_id, epoch, repl_state, accept_partial)
-                {
-                    Ok(claimed) => claimed,
-                    Err(why) => return resp_error(&format!("ERR not taking over: {why}")),
-                };
-            ctx.repl_state.become_master();
+                    .promote_self(master_id, epoch, repl_state, accept_partial),
+            };
+            let claimed = match promoted {
+                Ok(claimed) => claimed,
+                Err(why) => return resp_error(&format!("ERR not taking over: {why}")),
+            };
+            match held {
+                Some(locks) => repl.become_master_holding(locks),
+                None => repl.become_master(),
+            }
             ctx.cluster.drop_slots_lost_while_promoting(&claimed);
             log_info!("Cluster: Manual TAKEOVER promoted us to master at epoch {epoch}");
             // On disk before it is announced and answered, unless the save
@@ -1951,13 +1994,12 @@ fn cmd_syncslots(ctx: &mut Ctx) -> Vec<u8> {
                 .get(4)
                 .and_then(|e| std::str::from_utf8(e).ok())
                 .and_then(|e| e.parse().ok());
-            done(migration::take_over(
-                ctx.cluster,
-                &task_id,
-                ctx.client_id,
-                pause_ms,
-                source_epoch,
-            ))
+            let taken =
+                migration::take_over(ctx.cluster, &task_id, ctx.client_id, pause_ms, source_epoch);
+            if taken.is_ok() {
+                note_import_source(ctx, false);
+            }
+            done(taken)
         }
         "FAIL" => {
             let reason = ctx
@@ -2049,9 +2091,20 @@ fn cmd_syncslots(ctx: &mut Ctx) -> Vec<u8> {
             );
             resp_simple(&answer)
         }
+        // `CLUSTER SYNCSLOTS SERVED -`: the slots this node serves, which the
+        // coordinator of a search asks before the search and after it.
+        "SERVED" => resp_bulk_str(&crate::cluster::search::Served::answer(ctx.cluster)),
         other => resp_error(&format!(
             "ERR unknown CLUSTER SYNCSLOTS subcommand '{other}'"
         )),
+    }
+}
+
+/// Whether this connection carries a slot import under way here
+/// (`Activity::set_import_source`).
+fn note_import_source(ctx: &Ctx, carries: bool) {
+    if let Some(activity) = ctx.client_registry.activity(ctx.client_id) {
+        activity.set_import_source(carries);
     }
 }
 
@@ -2064,7 +2117,9 @@ fn syncslots_apply(ctx: &mut Ctx, task_id: &str) -> Vec<u8> {
     if ctx.cmd.len() < 5 {
         return resp_error("ERR syntax error");
     }
-    if let Err(e) = migration::accept_apply(ctx.cluster, task_id, ctx.client_id) {
+    let accepted = migration::accept_apply(ctx.cluster, task_id, ctx.client_id);
+    note_import_source(ctx, accepted.is_ok());
+    if let Err(e) = accepted {
         return resp_error(&format!("ERR {e}"));
     }
     let inner: Vec<&[u8]> = ctx.cmd[4..].to_vec();
@@ -2084,6 +2139,15 @@ fn syncslots_apply(ctx: &mut Ctx, task_id: &str) -> Vec<u8> {
         return resp_error("ERR the command's keys are not in the importing slots");
     }
 
+    // Values on disk it needs are read back first: `CLUSTER` itself is sent
+    // back to have them read, and runs again (`store::promote`). What it
+    // answers now is dropped.
+    let tiered = crate::store::promote::on();
+    let sent_back = || resp_error("ERR values on disk are read back first");
+    if tiered && crate::store::promote::needed_first(ctx.store, *ctx.selected_db, &name, &inner) {
+        return sent_back();
+    }
+
     let saved_cmd = std::mem::replace(&mut ctx.cmd, inner);
     let saved_bypass = std::mem::replace(&mut ctx.bypass_cluster_check, true);
     let result = {
@@ -2097,10 +2161,18 @@ fn syncslots_apply(ctx: &mut Ctx, task_id: &str) -> Vec<u8> {
                 .iter()
                 .map(|pos| ctx.cmd[pos]),
         );
+        if tiered {
+            crate::commands::handler::says_it_writes(&name, &ctx.cmd);
+        }
         let result = crate::commands::handler::dispatch_command_handlers(ctx, &name)
             .unwrap_or_else(|| resp_error("ERR unknown command"));
-        crate::commands::handler::apply_write_side_effects(ctx, &name, &result);
-        result
+        if tiered && crate::store::promote::met() {
+            // It has changed nothing, and nothing of it goes anywhere.
+            sent_back()
+        } else {
+            crate::commands::handler::apply_write_side_effects(ctx, &name, &result);
+            result
+        }
     };
     ctx.cmd = saved_cmd;
     ctx.bypass_cluster_check = saved_bypass;
@@ -2298,6 +2370,10 @@ fn migrate(ctx: &mut Ctx) -> Vec<u8> {
         let (value, expires_at_ms) = {
             let shard = crate::store::get_shard(&ctx.store[db], key);
             match crate::read_lock!(shard).get_expiring(key) {
+                // Read back first; the answer is not sent.
+                Some((crate::store::ValueRef::OnDisk(_), _)) => {
+                    return resp_simple("NOKEY");
+                }
                 Some((v, expires)) => (v.to_value(), expires.unwrap_or(0)),
                 None => continue,
             }
@@ -2651,10 +2727,25 @@ const FIELD_TIME_SLACK_MS: u64 = 5;
 /// not within [`FIELD_TIME_SLACK_MS`] of its time, on either side, is on the
 /// other side too, with the same value and a time (or none) that agrees.
 fn same_hash_but_for_expired_fields(value: &crate::types::KiviDBValue, payload: &[u8]) -> bool {
-    use crate::types::{HashInner, KiviDBValue};
-    let (KiviDBValue::HashEx(now), Some(KiviDBValue::HashEx(then))) =
-        (value, crate::snapshot::restore_payload(payload))
-    else {
+    use crate::types::{HashInner, KiviDBValue, SetInner};
+    let restored = crate::snapshot::restore_payload(payload);
+    // A set with member TTLs, by the same rule: every member not about to
+    // go is on the other side too, with a time (or none) that agrees.
+    if let (KiviDBValue::SetEx(now), Some(KiviDBValue::SetEx(then))) = (value, &restored) {
+        let (now, then) = (now.read(), then.read());
+        let soon = crate::replication::unix_ms().saturating_add(FIELD_TIME_SLACK_MS);
+        let held_by = |a: &SetInner, b: &SetInner| {
+            let mut all = true;
+            a.members.for_each(|member| {
+                let time = a.deadline(member);
+                all &= time.is_some_and(|time| time <= soon)
+                    || (b.members.contains(member) && time == b.deadline(member));
+            });
+            all
+        };
+        return held_by(&now, &then) && held_by(&then, &now);
+    }
+    let (KiviDBValue::HashEx(now), Some(KiviDBValue::HashEx(then))) = (value, restored) else {
         return false;
     };
     let (now, then) = (now.read(), then.read());
@@ -2723,6 +2814,10 @@ fn delete_moved<'a>(ctx: &Ctx, db: usize, moved: &[&'a Outgoing], held: bool) ->
             // drops a hash's fields whose time is up, which the
             // destination's copy drops too, at the same absolute time.
             map.remove_if(key, |value| {
+                // Gone to disk since it was sent: not compared, and kept.
+                if matches!(value, crate::store::ValueRef::OnDisk(_)) {
+                    return false;
+                }
                 let value = value.to_value();
                 expires_at_ms == item.expires_at_ms
                     && (crate::snapshot::dump_payload(&value).is_ok_and(|now| now == item.payload)
@@ -3006,7 +3101,9 @@ fn cmd_reset(ctx: &mut Ctx) -> Vec<u8> {
         .forget_all(ctx.cluster, "CLUSTER RESET");
 
     // Drop our replica relationship if any.
-    ctx.repl_state.become_master();
+    if let Err(why) = ctx.repl_state.try_become_master() {
+        return resp_error(&format!("ERR {why}"));
+    }
 
     resp_simple("OK")
 }

@@ -4,8 +4,8 @@
 # runner needs Docker and nothing else, and the suites find the server where
 # they look for it (localhost:6379): the servers run with host networking.
 #
-#   ruby_setup DIR REPO TAG   clone REPO at TAG into DIR/src, add rspec_junit_formatter to its
-#                             Gemfile, bundle install into DIR/bundle
+#   ruby_setup DIR REPO TAG [LOCK]  clone REPO at TAG into DIR/src, add rspec_junit_formatter to its
+#                             Gemfile, copy LOCK (a Gemfile.lock) in when given, bundle install into DIR/bundle
 #   ruby_run DIR PORT OUT     run `bundle exec rspec` of DIR/src, JUnit XML to OUT
 #   ruby_exec DIR CMD...      run CMD in the image, in DIR/src, with the bundle
 #
@@ -30,12 +30,14 @@ ruby_exec() {
 }
 
 ruby_setup() {
-  local dir=$1 repo=$2 tag=$3
+  local dir=$1 repo=$2 tag=$3 lock=${4:-}
   rm -rf "$dir/src" "$dir/bundle" "$dir/bundle-config"
   mkdir -p "$dir"
   git clone -q --depth 1 --branch "$tag" "https://github.com/$repo.git" "$dir/src" 2>&1 | grep -v 'detached HEAD' || true
   [ -f "$dir/src/Gemfile" ] || return 1
   printf '\n%s\n' "$JUNIT_GEM" >>"$dir/src/Gemfile"
+  # A lock file given as the 4th argument fixes every gem's version (the checkout has none).
+  if [ -n "$lock" ]; then cp "$lock" "$dir/src/Gemfile.lock"; fi
   docker pull -q "$RUBY_IMAGE" >/dev/null
   _ruby_docker "$dir" bundle install --jobs 4 --quiet
 }

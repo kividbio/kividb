@@ -148,8 +148,29 @@ impl Target {
         key: &[u8],
         fields: impl IntoIterator<Item = &'a [u8]>,
     ) {
-        let mut parts = vec![b"HDEL".to_vec(), key.to_vec()];
-        parts.extend(fields.into_iter().map(<[u8]>::to_vec));
+        self.propagate_removal(b"HDEL", db, key, fields);
+    }
+
+    /// Tell replicas and the AOF that the set members `members` of `key`
+    /// expired: one `SREM` of them all.
+    pub fn propagate_members<'a>(
+        &self,
+        db: usize,
+        key: &[u8],
+        members: impl IntoIterator<Item = &'a [u8]>,
+    ) {
+        self.propagate_removal(b"SREM", db, key, members);
+    }
+
+    fn propagate_removal<'a>(
+        &self,
+        command: &[u8],
+        db: usize,
+        key: &[u8],
+        parts_named: impl IntoIterator<Item = &'a [u8]>,
+    ) {
+        let mut parts = vec![command.to_vec(), key.to_vec()];
+        parts.extend(parts_named.into_iter().map(<[u8]>::to_vec));
         if parts.len() > 2 {
             crate::replication::replicate_expired(&self.repl_state, &self.hub_tx, db, &parts);
         }

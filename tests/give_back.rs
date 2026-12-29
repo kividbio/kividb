@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 struct Conn {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -175,7 +177,9 @@ const VALUE: usize = 5_000;
 
 #[test]
 fn memory_of_a_deleted_hash_goes_back_to_the_system() {
-    let port = 16_960;
+    // A free port: under nextest the other tests' servers run at once,
+    // on ports they draw from the same range.
+    let port = common::free_port();
     start_server(port);
     let mut c = Conn::connect(port);
     assert_eq!(

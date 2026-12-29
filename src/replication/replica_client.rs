@@ -31,7 +31,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TryRecvError;
 
 /// Owns the replica link state for the *current* replication task only.
 ///
@@ -145,9 +144,39 @@ impl ReplicaStarter {
     /// with neither the tokio workers nor the io_uring ones, and can be
     /// started from places that have no runtime at all.
     pub fn start(&self, host: String, port: u16) {
-        let generation = self.repl_state.begin_replication_epoch();
+        let commit = self.repl_state.dataset_commit.lock();
+        self.start_holding(commit, host, port);
+    }
+
+    /// [`Self::start`] for `REPLICAOF host port`. Inside a write of this
+    /// thread (`EXEC`) the epoch is claimed only if `dataset_commit` is free
+    /// within a moment (`ReplState::dataset_commit_for_command`): a full
+    /// sync putting a dataset in place holds it while it cuts through the
+    /// write gate, and that cut waits for this write to end. `Err` then,
+    /// nothing changed.
+    pub fn start_from_command(&self, host: String, port: u16) -> Result<(), String> {
+        let commit = self.repl_state.dataset_commit_for_command()?;
+        self.start_holding(commit, host, port);
+        Ok(())
+    }
+
+    /// [`Self::start`] with `dataset_commit` already held by the caller
+    /// (`commit`, from `ReplState::dataset_commit_for_command`). Held until
+    /// the node follows `host:port` (`ReplState::is_already_following`):
+    /// the bus, which starts a session when the cluster view names a master
+    /// this node does not follow, looks again under it. Taken before the
+    /// write gate is cut (`become_slave` cuts it on a master), as a full
+    /// sync takes them.
+    pub fn start_holding(&self, commit: parking_lot::MutexGuard<'_, ()>, host: String, port: u16) {
+        let generation = self.repl_state.begin_replication_epoch_holding(&commit);
+        crate::aof::failpoint("replica-start");
         self.repl_state.set_master_addr(&host, port);
         self.repl_state.become_slave();
+        drop(commit);
+        self.start_from(generation, host, port);
+    }
+
+    fn start_from(&self, generation: u64, host: String, port: u16) {
         self.repl_state.set_link_state(LinkState::Connect);
         // As Redis ends them: a client blocked on a master waits for what
         // only a master is written (#591). Counted first: a command that
@@ -466,6 +495,23 @@ async fn guarded<T, E: std::fmt::Display>(
     }
 }
 
+/// How much of the memory for a reply is readied (zeroed) at a time.
+const READY_AT_ONCE: usize = 1 << 20;
+
+/// Readies the next part of `buf`, which is to hold a reply of `len` bytes
+/// and is filled so far. The memory for the whole reply is asked for once,
+/// the first time, and it is an error if it is refused: the reply is never
+/// copied to a larger buffer. Its pages are touched a part at a time, as
+/// the reply comes, so what is resident follows what has been received, and
+/// no call holds the thread for the size of a large payload.
+fn more_room(buf: &mut Vec<u8>, len: usize) -> Result<(), std::collections::TryReserveError> {
+    if buf.capacity() < len {
+        buf.try_reserve_exact(len - buf.len())?;
+    }
+    buf.resize(len.min(buf.len() + READY_AT_ONCE), 0);
+    Ok(())
+}
+
 /// Ask the kernel to notice a dead peer too, as a second line of defence.
 ///
 /// The application-level timeout needs the master to send heartbeats, which a
@@ -588,7 +634,7 @@ async fn run_replication_session(
     }
 
     // ── Phase 1: PING ────────────────────────────────────────────────────
-    writer.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+    crate::server::write_whole(&mut writer, b"*1\r\n$4\r\nPING\r\n").await?;
     let pong = guarded(
         read_line(&mut reader),
         timeout,
@@ -652,6 +698,24 @@ async fn run_replication_session(
     )
     .await?;
 
+    // ── Phase 2a: REPLCONF ip-address ───────────────────────────────────
+    // A refusal does not end the link, as in Redis.
+    let announce_ip = repl_state.replica_announce_ip();
+    if !announce_ip.is_empty() {
+        send_command(&mut writer, &["REPLCONF", "ip-address", &announce_ip]).await?;
+        let reply = guarded(
+            read_line(&mut reader),
+            timeout,
+            repl_state,
+            my_generation,
+            "REPLCONF ip-address",
+        )
+        .await?;
+        if let Some(why) = reply.strip_prefix('-') {
+            log_warn!("Replication: The master refused REPLCONF ip-address: {why}");
+        }
+    }
+
     // ── Phase 2b: REPLCONF node-id ──────────────────────────────────────
     // In cluster mode, this node's cluster id: the master tells its replicas'
     // links apart by it, whatever address and port they come from (NAT, an
@@ -668,6 +732,24 @@ async fn run_replication_session(
         )
         .await?;
     }
+
+    // ── Phase 2c: REPLCONF run-id ───────────────────────────────────────
+    // This process's run id: the master counts the links of one replica
+    // (its run id and the port it announced) as one replica, the newest
+    // taking the others' place, whatever address they come from. Any answer is taken, as for `node-id`.
+    send_command(
+        &mut writer,
+        &["REPLCONF", "run-id", crate::stats::RUN_ID.as_str()],
+    )
+    .await?;
+    guarded(
+        read_line(&mut reader),
+        timeout,
+        repl_state,
+        my_generation,
+        "REPLCONF run-id",
+    )
+    .await?;
 
     // ── Phase 3: REPLCONF capa psync2 ───────────────────────────────────
     send_command(&mut writer, &["REPLCONF", "capa", "psync2"]).await?;
@@ -697,15 +779,24 @@ async fn run_replication_session(
     .await?;
     let mut master_info = None;
     if let Some(len) = head.strip_prefix('$').and_then(|n| n.parse::<usize>().ok()) {
-        let mut body = vec![0u8; len + 2];
-        guarded(
-            reader.read_exact(&mut body),
-            timeout,
-            repl_state,
-            my_generation,
-            "INFO server",
-        )
-        .await?;
+        let len = len
+            .checked_add(2)
+            .ok_or_else(|| SessionError::Link(format!("INFO server: bad reply length: {head}")))?;
+        let mut body = Vec::new();
+        while body.len() < len {
+            let filled = body.len();
+            more_room(&mut body, len).map_err(|_| {
+                SessionError::Link(format!("INFO server: no memory for {len} bytes"))
+            })?;
+            guarded(
+                reader.read_exact(&mut body[filled..]),
+                timeout,
+                repl_state,
+                my_generation,
+                "INFO server",
+            )
+            .await?;
+        }
         master_info = Some(String::from_utf8_lossy(&body).into_owned());
     }
     let master_version = master_info.as_deref().and_then(|info| {
@@ -822,15 +913,10 @@ async fn run_replication_session(
     };
     send_command(&mut writer, &["PSYNC", &ask_id, &ask_offset]).await?;
     // The master takes its cut before replying, which on a large dataset is
-    // not instant — but it is still bounded by the same timeout.
-    let mut fullresync = guarded(
-        read_line(&mut reader),
-        timeout,
-        repl_state,
-        my_generation,
-        "PSYNC",
-    )
-    .await?;
+    // not instant. Redis sends empty lines meanwhile (`read_awaited_line`);
+    // a master that sends nothing is bounded by the same timeout.
+    let mut fullresync =
+        read_awaited_line(&mut reader, timeout, repl_state, my_generation, "PSYNC").await?;
     // The master lost its dataset in a restart. If this node holds what it
     // had, this node takes over from it (the master serves nothing until
     // then); otherwise it says it has nothing to keep by asking again, and
@@ -855,14 +941,8 @@ async fn run_replication_session(
         }
         send_command(&mut writer, &["PSYNC", "?", "-1"]).await?;
         resume = None;
-        fullresync = guarded(
-            read_line(&mut reader),
-            timeout,
-            repl_state,
-            my_generation,
-            "PSYNC",
-        )
-        .await?;
+        fullresync =
+            read_awaited_line(&mut reader, timeout, repl_state, my_generation, "PSYNC").await?;
     }
     if let Some(offer) = fullresync.trim().strip_prefix("+DIGEST ") {
         let mut parts = offer.split_whitespace();
@@ -896,14 +976,8 @@ async fn run_replication_session(
             }
         };
         send_command(&mut writer, &["PSYNC", &ask_id, &ask_offset]).await?;
-        fullresync = guarded(
-            read_line(&mut reader),
-            timeout,
-            repl_state,
-            my_generation,
-            "PSYNC",
-        )
-        .await?;
+        fullresync =
+            read_awaited_line(&mut reader, timeout, repl_state, my_generation, "PSYNC").await?;
     }
     let tok: Vec<&str> = fullresync.split_whitespace().collect();
     let cmd0 = tok
@@ -1125,8 +1199,9 @@ async fn run_replication_session(
         // ── Phase 5: Receive the payload ─────────────────────────────────────
         // Format: $<len>\r\n<len bytes>
         // Note: no trailing \r\n after the payload (unlike normal bulk strings)
-        let rdb_header = guarded(
-            read_line(&mut reader),
+        // Redis sends it once its snapshot is made, and empty lines until then.
+        let rdb_header = read_awaited_line(
+            &mut reader,
             timeout,
             repl_state,
             my_generation,
@@ -1148,9 +1223,17 @@ async fn run_replication_session(
 
         // Read in pieces so the timeout measures *silence*, not total transfer
         // time: a large payload on a slow link is fine, a stalled one is not.
-        let mut rdb_bytes = vec![0u8; rdb_len];
+        // Its memory is readied as the payload arrives (see `more_room`).
+        let mut rdb_bytes = Vec::new();
         let mut filled = 0usize;
         while filled < rdb_len {
+            if filled == rdb_bytes.len() {
+                more_room(&mut rdb_bytes, rdb_len).map_err(|_| {
+                    SessionError::Link(format!(
+                        "no memory for a {rdb_len}-byte payload, {filled} bytes into it"
+                    ))
+                })?;
+            }
             let n = guarded(
                 reader.read(&mut rdb_bytes[filled..]),
                 timeout,
@@ -1200,6 +1283,7 @@ async fn run_replication_session(
         if let Some(why) = repl_state.cluster_promoting() {
             return Err(SessionError::TakingOver(why.to_string()));
         }
+        crate::aof::failpoint("full-sync-commit");
         let local_keys = count_keys(store);
         let is_kdb = crate::snapshot::blocks::is_kdb(&rdb_bytes);
         if crate::snapshot::blocks::is_compressed(&rdb_bytes) {
@@ -1234,6 +1318,7 @@ async fn run_replication_session(
                 // any stream until the new one is in.
                 repl_state.set_resync_point(None);
                 syncing = SyncInProgress::begin(repl_state);
+                repl_state.dataset_replacing.store(true, Ordering::SeqCst);
                 {
                     let _cut = crate::write_gate::cut();
                     let empty = store::new_store(config.databases);
@@ -1287,6 +1372,10 @@ async fn run_replication_session(
             let _cut = crate::write_gate::cut();
             touch_watches_of_replaced(store, &staged.store);
             store::swap_kv_with_staging(store, &staged.store);
+            // Its links are the master's: with rules kept as 1.1 kept them,
+            // this node links them if it is promoted, and writes no image
+            // that says they are as written.
+            crate::snapshot::note_dataset_links(staged.ts_links);
             // The open log is of the dataset this replaced (#350).
             crate::aof::log_superseded();
             index_store.write().clear();
@@ -1305,6 +1394,7 @@ async fn run_replication_session(
         repl_state
             .full_sync_unfinished
             .store(false, Ordering::SeqCst);
+        repl_state.dataset_replacing.store(false, Ordering::SeqCst);
         // The hashes with field TTLs are the ones just received.
         crate::field_expiry::rescan(store);
         *repl_state.last_sync_refusal.write() = None;
@@ -1459,7 +1549,13 @@ async fn run_replication_session(
             let index_for_rewrite = Arc::clone(index_store);
             let repl_state_for_rewrite = Arc::clone(repl_state);
             log_info!("Replication: AOF is on — rebasing it onto the synced dataset");
+            // A test makes the rebase fail while `inject.replica-aof-rebase`
+            // is in the data directory.
+            let injected = crate::aof::injected_failure_for_now("replica-aof-rebase");
             let rebased = crate::cpus::spawn_blocking(move || {
+                if injected {
+                    return Err(std::io::Error::other("failed by a test"));
+                }
                 crate::replication::save_dataset(
                     &store_for_rewrite,
                     &index_for_rewrite,
@@ -1470,10 +1566,15 @@ async fn run_replication_session(
             if !matches!(rebased, Ok(Ok(()))) {
                 // The stream is about to append to an AOF that does not describe
                 // the synced dataset. Say so loudly rather than log onto a base
-                // that was never rebased.
+                // that was never rebased; and while acknowledgements wait for
+                // the AOF, acknowledge nothing of the stream until a checkpoint
+                // has written the dataset out (see `AckPoint`).
+                crate::aof::log_set_apart();
                 log_error!(
                     "Replication: post-sync AOF rebase failed ({rebased:?}); this replica's AOF \
-                 does not match its dataset — run BGREWRITEAOF before relying on it"
+                 does not match its dataset — run BGREWRITEAOF before relying on it. Until a \
+                 rewrite succeeds, a replica whose acknowledgements wait for its AOF \
+                 acknowledges nothing of the stream"
                 );
             }
         }
@@ -1492,8 +1593,24 @@ async fn run_replication_session(
     }
 
     let ack_interval = Duration::from_secs(1);
-    if !ack_held {
-        send_ack(&mut writer, applied, timeout).await?;
+    // What may be acknowledged: what has been applied, or, while
+    // acknowledgements wait for the AOF, what this node's AOF holds of it.
+    // The first acknowledgement of the session too: after a full sync, once
+    // the AOF rebased onto the dataset is written; after a partial one, what
+    // the last session knew its AOF to hold, at once, so that the master,
+    // which counts the replica online from the start, hears from it while
+    // the first barrier waits for the disk.
+    let stream = repl_state
+        .resync_point
+        .lock()
+        .as_ref()
+        .map(|point| point.repl_id.clone());
+    let mut on_disk = AckPoint::carried(repl_state, stream, cmd0 == "CONTINUE", applied);
+    // The offset last acknowledged in this session.
+    let mut last_sent: Option<u64> = None;
+    if !ack_held && let Some(at) = on_disk.point(applied) {
+        send_ack(&mut writer, at, timeout).await?;
+        last_sent = Some(at);
     }
     let mut last_ack = Instant::now();
     // An acknowledgement owed since the markers were read.
@@ -1557,12 +1674,15 @@ async fn run_replication_session(
             let inner = reader.get_mut();
             // `AsyncReadExt::read` is cancel-safe for a TcpStream — on the timeout
             // branch nothing has been consumed from the socket, so re-issuing the
-            // read on the next iteration loses no bytes. `None` = the epoch-check
+            // read on the next iteration loses no bytes. `Tick` = the epoch-check
             // tick fired with no data available; fall through to the ACK heartbeat
             // below rather than `continue`, or an idle replica would stop ACKing.
             let read_n = tokio::select! {
-                res = inner.read(&mut temp) => Some(res?),
-                _ = tokio::time::sleep(EPOCH_CHECK_INTERVAL) => None,
+                res = inner.read(&mut temp) => Woke::Read(res?),
+                _ = tokio::time::sleep(EPOCH_CHECK_INTERVAL) => Woke::Tick,
+                // This node's AOF holds the stream up to an offset to
+                // acknowledge: acknowledged below.
+                () = on_disk.settled(), if on_disk.waiting() => Woke::OnDisk,
                 // `CLIENT KILL` of the master link: dropped where it stands,
                 // between commands, and continued from there.
                 () = master_link.killed() => {
@@ -1571,10 +1691,10 @@ async fn run_replication_session(
                 }
             };
             match read_n {
-                Some(0) => {
+                Woke::Read(0) => {
                     return Ok(SessionEnd::MasterClosed);
                 }
-                Some(n) => {
+                Woke::Read(n) => {
                     repl_buf.extend_from_slice(&temp[..n]);
                     offset += n as u64;
                     crate::stats::TOTAL_NET_REPL_INPUT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
@@ -1584,7 +1704,8 @@ async fn run_replication_session(
                     pending_input = true;
                     drained = n < temp.len();
                 }
-                None => {
+                Woke::OnDisk => {}
+                Woke::Tick => {
                     drained = true;
                     let timeout = repl_state.repl_timeout();
                     if heartbeats_seen && last_io.elapsed() > timeout {
@@ -1742,6 +1863,9 @@ async fn run_replication_session(
                                 // The rest, on a turn with the gate.
                                 break;
                             }
+                            // Redis 8.12's `BITROAROP` takes the gate as
+                            // the `BITOP` it is applied as.
+                            let cmd = crate::replication::redis_internal::translate(cmd);
                             // One that takes the gate alone: on the next
                             // turn, alone, unless this is that turn; which
                             // goes on as long as the commands want it alone,
@@ -1829,7 +1953,7 @@ async fn run_replication_session(
             }
         }
 
-        // Its records to this node's AOF: no reply waits to write them.
+        // The AOF's writer thread woken for the batch's records.
         if applied_commands {
             crate::aof::stream_applied();
         }
@@ -1838,15 +1962,25 @@ async fn run_replication_session(
             repl_state.note_in_step();
         }
 
-        // REPLCONF ACK — heartbeat ~1 Hz when idle; **immediate** after applying commands so the
-        // master can unblock WAIT without waiting for more replication traffic (otherwise we sit in
-        // `read()` forever after the last propagating write and never hit the timer).
-        if !ack_held
-            && (applied_commands
+        // REPLCONF ACK: at once when the offset it carries moves (commands
+        // applied, or, while acknowledgements wait for the AOF, their records
+        // written to it), so that the master can answer a WAIT without waiting
+        // for more of its stream; once a second otherwise, the same offset
+        // again, as a heartbeat. A `REPLCONF GETACK` in the stream is a
+        // command applied like any other, and answered so.
+        let ack_at = if ack_held {
+            None
+        } else {
+            on_disk.point(applied)
+        };
+        on_disk.keep(repl_state);
+        if let Some(at) = ack_at
+            && (last_sent != Some(at)
                 || std::mem::take(&mut ack_owed)
                 || last_ack.elapsed() >= ack_interval)
         {
-            send_ack(&mut writer, applied, repl_state.repl_timeout()).await?;
+            send_ack(&mut writer, at, repl_state.repl_timeout()).await?;
+            last_sent = Some(at);
             last_ack = Instant::now();
         }
     }
@@ -2069,6 +2203,9 @@ struct StagedSync {
     functions: Option<Vec<u8>>,
     keys: usize,
     keys_with_ttl: usize,
+    /// Whether the image's compaction rules are kept as 1.1 kept them
+    /// (`LoadedSnapshot::ts_links`).
+    ts_links: crate::snapshot::TsLinks,
 }
 
 /// The refusal of a KDB full-sync payload, for `e`. One read whole and
@@ -2110,12 +2247,18 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
     let _loading = crate::expiry::Loading::start();
 
     let is_kividb = crate::snapshot::blocks::is_kdb(payload);
+    // What a KDB image says of its links; a Redis RDB has no compaction rules.
+    let mut ts_links = crate::snapshot::TsLinks::AsWritten;
+    // The keys kept out of eviction (`BLESS`), by database.
+    let blessed;
     let (dbs, expiries, index_schemas, dictionaries, functions, document_orders) = if is_kividb {
         let loaded = crate::snapshot::load_snapshot_bytes(payload).map_err(|e| {
             payload_refusal(e, |e| {
                 format!("full-sync payload is not a valid KDB image: {e}")
             })
         })?;
+        ts_links = loaded.ts_links;
+        blessed = loaded.blessed;
         (
             loaded.dbs,
             loaded.expiries,
@@ -2125,8 +2268,8 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
             loaded.document_orders,
         )
     } else {
-        let (dbs, expiries, functions) =
-            crate::snapshot::load_redis_rdb_from(payload).map_err(|e| {
+        let ((dbs, expiries, functions), marked) = crate::snapshot::load_redis_rdb_marked(payload)
+            .map_err(|e| {
                 let what = format!("full-sync payload is not a valid RDB: {e}");
                 // Refused for what it holds (it would be refused again), not
                 // cut short or corrupt: see `SessionError::Unfollowable`.
@@ -2143,11 +2286,13 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
                     None => SessionError::Link(what),
                 }
             })?;
+        blessed = marked;
         (dbs, expiries, Vec::new(), Vec::new(), functions, Vec::new())
     };
 
     let keys = crate::snapshot::restore_into_store(dbs, &staging_store);
     let keys_with_ttl = crate::snapshot::restore_expiries_into_store(expiries, &staging_store);
+    crate::snapshot::restore_blessed_into_store(blessed, &staging_store);
     Ok(StagedSync {
         store: staging_store,
         index_schemas,
@@ -2156,6 +2301,7 @@ fn load_full_sync_payload(payload: &[u8], databases: usize) -> Result<StagedSync
         functions,
         keys,
         keys_with_ttl,
+        ts_links,
     })
 }
 
@@ -2380,6 +2526,28 @@ async fn read_line(
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// The next line from the master that is not empty.
+///
+/// While a replica waits for the reply to `PSYNC` or for the payload's
+/// header, Redis sends it an empty line every second, for as long as it takes
+/// to make the snapshot. Each one is a sign of life and nothing more, as for
+/// Redis's own replicas: `timeout` starts again with it. A master that sends
+/// nothing still runs into it.
+async fn read_awaited_line(
+    reader: &mut BufReader<impl AsyncReadExt + Unpin>,
+    timeout: Duration,
+    repl_state: &ReplState,
+    my_generation: u64,
+    what: &str,
+) -> Result<String, SessionError> {
+    loop {
+        let line = guarded(read_line(reader), timeout, repl_state, my_generation, what).await?;
+        if !line.is_empty() {
+            return Ok(line);
+        }
+    }
+}
+
 async fn send_command(
     writer: &mut (impl AsyncWriteExt + Unpin),
     parts: &[&str],
@@ -2388,11 +2556,202 @@ async fn send_command(
     for p in parts {
         buf.push_str(&format!("${}\r\n{}\r\n", p.len(), p));
     }
-    writer.write_all(buf.as_bytes()).await
+    crate::server::write_whole(writer, buf.as_bytes()).await
 }
 
 /// The most a replica may have sent that is not yet a whole `REPLCONF ACK`.
 pub(crate) const ACK_PENDING_MAX: usize = 64 * 1024;
+
+/// The offset a replica's `REPLCONF ACK <offset>` carries, or `None` if
+/// `cmd` is not one. Redis 7 and later, and Valkey, send
+/// `REPLCONF ACK <offset> FACK <aof offset>`: the offset is taken, and the
+/// `FACK` part, which says how far that replica's AOF is synced, is not
+/// read.
+pub(crate) fn ack_offset(cmd: &[&[u8]]) -> Option<u64> {
+    let form = cmd.len() == 3 || (cmd.len() == 5 && cmd[3].eq_ignore_ascii_case(b"FACK"));
+    if !form || !cmd[0].eq_ignore_ascii_case(b"REPLCONF") || !cmd[1].eq_ignore_ascii_case(b"ACK") {
+        return None;
+    }
+    std::str::from_utf8(cmd[2]).ok()?.parse::<u64>().ok()
+}
+
+/// What woke the stream's loop while it waited for its master.
+enum Woke {
+    /// Bytes of the stream, this many; none if the master closed the link.
+    Read(usize),
+    /// The epoch-check tick, with nothing read.
+    Tick,
+    /// This node's AOF holds the stream up to the offset of a barrier.
+    OnDisk,
+}
+
+/// The offset a replica acknowledges to its master. With the AOF off, or
+/// acknowledgements not waiting for it (`aof-ack-after-write no` with
+/// `appendfsync everysec` or `no`), what it has applied. While they wait
+/// ([`crate::aof::acks_wait`]: `appendfsync always`, or
+/// `aof-ack-after-write yes`), what its AOF holds: an offset is
+/// acknowledged once the records of the stream up to it are in the file,
+/// and under `appendfsync always` synced, as a client's reply waits for its
+/// write. The replica goes on applying the stream meanwhile; one barrier is
+/// out at a time, behind everything applied when it was queued, and the
+/// next one, once it is answered, covers all that was applied since.
+///
+/// While the AOF does not describe the dataset ([`crate::aof::log_epoch`]
+/// odd: an enable before its checkpoint has completed, a rebase onto a
+/// full sync that failed), nothing new is acknowledged: the last offset is
+/// repeated, and a barrier counts only if the log described the dataset
+/// from its queueing to its answer.
+///
+/// A session that continues the last one (a partial resync) starts from
+/// what the last one proved its AOF to hold, on the same stream, if the
+/// proof still holds under the settings now; with nothing proven, from 0,
+/// which claims nothing (the master starts the replica's acknowledged
+/// offset at the session's start, and counts it for `WAIT` only past it)
+/// and keeps the link alive: the master counts a continued replica online
+/// from the start, and lets go of one that acknowledges nothing for
+/// `repl-timeout`. A full sync's session acknowledges nothing until it has
+/// something to: its replica is not online until then.
+#[derive(Default)]
+struct AckPoint {
+    /// The offset acknowledged; `None` while there is none to acknowledge.
+    acked: Option<u64>,
+    /// How far the AOF is known to hold the stream, by a barrier answered
+    /// in this session or carried over from the last one ([`Self::carried`]),
+    /// and whether that was proven by a sync (`appendfsync always`).
+    on_disk: Option<(u64, bool)>,
+    /// A barrier queued behind the records up to the offset beside it, with
+    /// the [`crate::aof::log_epoch`] it was queued in and whether it was
+    /// queued under `appendfsync always`.
+    barrier: Option<(tokio::sync::oneshot::Receiver<()>, u64, u64, bool)>,
+    /// The stream this session follows (its replication id), for the next
+    /// session to carry what is proven over only on the same stream.
+    stream: Option<String>,
+    /// What was last left in `ReplState::aof_holds`.
+    kept: Option<(u64, bool)>,
+}
+
+impl AckPoint {
+    /// The start of a session on `stream` at `applied`, continuing the last
+    /// one (`continues`) or not. What the last one proved its AOF to hold
+    /// (`ReplState::aof_holds`) is taken, and carried over if this session
+    /// continues it on the same stream, no further than `applied`, and it
+    /// was proven by a sync if acknowledgements wait for one now.
+    fn carried(
+        repl_state: &ReplState,
+        stream: Option<String>,
+        continues: bool,
+        applied: u64,
+    ) -> Self {
+        let kept = repl_state.aof_holds.lock().take();
+        let on_disk = kept
+            .filter(|kept| {
+                continues
+                    && stream.as_deref() == Some(kept.repl_id.as_str())
+                    && kept.offset <= applied
+                    && (kept.synced || !crate::aof::syncs_before_acks())
+            })
+            .map(|kept| (kept.offset, kept.synced));
+        let acked = match on_disk {
+            Some((at, _)) => Some(at),
+            None => continues.then_some(0),
+        };
+        Self {
+            acked,
+            on_disk,
+            barrier: None,
+            stream,
+            kept: None,
+        }
+    }
+
+    /// What the AOF is proven to hold, for the next session to carry over
+    /// (`ReplState::aof_holds`): only while acknowledgements wait for it.
+    fn keep(&mut self, repl_state: &ReplState) {
+        let kept = self.on_disk.filter(|_| crate::aof::acks_wait());
+        if kept == self.kept {
+            return;
+        }
+        self.kept = kept;
+        *repl_state.aof_holds.lock() = match (kept, &self.stream) {
+            (Some((offset, synced)), Some(repl_id)) => Some(crate::replication::AofHolds {
+                repl_id: repl_id.clone(),
+                offset,
+                synced,
+            }),
+            _ => None,
+        };
+    }
+
+    /// Whether a barrier is out.
+    fn waiting(&self) -> bool {
+        self.barrier.is_some()
+    }
+
+    /// Once the barrier out is answered. Never, if none is. Cancel-safe:
+    /// nothing changes until it is answered.
+    async fn settled(&mut self) {
+        let Some((written, at, epoch, synced)) = self.barrier.as_mut() else {
+            return std::future::pending().await;
+        };
+        let (at, epoch, synced) = (*at, *epoch, *synced);
+        let answered = written.await.is_ok();
+        self.barrier = None;
+        if answered {
+            self.answered(at, epoch, synced);
+        }
+    }
+
+    /// The barrier queued for `at` in `epoch` is answered; `synced` if it
+    /// was queued under `appendfsync always`.
+    fn answered(&mut self, at: u64, epoch: u64, synced: bool) {
+        if crate::aof::log_epoch() == epoch && self.on_disk.is_none_or(|(on_disk, _)| on_disk < at)
+        {
+            self.on_disk = Some((at, synced && crate::aof::syncs_before_acks()));
+        }
+    }
+
+    /// The offset to acknowledge, `applied` being how far the stream has
+    /// been applied; `None` while there is none. A barrier is queued
+    /// behind what has been applied and is not yet known to be on disk.
+    fn point(&mut self, applied: u64) -> Option<u64> {
+        if !crate::aof::acks_wait() {
+            self.barrier = None;
+            self.on_disk = None;
+            self.acked = Some(applied);
+            return self.acked;
+        }
+        let epoch = crate::aof::log_epoch();
+        if !epoch.is_multiple_of(2) {
+            // The AOF does not describe the dataset: the last offset again.
+            self.barrier = None;
+            return self.acked;
+        }
+        if let Some((written, at, queued_in, synced)) = self.barrier.as_mut() {
+            let (at, queued_in, synced) = (*at, *queued_in, *synced);
+            match written.try_recv() {
+                Ok(()) => {
+                    self.barrier = None;
+                    self.answered(at, queued_in, synced);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                // Not answered, and never will be: asked again below.
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => self.barrier = None,
+            }
+        }
+        if self.barrier.is_none() && self.on_disk.is_none_or(|(on_disk, _)| on_disk < applied) {
+            let synced = crate::aof::syncs_before_acks();
+            match crate::aof::barrier_behind_queued() {
+                Some(written) => self.barrier = Some((written, applied, epoch, synced)),
+                // No writer to wait for, as a reply finds it.
+                None => self.on_disk = Some((applied, false)),
+            }
+        }
+        if let Some((at, _)) = self.on_disk {
+            self.acked = self.acked.max(Some(at));
+        }
+        self.acked
+    }
+}
 
 /// `REPLCONF ACK <offset>`, bounded: a peer that has stopped reading must not
 /// be able to park this task in a write forever.
@@ -2407,7 +2766,8 @@ async fn send_ack(
         offset_s.len(),
         offset_s
     );
-    match tokio::time::timeout(timeout, writer.write_all(ack.as_bytes())).await {
+    let write = crate::server::write_whole(writer, ack.as_bytes());
+    match tokio::time::timeout(timeout, write).await {
         Ok(res) => Ok(res?),
         Err(_) => Err(SessionError::Link(format!(
             "could not write to master for {}s — master is unreachable",
@@ -2572,18 +2932,25 @@ impl ReplicationApplyEnv {
         peer_addr: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::replication::keydb::{self, Translated};
+        // Redis 8.12's bitmap commands no client sends: as string ones.
+        let cmd = crate::replication::redis_internal::translate_owned(cmd);
         // What KeyDB sends that Redis does not: member TTLs (`EXPIREMEMBER`),
-        // applied as hash-field TTLs, and `RREPLAY`, refused. Any other
-        // command is applied as it is, with nothing done first.
+        // applied as hash-field TTLs, or set-member TTLs on a set, and
+        // `RREPLAY`, refused. Any other command is applied as it is, with
+        // nothing done first.
         let (cmd, member_ttl) = if keydb::is_keydb_command(&cmd) {
             match keydb::translate(cmd)? {
                 Translated::AsIs(cmd) => (cmd, None),
-                Translated::MemberTtl { command, what } => (command, Some(what)),
+                Translated::MemberTtl {
+                    command,
+                    set_command,
+                    what,
+                } => (command, Some((set_command, what))),
             }
         } else {
             (cmd, None)
         };
-        let out = self.execute_applied(
+        let mut out = self.execute_applied(
             cmd,
             store,
             repl_state,
@@ -2597,10 +2964,26 @@ impl ReplicationApplyEnv {
             watch_registry,
             peer_addr,
         );
-        if let Some(what) = member_ttl
+        if let Some((set_command, what)) = member_ttl
             && out.starts_with(b"-WRONGTYPE")
         {
-            return Err(Box::new(keydb::Unfollowable(what)));
+            out = self.execute_applied(
+                set_command,
+                store,
+                repl_state,
+                index_store,
+                dict_store,
+                wait_table,
+                ts_index,
+                config,
+                compaction_tx,
+                selected_db,
+                watch_registry,
+                peer_addr,
+            );
+            if out.starts_with(b"-WRONGTYPE") {
+                return Err(Box::new(keydb::Unfollowable(what)));
+            }
         }
         if !out.is_empty() && out[0] == b'-' {
             let tail = out.len().min(512);
@@ -2750,12 +3133,18 @@ pub(crate) fn run_as_client(
     })
 }
 
-/// The address to list a replica under: its connection's IP, with the port it
-/// announced via `REPLCONF listening-port` when it announced one. Falling back
-/// to the connection's source port (as this always used to) reports an
-/// ephemeral port nobody can connect to.
-pub(crate) fn replica_endpoint(peer_addr: &str, listening_port: Option<u16>) -> (String, u16) {
-    let (ip, source_port) = peer_ip_port(peer_addr);
+/// The address to list a replica under: the IP it announced via `REPLCONF
+/// ip-address`, else its connection's IP, with the port it announced via
+/// `REPLCONF listening-port` when it announced one. Falling back to the
+/// connection's source port (as this always used to) reports an ephemeral
+/// port nobody can connect to.
+pub(crate) fn replica_endpoint(
+    peer_addr: &str,
+    ip_address: Option<String>,
+    listening_port: Option<u16>,
+) -> (String, u16) {
+    let (peer_ip, source_port) = peer_ip_port(peer_addr);
+    let ip = ip_address.unwrap_or(peer_ip);
     match listening_port {
         Some(p) if p != 0 => (ip, p),
         _ => (ip, source_port),
@@ -2792,7 +3181,7 @@ pub async fn handle_replica_connection<R, W>(
     write_task: tokio::task::JoinHandle<()>,
     store: store::Store,
     _lastsave: Arc<parking_lot::RwLock<i64>>,
-    _aof_tx: mpsc::UnboundedSender<Vec<u8>>,
+    _aof_tx: crate::aof::AofTx,
     _aof_enabled: bool,
     _config: Arc<crate::config::Config>,
     _started_at: Arc<std::time::Instant>,
@@ -2809,8 +3198,12 @@ pub async fn handle_replica_connection<R, W>(
     _leftover: Vec<u8>,
     // The port the replica announced with `REPLCONF listening-port`, if any.
     listening_port: Option<u16>,
+    // The IP it announced with `REPLCONF ip-address`, if any.
+    ip_address: Option<String>,
     // The cluster node id it gave with `REPLCONF node-id`, if any.
     node_id: Option<String>,
+    // The run id it gave with `REPLCONF run-id`, if any.
+    run_id: Option<String>,
     // What the replica asked to continue from (`PSYNC <replid> <offset>`).
     psync: Option<crate::replication::PsyncRequest>,
     // It sent `REPLCONF capa vset-quant`.
@@ -2832,6 +3225,7 @@ where
 
     let replica_id = crate::replication::next_replica_id();
     repl_state.note_replica_node_id(replica_id, node_id);
+    repl_state.note_replica_run_id(replica_id, run_id, listening_port);
 
     // ── 1. The stream queue. The hub starts filling it at the cut below.
     // Must be **unbounded**: the forwarding task doesn't drain until the payload is sent; a bounded
@@ -2839,11 +3233,12 @@ where
     let (replica_tx, replica_rx) = mpsc::unbounded_channel::<crate::replication::ReplPayload>();
     let (rdb_enqueued_tx, rdb_enqueued_rx) = tokio::sync::oneshot::channel();
     // Shared with the hub: it increments this on enqueue, we decrement it after each
-    // successful flush. Lets the hub evict us if we fall far enough behind instead of
+    // batch is written. Lets the hub evict us if we fall far enough behind instead of
     // queueing an unbounded backlog — see `replication::mod::start_hub`.
     let pending_bytes = Arc::new(crate::replication::ReplicaQueue::default());
     // Frees what is queued however the forwarder ends, and says so.
-    let mut replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes));
+    let mut replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes))
+        .publishing_to(&repl_state);
 
     // The forwarder writes to the socket itself, one batch at a time, as the
     // io_uring loop's does. Handed to the writer task, the replica's queue
@@ -2854,12 +3249,13 @@ where
     let write_batch = move |batch: Vec<u8>| {
         let writer = Arc::clone(&writer_fwd);
         async move {
-            use tokio::io::AsyncWriteExt;
             crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(batch.len() as u64, Ordering::Relaxed);
             crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
                 .fetch_add(batch.len() as u64, Ordering::Relaxed);
             crate::stats::record_write();
-            writer.lock().await.write_all(&batch).await.is_ok()
+            crate::server::write_whole(&mut *writer.lock().await, &batch)
+                .await
+                .is_ok()
         }
     };
     let pending_bytes_fwd = Arc::clone(&pending_bytes);
@@ -2889,34 +3285,30 @@ where
                 return;
             }
 
-            let mut batch = Vec::with_capacity(first.len().min(BATCH_MAX_BYTES));
-            batch.extend_from_slice(first.as_ref());
-            // The memory the payloads took while queued (see `ReplicaQueue`).
-            let mut held = crate::replication::ReplicaQueue::held_for(first.len());
-            drop(first);
-
-            loop {
-                if batch.len() >= BATCH_MAX_BYTES {
-                    break;
+            // What is queued now, in one buffer of its size. Part of the
+            // replica's queue until it is written, as Redis's output buffer
+            // is until it reaches the socket: left out of what `maxmemory`
+            // is measured against, and held to the replica's limits (a
+            // replica that stops reading is let go of at its limit, and this
+            // write with it). See `QueueRx::batch`.
+            let crate::replication::StreamBatch {
+                buf: batch,
+                held,
+                closed,
+            } = replica_rx.batch(first, BATCH_MAX_BYTES);
+            let len = batch.len();
+            if closed {
+                if pending_bytes_fwd.abandoned() {
+                    drop(batch);
+                } else {
+                    write_batch(batch).await;
                 }
-                match replica_rx.try_recv() {
-                    Ok(p) => {
-                        batch.extend_from_slice(p.as_ref());
-                        held += crate::replication::ReplicaQueue::held_for(p.len());
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        pending_bytes_fwd.taken(batch.len(), held);
-                        if !pending_bytes_fwd.abandoned() {
-                            write_batch(batch).await;
-                        }
-                        return;
-                    }
-                }
+                replica_rx.written(len, held);
+                return;
             }
-
-            pending_bytes_fwd.taken(batch.len(), held);
-            if !write_batch(batch).await {
+            let written = write_batch(batch).await;
+            replica_rx.written(len, held);
+            if !written {
                 break;
             }
         }
@@ -2926,7 +3318,7 @@ where
     // Failing that, take the cut: register with the hub and serialise the
     // dataset at one instant, so every write is in exactly one of {payload,
     // stream}.
-    let (peer_ip, peer_port) = replica_endpoint(&peer_addr, listening_port);
+    let (peer_ip, peer_port) = replica_endpoint(&peer_addr, ip_address, listening_port);
     let endpoint = format!("{peer_ip}:{peer_port}");
     let registration = crate::replication::ReplicaRegistration {
         replica_id,
@@ -3001,58 +3393,23 @@ where
         }
     }
     let full = frames.len() > 1;
-    // Written here, as the io_uring loop writes them, not queued for the
-    // writer task: the forwarder starts once the payload is written, so the
-    // writes made meanwhile wait in the replica's own queue, which is not
-    // counted against `maxmemory`, rather than in the writer's behind the
-    // payload, which was; and the payload is let go of once it is written.
-    // Nothing is queued for the writer task before these.
-    //
-    // Raced against the replica going silent or being let go of: one that
-    // stops reading during its full sync is let go of once its queue passes
-    // its limit, and the write is given up then, rather than waited on for
-    // good with its queue and the payload held (#542).
-    let sent = {
-        use tokio::io::AsyncWriteExt;
-        let mut out = writer.lock().await;
-        let write_frames = async {
-            for frame in frames {
-                crate::stats::TOTAL_NET_OUTPUT_BYTES
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                if out.write_all(&frame).await.is_err() {
-                    return false;
-                }
-            }
-            true
-        };
-        tokio::select! {
-            sent = write_frames => sent,
-            _ = repl_state.replica_timed_out(replica_id) => {
-                log_warn!("Replication: replica {endpoint} let go of during its full sync");
-                false
-            }
-        }
+    // A full sync's payload is ready: from here the replica is timed out on
+    // its taking it (`ReplState::replica_timed_out`).
+    let sync_progress = if full {
+        repl_state.replica(replica_id)
+    } else {
+        None
     };
-    if !sent {
-        rollback_hub(&hub_tx, replica_id);
-        drop(rdb_enqueued_tx);
-        forward_task.abort();
-        return Ok(());
-    }
-    drop(payload_not_counted);
-
-    let _ = rdb_enqueued_tx.send(());
-    if full {
-        log_info!("Replication: Sent full RDB to replica; streaming queued writes from hub");
+    if let Some(progress) = &sync_progress {
+        progress.note_sync_progress();
     }
 
-    // ── 4. NEW: spawn ACK reader ─────────────────────────────────────────
-    // The replica sends REPLCONF ACK <offset> every second.
+    // ── 4. The ACK reader, started before the payload is written, so that a
+    // replica that closes its side during its full sync is let go of at once.
+    // The replica sends REPLCONF ACK <offset> every second once it streams.
     // We must drain the socket or the kernel buffer fills and TCP stalls.
     let hub_tx_ack = hub_tx.clone();
-    let ack_reader_task = tokio::spawn(async move {
+    let mut ack_reader_task = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut reader = reader;
         let mut buf = Vec::with_capacity(128);
@@ -3067,13 +3424,7 @@ where
                     while let Some((consumed, cmd)) =
                         crate::resp::parse::parse_resp_command(&buf[pos..])
                     {
-                        // REPLCONF ACK <offset>
-                        if cmd.len() == 3
-                            && cmd[0].eq_ignore_ascii_case(b"REPLCONF")
-                            && cmd[1].eq_ignore_ascii_case(b"ACK")
-                            && let Ok(s) = std::str::from_utf8(cmd[2])
-                            && let Ok(offset) = s.parse::<u64>()
-                        {
+                        if let Some(offset) = ack_offset(&cmd) {
                             // Out of the writes' order: see `HubTx::send_ack`.
                             let _ = hub_tx_ack.send_ack(replica_id, offset);
                         }
@@ -3095,6 +3446,79 @@ where
         }
     });
 
+    // Written here, as the io_uring loop writes them, not queued for the
+    // writer task: the forwarder starts once the payload is written, so the
+    // writes made meanwhile wait in the replica's own queue, which is not
+    // counted against `maxmemory`, rather than in the writer's behind the
+    // payload, which was; and the payload is let go of once it is written.
+    // Nothing is queued for the writer task before these.
+    //
+    // Raced against the replica going silent, being let go of, or closing its
+    // side. One that takes no part of the payload for `repl-timeout`, or
+    // that stops reading and whose queue passes its limit (#542), is let go
+    // of then, and the payload and its queue with it: the payload is written
+    // in parts of at most `SYNC_WRITE_MAX` bytes, each part the replica takes
+    // noted (`ReplicaProgress::note_sync_progress`).
+    let sent = {
+        use tokio::io::AsyncWriteExt;
+        let mut out = writer.lock().await;
+        let progress = sync_progress.as_deref();
+        let write_frames = async {
+            for frame in frames {
+                let mut at = 0;
+                while at < frame.len() {
+                    let end = frame.len().min(at + crate::replication::SYNC_WRITE_MAX);
+                    let n = match out.write(&frame[at..end]).await {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => n,
+                    };
+                    at += n;
+                    crate::stats::TOTAL_NET_OUTPUT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+                    crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    if let Some(progress) = progress {
+                        progress.note_sync_progress();
+                    }
+                }
+            }
+            true
+        };
+        tokio::select! {
+            sent = write_frames => sent,
+            silent = repl_state.replica_timed_out(replica_id) => {
+                if silent {
+                    log_warn!(
+                        "Replication: disconnecting replica {endpoint}: it took no part of its full sync for {} s (repl-timeout)",
+                        repl_state.repl_timeout().as_secs()
+                    );
+                } else {
+                    log_warn!("Replication: replica {endpoint} let go of during its full sync");
+                }
+                false
+            }
+            _ = &mut ack_reader_task => {
+                log_warn!("Replication: replica {endpoint} closed its connection before its sync was sent");
+                false
+            }
+        }
+    };
+    if let Some(progress) = &sync_progress {
+        progress.note_sync_written();
+    }
+    if !sent {
+        rollback_hub(&hub_tx, replica_id);
+        drop(rdb_enqueued_tx);
+        forward_task.abort();
+        ack_reader_task.abort();
+        return Ok(());
+    }
+    drop(payload_not_counted);
+
+    let _ = rdb_enqueued_tx.send(());
+    if full {
+        log_info!("Replication: Sent full RDB to replica; streaming queued writes from hub");
+    }
+
     // ── 5. Wait for write_task (replica disconnect closes resp_tx), or for
     // `forward_task` to end on its own — which also happens when the hub evicts us
     // for exceeding the backlog byte limit (it drops our `tx`, closing the channel
@@ -3113,6 +3537,13 @@ where
         // continued from the backlog.
         Ok(()) = &mut kill_rx => {
             log_info!("Replication: Link to replica {endpoint} killed by CLIENT KILL");
+            forward_task.abort();
+            write_task.abort();
+        }
+        // The replica closed its side, or sent what is not an ACK: the
+        // link ends now, as on the io_uring loop, not at the next write
+        // that fails or at `repl-timeout`.
+        _ = &mut ack_reader_task => {
             forward_task.abort();
             write_task.abort();
         }
@@ -3549,11 +3980,13 @@ mod full_sync_guard_tests {
 
     /// A Redis payload refused for what it holds is unfollowable: tried
     /// again later and later, its reason shown, as KeyDB's and Dragonfly's
-    /// are. Before, the refusals of Redis's own content (module values and
-    /// data, opcodes 0xF2/0xF3/0xF6, an unknown type) were link errors,
-    /// retried every second, each a full sync on the master (#483). A wrong
-    /// checksum says the payload was damaged on the way: a link error, as
-    /// before, whatever the reading made of it.
+    /// are, not retried every second, each a full sync on the master
+    /// (#483): module values and data, opcodes 0xF3/0xF6, a type no Redis
+    /// writes, Redis 8.12's types and opcodes in data of an RDB version
+    /// before them, and a dataset whose 8.12 bitmaps and template hashes
+    /// take more room here than the load is allowed. A wrong checksum says
+    /// the payload was damaged on the way: a link error, whatever the
+    /// reading made of it.
     #[test]
     fn a_redis_payload_refused_for_what_it_holds_is_unfollowable() {
         let with_checksum = |body: &[u8], sum: Option<u64>| {
@@ -3574,18 +4007,36 @@ mod full_sync_guard_tests {
                 Err(super::SessionError::Link(_))
             )
         };
-        // A key of RDB type 30, which no Redis writes yet.
-        let mut unknown_type = b"REDIS0012\xfe\x00".to_vec();
-        unknown_type.extend_from_slice(&[30, 1, b'k', 0, 0xff]);
-        // A hash template (opcode 0xF2).
-        let template = b"REDIS0012\xfe\x00\xf2\x00\xff".to_vec();
-        for body in [&unknown_type, &template] {
-            assert!(unfollowable(&with_checksum(body, None)), "{body:?}");
-            // No checksum (`rdbchecksum no`): refused by what it is.
-            assert!(unfollowable(&with_checksum(body, Some(0))), "{body:?}");
-            // A wrong one: damaged on the way.
-            assert!(link(&with_checksum(body, Some(12345))), "{body:?}");
+        // A key of RDB type 37, which no Redis writes.
+        let mut unknown_type = b"REDIS0017\xfe\x00".to_vec();
+        unknown_type.extend_from_slice(&[37, 1, b'k', 0, 0xff]);
+        // Redis 8.12's types and opcodes in data of RDB 12, before them: a
+        // bitmap (type 33) and a hash template (opcode 0xF2).
+        let mut old_bitmap = b"REDIS0012\xfe\x00".to_vec();
+        old_bitmap.extend_from_slice(&[33, 1, b'k', 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff]);
+        let old_template = b"REDIS0012\xfe\x00\xf2\x00\xff".to_vec();
+        // Redis 8.12: a template with a 100-byte name, named by three
+        // hashes, under a bound of 250 bytes.
+        let mut expands = b"REDIS0017\xfe\x00\xf2\x01\x01\x40\x64".to_vec();
+        expands.extend_from_slice(&[b'n'; 100]);
+        for key in *b"abc" {
+            expands.extend_from_slice(&[32, 1, key, 1, 1, b'v']);
         }
+        expands.push(0xff);
+        let bodies = [&unknown_type, &old_bitmap, &old_template, &expands];
+        crate::snapshot::with_expansion_limit(250, || {
+            for body in bodies {
+                assert!(unfollowable(&with_checksum(body, None)), "{body:?}");
+                // No checksum (`rdbchecksum no`): refused by what it is.
+                assert!(unfollowable(&with_checksum(body, Some(0))), "{body:?}");
+                // A wrong one: damaged on the way.
+                assert!(link(&with_checksum(body, Some(12345))), "{body:?}");
+            }
+        });
+        // The same three hashes with room for them load.
+        crate::snapshot::with_expansion_limit(300, || {
+            assert!(load_full_sync_payload(&with_checksum(&expands, None), 16).is_ok());
+        });
         // A payload cut short: no checksum to vouch for it, and nothing
         // refused for what it is.
         assert!(link(b"REDIS0012\xfe\x00\x00\x01k"));
@@ -3750,5 +4201,43 @@ mod stream_transaction_tests {
         let t = whole(transaction_at(&stream, &mut 0));
         assert_eq!(t.len, stream.len());
         assert!(t.commands.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod announced_length_tests {
+    use super::{READY_AT_ONCE, more_room};
+
+    #[test]
+    fn a_reply_is_asked_for_once_and_readied_a_part_at_a_time() {
+        let len = 5 * READY_AT_ONCE / 2;
+        let mut buf = Vec::new();
+        let mut steps = Vec::new();
+        let mut at = None;
+        while buf.len() < len {
+            more_room(&mut buf, len).unwrap();
+            assert_eq!(*at.get_or_insert(buf.as_ptr()), buf.as_ptr(), "moved");
+            assert_eq!(buf.capacity(), len);
+            steps.push(buf.len());
+        }
+        assert_eq!(
+            steps,
+            [READY_AT_ONCE, 2 * READY_AT_ONCE, len],
+            "it stops at the length"
+        );
+        // A short one is ready at once.
+        let mut buf = Vec::new();
+        more_room(&mut buf, 3000).unwrap();
+        assert_eq!((buf.len(), buf.capacity()), (3000, 3000));
+    }
+
+    #[test]
+    fn a_length_there_is_no_memory_for_is_an_error() {
+        // More than an address space holds.
+        for len in [1 << 60, usize::MAX] {
+            let mut buf = Vec::new();
+            assert!(more_room(&mut buf, len).is_err());
+            assert!(buf.is_empty());
+        }
     }
 }

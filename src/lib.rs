@@ -62,6 +62,8 @@ pub mod replication;
 pub mod resize_background;
 pub mod resp;
 pub mod script_clock;
+#[cfg(all(feature = "lua", target_os = "linux"))]
+mod script_home;
 pub mod server;
 pub mod shared_bytes;
 pub mod shutdown;
@@ -74,6 +76,7 @@ pub mod store;
 pub mod tag_locks;
 #[cfg(test)]
 pub(crate) mod test_hooks;
+pub mod tier;
 pub mod tracking;
 pub mod types;
 pub mod update_check;
@@ -85,6 +88,8 @@ pub mod write_gate;
 pub mod write_order;
 pub mod zset_table;
 use crate::replication::{ReplState, start_hub};
+pub mod big_argument;
+pub mod big_reply;
 pub mod client_registry;
 pub mod keyspace_events;
 pub mod keyspec;
@@ -126,7 +131,8 @@ pub fn run_for_test(config: config::Config) {
     crate::commands::memory::note_startup();
     let started_at = std::time::Instant::now();
 
-    tokio::runtime::Builder::new_multi_thread()
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    crate::commands::helpers::serve_in_turn(&mut runtime, 2)
         .worker_threads(2)
         .thread_keep_alive(crate::commands::helpers::RUNTIME_THREAD_KEEP_ALIVE)
         .enable_all()
@@ -142,7 +148,6 @@ async fn server_tokio(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use parking_lot::RwLock;
     use std::sync::Arc;
-    use tokio::sync::mpsc;
 
     // Never `store::shard_by_slot()` here, even with `cluster_enabled`: the
     // switch is the whole process's, and the in-process servers of one test
@@ -160,7 +165,7 @@ async fn server_tokio(
     let ts_index = store::new_ts_index();
     let pubsub = pubsub::PubSubHub::with_limits(&config.client_output_buffer_limit);
     // Unbounded: a bounded AOF queue drops durability records under load.
-    let (aof_tx, aof_rx) = mpsc::unbounded_channel();
+    let (aof_tx, aof_rx) = aof::queue();
     // Reachable from the replication applier, which is built too deep to be
     // handed this channel directly. See `aof::install_global_aof_sender`.
     aof::install_global_aof_sender(Box::new(aof_tx.clone()));

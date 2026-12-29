@@ -51,9 +51,23 @@
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// A power of two. Large enough that unrelated keys rarely share a stripe.
+/// A power of two. Large enough that unrelated keys rarely share a stripe,
+/// and small enough that the table (8 bytes a stripe) stays in the
+/// processor's caches between writes of keys far apart: at 65,536 stripes a
+/// write of a random key mostly waits for memory to bring it its stripe, 2 %
+/// of the `SET`s of 1 KB values a second on one worker.
+#[cfg(not(feature = "lua"))]
 const STRIPES: usize = 4096;
+/// With scripts, the keys of a hash tag have [`TAG_STRIPES`] stripes of
+/// their own: a group for each lock of tags. See [`stripe_of`].
+#[cfg(feature = "lua")]
+const STRIPES: usize = crate::tag_locks::STRIPES * TAG_STRIPES;
+/// A power of two. 128 bytes: what a script on one tag touches of the
+/// table, however many keys it names.
+#[cfg(feature = "lua")]
+const TAG_STRIPES: usize = 16;
 
 static STRIPE: [RwLock<()>; STRIPES] = [const { parking_lot::const_rwlock(()) }; STRIPES];
 
@@ -122,8 +136,37 @@ impl Drop for OrderGuard {
     }
 }
 
+/// The stripe of `key` in database `db`.
+///
+/// A command holds a stripe for a moment. A script that runs beside others
+/// (`tag_locks`) holds the stripe of every key it was told until it ends, so
+/// two scripts on different hash tags with one stripe in common run one
+/// after the other, and the thread of the one that waits sleeps meanwhile.
+/// The queues of a job system name a dozen keys each: with the keys spread
+/// over the whole of 4096 stripes, eight queues have one pair in common on
+/// average. So in a build with Lua a key with a tag has its stripe in the
+/// group of its tag's lock (`tag_locks::stripe_of`): two tags have a stripe
+/// in common only if they have that lock in common, and then their scripts
+/// run one after the other whatever is done here. Writes from clients to the
+/// keys of one tag wait for each other no more than they do for that lock,
+/// which each of them holds as well.
 fn stripe_of(db: usize, key: &[u8]) -> usize {
-    (xxhash_rust::xxh3::xxh3_64_with_seed(key, db as u64) as usize) & (STRIPES - 1)
+    let hash = xxhash_rust::xxh3::xxh3_64_with_seed(key, db as u64) as usize;
+    #[cfg(feature = "lua")]
+    if crate::tag_locks::may_carry_tag(key) {
+        return stripe_in_group(key, hash);
+    }
+    hash & (STRIPES - 1)
+}
+
+/// [`stripe_of`] a key with a `{`. Out of line: most keys have none.
+#[cfg(feature = "lua")]
+#[inline(never)]
+fn stripe_in_group(key: &[u8], hash: usize) -> usize {
+    match crate::tag_locks::tag_of(key) {
+        Some(tag) => crate::tag_locks::stripe_of(tag) * TAG_STRIPES + (hash & (TAG_STRIPES - 1)),
+        None => hash & (STRIPES - 1),
+    }
 }
 
 /// Take the order lock of every key in `keys`, in database `db`.
@@ -228,6 +271,42 @@ pub fn lock_keys_in<'a>(keys: impl Iterator<Item = (usize, &'a [u8])>) -> OrderG
     let mut guard = OrderGuard::holding_none(true);
     guard._stripes = Stripes::Whole(stripes.into_iter().map(|i| STRIPE[i].write()).collect());
     guard
+}
+
+/// For the thread that puts values on disk (`store::demote`): whether a key may
+/// have been written since it asked. A collection changes with its entry staying
+/// the same, so only its writers can tell. A flag for each of so many groups of
+/// keys: by the key alone and not its database, which `SWAPDB` may change
+/// meanwhile. Another key of the group has the same flag, and the value is then
+/// left for later.
+static WRITTEN: [AtomicBool; WRITTEN_FLAGS] = [const { AtomicBool::new(false) }; WRITTEN_FLAGS];
+const WRITTEN_FLAGS: usize = 4096;
+
+/// Which group `key` is in.
+pub fn write_group(key: &[u8]) -> usize {
+    xxhash_rust::xxh3::xxh3_64(key) as usize & (WRITTEN_FLAGS - 1)
+}
+
+fn written_flag(key: &[u8]) -> &'static AtomicBool {
+    &WRITTEN[write_group(key)]
+}
+
+/// A write to `key` is about to be made, with the key's order held, or the
+/// command gate alone. Said only when values may be on disk.
+pub fn writes(key: &[u8]) {
+    written_flag(key).store(true, Ordering::Relaxed);
+}
+
+/// Begin to watch `key`, with its order held whole: [`written`] tells of the
+/// writes from here on.
+pub fn watch_writes(key: &[u8]) {
+    written_flag(key).store(false, Ordering::Relaxed);
+}
+
+/// Whether `key` may have been written since [`watch_writes`], with its order held
+/// whole: a write that has begun has ended.
+pub fn written(key: &[u8]) -> bool {
+    written_flag(key).load(Ordering::Relaxed)
 }
 
 /// Mark this thread as ordered without taking any stripe — for a write that
@@ -467,6 +546,60 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Two hash tags have a stripe in common only if they have the lock of
+    /// tags in common: scripts on tags with locks of their own run beside
+    /// each other, however many keys they name.
+    #[cfg(feature = "lua")]
+    #[test]
+    fn tags_with_locks_of_their_own_share_no_stripe() {
+        let mut lock_of = std::collections::HashMap::new();
+        for tag in 0..500 {
+            let name = format!("p{tag}");
+            let lock = crate::tag_locks::stripe_of(name.as_bytes());
+            for key in 0..100 {
+                let key = format!("bull:{{{name}}}:{key}");
+                let stripe = stripe_of(tag % 3, key.as_bytes());
+                assert!(stripe < STRIPES);
+                let first = *lock_of.entry(stripe).or_insert(lock);
+                assert_eq!(first, lock, "{key} shares a stripe with another lock's tag");
+            }
+        }
+    }
+
+    /// The keys BullMQ's scripts name for eight queues, each queue under a
+    /// hash tag of its own: no two queues have a stripe in common, so their
+    /// scripts run beside each other.
+    #[cfg(feature = "lua")]
+    #[test]
+    fn queues_under_different_tags_share_no_stripe() {
+        let mut queue_of = std::collections::HashMap::new();
+        for queue in 0..8 {
+            for part in [
+                "wait",
+                "paused",
+                "meta",
+                "id",
+                "completed",
+                "failed",
+                "delayed",
+                "prioritized",
+                "active",
+                "stalled",
+                "events",
+                "marker",
+                "pc",
+                "limiter",
+                "metrics:completed",
+            ] {
+                let key = format!("bull:{{p{queue}}}:{part}");
+                let first = *queue_of
+                    .entry(stripe_of(0, key.as_bytes()))
+                    .or_insert(queue);
+                assert_eq!(first, queue, "{key} shares a stripe with queue p{first}");
+            }
+        }
     }
 
     #[test]

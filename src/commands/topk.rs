@@ -173,7 +173,7 @@ fn reserve(ctx: &mut Ctx) -> Vec<u8> {
     crate::commands::helpers::lazy_expire_key(ctx.store, *ctx.selected_db, key);
     {
         let shard = store::get_shard(&ctx.store[*ctx.selected_db], key);
-        if read_lock!(shard).get(key).is_some() {
+        if read_lock!(shard).contains_key(key) {
             return resp_error(EXISTS);
         }
     }
@@ -208,7 +208,7 @@ fn reserve(ctx: &mut Ctx) -> Vec<u8> {
     debug_assert!(!crate::sketch::room::asking());
     let shard = store::get_shard(&ctx.store[*ctx.selected_db], key);
     let mut map = write_lock!(shard);
-    if map.get(key).is_some() {
+    if map.contains_key(key) {
         return resp_error(EXISTS);
     }
     map.insert(

@@ -85,6 +85,18 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
     ("BITPOS", false, &[
         Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
     ]),
+    ("BITRANGEINTARRAY", false, &[
+        Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("BLESS|CLEAR", false, &[
+        Spec { flags: "RW", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
+    ]),
+    ("BLESS|GET", false, &[
+        Spec { flags: "RO", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
+    ]),
+    ("BLESS|SET", false, &[
+        Spec { flags: "RW", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
+    ]),
     ("BLMOVE", false, &[
         Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
         Spec { flags: "RW insert", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
@@ -105,6 +117,10 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
     ("BRPOPLPUSH", false, &[
         Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
         Spec { flags: "RW insert", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
+    ]),
+    ("BZMOVE", false, &[
+        Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+        Spec { flags: "RW update", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
     ]),
     ("BZMPOP", false, &[
         Spec { flags: "RW access delete", begin: Begin::Index(2), find: Find::KeyNum(0, 1, 1) },
@@ -467,6 +483,9 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
     ("SADD", false, &[
         Spec { flags: "RW insert", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
     ]),
+    ("SADDEX", false, &[
+        Spec { flags: "RW update", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
     ("SCARD", false, &[
         Spec { flags: "RO", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
     ]),
@@ -494,6 +513,15 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
     ]),
     ("SETRANGE", false, &[
         Spec { flags: "RW update", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("SEXPIRE", false, &[
+        Spec { flags: "RW update", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("SEXPIREAT", false, &[
+        Spec { flags: "RW update", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("SEXPIRETIME", false, &[
+        Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
     ]),
     ("SINTER", false, &[
         Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(-1, 1, 0) },
@@ -527,8 +555,23 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
         Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
         Spec { flags: "RO access", begin: Begin::Unknown, find: Find::Unknown },
     ]),
+    ("SPERSIST", false, &[
+        Spec { flags: "RW update", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("SPEXPIRE", false, &[
+        Spec { flags: "RW update", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("SPEXPIREAT", false, &[
+        Spec { flags: "RW update", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("SPEXPIRETIME", false, &[
+        Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
     ("SPOP", false, &[
         Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("SPTTL", false, &[
+        Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
     ]),
     ("SPUBLISH", false, &[
         Spec { flags: "not_key", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
@@ -547,6 +590,9 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
     ]),
     ("STRLEN", false, &[
         Spec { flags: "RO", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("STTL", false, &[
+        Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
     ]),
     ("SUBSTR", false, &[
         Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
@@ -688,6 +734,14 @@ pub(super) const TABLE: &[(&str, bool, &[Spec])] = &[
     ]),
     ("ZLEXCOUNT", false, &[
         Spec { flags: "RO access", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+    ]),
+    ("ZMOVE", false, &[
+        Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+        Spec { flags: "RW update", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
+    ]),
+    ("ZMOVEMEMBER", false, &[
+        Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::Range(0, 1, 0) },
+        Spec { flags: "RW update", begin: Begin::Index(2), find: Find::Range(0, 1, 0) },
     ]),
     ("ZMPOP", false, &[
         Spec { flags: "RW access delete", begin: Begin::Index(1), find: Find::KeyNum(0, 1, 1) },

@@ -1,5 +1,5 @@
 # The checks KiviDB passes in this harness (valkey-haystack 1.0.0's integration tests), from the
-# compat job against KiviDB 1.2.2: 35, of which Redis 8.10 passes 24 (the store is written for
+# compat job against KiviDB 1.2.2: 35, of which Redis 8.12.2 passes 24 (the store is written for
 # valkey-search). The job fails if KiviDB stops passing one of them, besides comparing with
 # Redis (benchmarks/README.md). Add a check here once KiviDB passes it.
 tests.test_document_store.TestValkeyDocumentStore::test_close_and_reopen

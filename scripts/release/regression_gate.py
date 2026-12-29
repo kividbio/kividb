@@ -11,7 +11,10 @@ every suite in the judged tree's suites/ with a passing run:
   `needs_more_cpus`), and their metrics are "not run": allowed for those
   suites only;
 - for those suites, a `run-all.sh --min-cpus-only` run (FULL=1, full scale,
-  all engines) on a machine with at least N CPUs (Standard_D8s_v5 for 8).
+  all engines) on a machine with at least N CPUs (Standard_D8s_v5 for 8), or
+  `--only` runs of them there: a run with `--only` counts when every suite it
+  ran declares min_cpus and ran on a machine that big, and then for those
+  suites alone. Any other run with `--only` is a partial run and is refused.
 
 Every counted run is judged again from its raw.tar.gz against the judged
 tree's baseline.json with its compare.py (the committed summary.json is not
@@ -28,6 +31,17 @@ fails the gate outright, unless every gate it emits is session-relative
 A run covers such a suite only if it passed at least one of its vs_v1_2_2 /
 vs_redis gates and skipped none (all-info rows judge nothing); one that no
 run judged is refused like an unrecorded suite.
+
+A row that failed against its recorded value counts as passed only if the run
+cleared it beside the previous release (run-all.sh --previous): that second
+judgement is made here again too, from raw/paired.jsonl, by the tree's
+compare.py (apply_paired()). A run must hold it for the configurations that
+always run this way (compare.PAIR_ALWAYS), and the previous release must be
+the newest stable one before the version judged, by tag and by commit.
+
+    regression_gate.py --previous-of X.Y.Z < <tags, one a line>
+
+prints that release's tag (the regression-suite workflow asks).
 """
 import json
 import os
@@ -95,7 +109,7 @@ def session_unjudged(rows, exempt):
             if (g.get("gate") or {}).get("kind") in VS_GATES:
                 if g.get("status") == "skip":
                     skipped.add(s)
-                elif g.get("status") == "pass":
+                elif g.get("status") in ("pass", "cleared"):
                     passed.add(s)
     out = {}
     for s in sorted(seen):
@@ -132,7 +146,41 @@ def unrecorded(suites, baseline, session=()):
     return sorted(s for s in suites if s not in have and s not in session)
 
 
-def rejudge(compare, env, results, baseline):
+def previous_release(version, tags):
+    """The newest vX.Y.Z of `tags` before `version` ("1.4.1", "v1.4.1-rc2":
+    the numbers alone count), or None. Release candidates are not releases."""
+    def numbers(v):
+        m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(-.+)?", v.strip())
+        return (tuple(int(x) for x in m.group(1, 2, 3)), bool(m.group(4))) if m else (None, True)
+    now = numbers(version)[0]
+    if now is None:
+        return None
+    older = [(n, t.strip()) for t in tags for n, rc in [numbers(t)]
+             if n is not None and not rc and t.strip().startswith("v") and n < now]
+    return max(older)[1] if older else None
+
+
+def pair_reasons(env, rows, always, previous):
+    """Why the run's second judgement does not count. always: the
+    configurations that have to have one (compare.PAIR_ALWAYS); previous: the
+    (tag, commit) it must have been made beside."""
+    info = env.get("paired")
+    if not info:
+        lack = sorted({"%s/%s" % (r["suite"], r["config"]) for r in rows} & set(always))
+        return ["not run beside the previous release (run-all.sh --previous), which these always are: %s"
+                % ", ".join(lack)] if lack else []
+    tag, commit = previous
+    if not tag:
+        return ["no stable release before this one is among the repository's tags (git fetch --tags)"]
+    if info.get("previous_tag") != tag:
+        return ["judged again beside %s, but the release before this one is %s" % (info.get("previous_tag"), tag)]
+    if not commit or info.get("previous_commit") != commit:
+        return ["judged again beside a %s of commit %s, but the tag is commit %s" % (
+            tag, str(info.get("previous_commit"))[:12], str(commit)[:12])]
+    return []
+
+
+def rejudge(compare, env, results, baseline, paired=None):
     """The run judged again from its own raw files (env.json, results.jsonl)
     against the judged tree's baseline.json, with the judged tree's
     compare.py: what the committed summary.json says is not trusted (it may
@@ -149,12 +197,14 @@ def rejudge(compare, env, results, baseline):
         if saved is not None:
             os.environ["REGRESS_ALLOW_RUSTC"] = saved
     problems = problems + hf.get("problems", [])
+    if not smoke and hasattr(compare, "apply_paired"):
+        problems += compare.apply_paired(rows, paired or {}, env_strict)
     failed = [r["key"] for r in rows if r["status"] == "FAIL"]
     verdict = "INVALID" if problems else "SMOKE" if smoke else "REGRESSED" if failed else "ok"
     return {"verdict": verdict, "rows": rows, "not_run": not_run, "problems": problems, "failed": failed}
 
 
-def judge(env, summ, suites, code_reasons=lambda env: [], baseline=None):
+def judge(env, summ, suites, code_reasons=lambda env: [], baseline=None, pairs=lambda env, rows: []):
     """(reasons this run does not count, the suites it covers if it counts).
 
     summ: the run as judged (by rejudge(): the committed summary.json is not
@@ -186,23 +236,28 @@ def judge(env, summ, suites, code_reasons=lambda env: [], baseline=None):
     # cannot show it was a full run.
     missing = [k for k in ("scale", "only", "engines_selected", "full") if k not in env]
     min_only = bool(env.get("min_cpus_only"))
+    ran = set((env.get("suite_seconds") or {}).keys())
+    declared = dict(env.get("suite_min_cpus") or {})
+    nproc = int(env.get("nproc") or 0)
+    # A run with --only that ran nothing but suites declaring min_cpus, on a
+    # machine big enough for each, is a piece of the --min-cpus-only run and
+    # counts for the suites it ran. Every other condition applies to it.
+    only_min = bool(env.get("only")) and bool(ran) and all(
+        s in declared and int(declared[s]) <= nproc for s in ran)
     if missing:
         why.append("env.json lacks %s (run it again with the current run-all.sh)" % ", ".join(missing))
     else:
         if str(env["scale"]) not in ("1", "1.0"):
             why.append("SCALE=%s: a smoke run" % env["scale"])
-        if env["only"]:
+        if env["only"] and not only_min:
             why.append("--only %s: a partial run" % env["only"])
         if not {"v1_2_2", "candidate", "redis"} <= set(env["engines_selected"]):
             why.append("not all three engines ran (%s)" % ",".join(env["engines_selected"]))
         if str(env["full"]) not in ("1", "true"):
             why.append("FULL=%s: the long configurations were not run" % env["full"])
-    ran = set((env.get("suite_seconds") or {}).keys())
     needs_more = env.get("needs_more_cpus") or {}
-    declared = dict(env.get("suite_min_cpus") or {})
-    nproc = int(env.get("nproc") or 0)
     not_run = summ.get("not_run") or []
-    if min_only:
+    if min_only or only_min:
         # Only the suites that declare min_cpus, each on a machine that big.
         covers = {s for s in ran if s in declared and int(declared[s]) <= nproc}
     else:
@@ -230,6 +285,7 @@ def judge(env, summ, suites, code_reasons=lambda env: [], baseline=None):
         if wrong:
             why.append("run on %s, but recorded on another machine size: %s" % (
                 env.get("vm"), ", ".join("%s (%s)" % kv for kv in sorted(wrong.items()))))
+    why += pairs(env, summ.get("rows") or [])
     why += code_reasons(env)
     return why, (set() if why else covers & set(suites))
 
@@ -256,6 +312,11 @@ def needs(judged_envs):
 def main(argv):
     tag, ref, repo, only_runs = None, None, ".", None
     args = list(argv)
+    if args[:1] == ["--previous-of"] and len(args) == 2:
+        before = previous_release(args[1], sys.stdin.read().split())
+        if before:
+            say(before)
+        return 0 if before else 1
     while args:
         a = args.pop(0)
         if a == "--ref" and args:
@@ -398,22 +459,33 @@ def main(argv):
         with tarfile.open(path) as t:
             env = json.load(t.extractfile("raw/env.json"))
             lines = t.extractfile("raw/results.jsonl").read().decode()
+            pairs = t.extractfile("raw/paired.jsonl").read().decode() if "raw/paired.jsonl" in t.getnames() else None
         rpath = os.path.join(tmp, run + ".results.jsonl")
         with open(rpath, "w") as f:
             f.write(lines)
-        return env, compare.load_results(rpath)
+        paired = None
+        if pairs is not None and hasattr(compare, "load_paired"):
+            ppath = os.path.join(tmp, run + ".paired.jsonl")
+            with open(ppath, "w") as f:
+                f.write(pairs)
+            paired = compare.load_paired(ppath)
+        return env, compare.load_results(rpath), paired
 
+    before = previous_release("%s.%s.%s" % m.group(1, 2, 3), git("tag", "-l", "v*").stdout.split())
+    previous = (before, git("rev-parse", "--verify", "--quiet", before + "^{commit}", check=False).stdout.strip()
+                if before else None)
     judged, envs, run_rows = {}, [], {}
     for run in runs:
         try:
-            env, results = raw_files(run)
+            env, results, paired = raw_files(run)
         except (ValueError, KeyError, OSError, tarfile.TarError) as e:
             judged[run] = (["cannot be judged again from its raw.tar.gz (%s)" % e], set())
             continue
         envs.append(env)
-        summ = rejudge(compare, env, results, baseline)
+        summ = rejudge(compare, env, results, baseline, paired)
         run_rows[run] = summ.get("rows") or []
-        judged[run] = judge(env, summ, suites, code_reasons, baseline)
+        judged[run] = judge(env, summ, suites, code_reasons, baseline, lambda env, rows: pair_reasons(
+            env, rows, getattr(compare, "PAIR_ALWAYS", {}), previous))
     exempt, unjudged = session_exempt(run_rows)
     # A run covers a session-only suite only if it judged a gate of it.
     for run, u in unjudged.items():

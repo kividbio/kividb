@@ -22,7 +22,7 @@
 // is never sent one.
 
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 const NONCE: &str = "BUSNONCE";
 const AUTH: &str = "BUSAUTH";
@@ -116,7 +116,7 @@ pub async fn challenge(
     secret: &[u8],
 ) -> Result<Vec<u8>, String> {
     let nonce = hex(&rand::random::<[u8; 16]>());
-    sock.write_all(&frame(NONCE, &nonce))
+    crate::server::write_whole(sock, &frame(NONCE, &nonce))
         .await
         .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
@@ -137,7 +137,7 @@ pub async fn answer(
     let (nonce, _) = read_frame(sock, &mut buf, NONCE, within)
         .await
         .map_err(|e| format!("{e} (is cluster-bus-secret set on that node?)"))?;
-    sock.write_all(&frame(AUTH, &proof(secret, &nonce)))
+    crate::server::write_whole(sock, &frame(AUTH, &proof(secret, &nonce)))
         .await
         .map_err(|e| e.to_string())
 }
@@ -145,6 +145,7 @@ pub async fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
 
     /// RFC 4231, test case 2.

@@ -1,11 +1,11 @@
 # RedisVL
 
 RedisVL's `SearchIndex`, `HybridQuery`, `SemanticCache`, and `SemanticRouter` work on KiviDB. Point
-`redis_url` at KiviDB (port `6380` by default). `HybridQuery` needs a build with the fix for #767 (the
-next release after 1.2.2): 1.2.2 and earlier refuse the `SCORER` it sends. The default image is enough.
+`redis_url` at KiviDB (port `6380` by default). `HybridQuery` needs 1.3.0 or later (#767): 1.2.2 and
+earlier refuse the `SCORER` it sends. The default image is enough.
 This path runs no Lua.
 
-**Checked:** 67 of 67 checks pass on KiviDB built from `master` with #767, and on Redis 8.10.3, with
+**Checked:** 67 of 67 checks pass on KiviDB built from `master` with #767 (in 1.3.0), and on Redis 8.10.3, with
 `redisvl` `0.32.0` and `redis-py` `8.1.0`. KiviDB 1.2.2 passed 59: the eight `HybridQuery` checks
 failed. See the [report](../../benchmarks/redisvl-compat/REPORT.md) for each check and the versions.
 
@@ -112,8 +112,8 @@ FT.HYBRID reprohybrid SEARCH (~@content:(rust | compiler)) SCORER BM25STD
   LOAD 1 @content LIMIT 0 1 PARAMS 2 vector <float32 blob>
 ```
 
-The fix for #767 takes `SCORER` and the vector side's `FILTER`, and replies as Redis 8.10 does. On a
-build with it, LINEAR and RRF, with and without a tag filter, on a hash index and on a JSON index, give
+From 1.3.0 (#767), `FT.HYBRID` takes `SCORER` and the vector side's `FILTER`, and replies as Redis 8.10
+does. On it, LINEAR and RRF, with and without a tag filter, on a hash index and on a JSON index, give
 the documents Redis gives. `AggregateHybridQuery` is a different call (`FT.AGGREGATE`) and passed on
 1.2.2 too.
 

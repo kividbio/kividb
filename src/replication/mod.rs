@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 pub mod digest;
 pub(crate) mod keydb;
+pub(crate) mod redis_internal;
 pub mod replica_client; // Step 4 lives here
 pub mod script_feed;
 pub mod stale;
@@ -130,6 +131,10 @@ pub struct ReplState {
     /// What this node's hub last reported as held for its replicas and not
     /// counted against `maxmemory` (`memory_use::set_replica_queued`).
     pub replica_queued_memory: AtomicU64,
+    /// The queues of the replicas the hub has, and of those it has let go
+    /// of while they still hold anything: what
+    /// [`ReplState::publish_replica_queued`] reads. Kept by the hub.
+    replica_queues: parking_lot::Mutex<Vec<Arc<ReplicaQueue>>>,
     /// Monotonic replication epoch. Bumped every time this node's replication
     /// *intent* changes — a new `REPLICAOF <host> <port>` (via
     /// [`Self::begin_replication_epoch`], called by `start_replica` itself) or a
@@ -149,7 +154,10 @@ pub struct ReplState {
     /// waits for it to finish, rather than racing it; and a session that was
     /// superseded before it got here leaves the dataset alone. Without it a
     /// node promoted while a payload was still arriving threw its own data
-    /// away and loaded the old master's.
+    /// away and loaded the old master's. One epoch change is made without
+    /// it: a promotion inside a write that finds it held
+    /// (`ReplState::defer_promotion`) stops the session at its next look,
+    /// and its thread changes the epoch again with it held.
     pub dataset_commit: parking_lot::Mutex<()>,
     /// Live replication target — `Some((host, port))` while this node is following
     /// a master, `None` once promoted. Authoritative for `INFO replication`'s
@@ -212,6 +220,8 @@ pub struct ReplState {
     /// promoted, and `replica_announced`).
     pub replica_priority: AtomicU32,
     pub replica_announced: AtomicBool,
+    /// `replica-announce-ip`, sent to the master with `REPLCONF ip-address`.
+    replica_announce_ip: RwLock<String>,
     /// Set by a shutdown once no command runs: nothing more goes into the
     /// write stream, not even the replica `PING` or a key that expires. See
     /// [`end_stream_for_shutdown`].
@@ -284,9 +294,16 @@ pub struct ReplState {
     /// Mirror of `resync_point.is_some()`, for the write path: a write made
     /// here by a client takes the dataset off the stream it was following.
     pub has_resync_point: AtomicBool,
+    /// Replica side: how far this node's AOF is known to hold the stream it
+    /// follows, while its acknowledgements wait for the AOF; `None` when not
+    /// known. Kept by a session for the next, which carries it over if it
+    /// continues this one on the same stream (a partial resync), and taken
+    /// away by any session. In memory only: a process starts without it.
+    pub aof_holds: parking_lot::Mutex<Option<AofHolds>>,
     /// Replica side: held while a batch of the master's commands is applied
     /// and the resync point moved past them, and by a save that records the
-    /// point beside the dataset. Holding it means: the dataset is exactly the
+    /// point beside the dataset, while it captures both and not while it
+    /// writes them. Holding it means: the dataset is exactly the
     /// stream up to `resync_point`, no more and no less.
     pub apply_lock: parking_lot::Mutex<()>,
     /// Replica side: drop the local dataset before loading a full sync,
@@ -312,9 +329,128 @@ pub struct ReplState {
     /// Master side: by replica link, the node id it gave with
     /// `REPLCONF node-id` (cluster replicas of this release and later).
     replica_node_ids: parking_lot::Mutex<std::collections::HashMap<u64, String>>,
+    /// Master side: by replica link, the run id of the replica it came from
+    /// (`REPLCONF run-id`, replicas of this release and later) and the port
+    /// it announced. Two links with the same are the same replica: the one
+    /// that started later takes the other's place (`supersede_links`).
+    replica_run_ids: parking_lot::Mutex<std::collections::HashMap<u64, String>>,
     /// What the replication client needs to ask of the cluster layer; see
     /// [`ClusterLink`]. Not set outside cluster mode.
     cluster_link: std::sync::OnceLock<ClusterLink>,
+    /// Links the compactions the dataset holds as 1.1 kept them, if it holds
+    /// any, as the node becomes a master; see [`CompactionLinker`].
+    compaction_linker: std::sync::OnceLock<CompactionLinker>,
+    /// A promotion made inside a write of the promoting thread (a `MULTI`
+    /// with `REPLICAOF NO ONE` in it) whose compaction links are still to
+    /// be made: until they are, the node keeps refusing writes as a replica,
+    /// and a thread of its own makes them with writes held
+    /// ([`ReplState::link_on_own_thread`]). Changed under `promotion`.
+    promotion_pending: AtomicBool,
+    /// Counts the promotions: which one `promotion_pending` is for, so that
+    /// the thread of one ends that promotion and no later one. Changed under
+    /// `promotion`.
+    promotion_seq: AtomicU64,
+    /// While a promotion waits for its thread (`promotion_deferred`): the
+    /// master this node followed and the role it had before it. `CONFIG
+    /// REWRITE` names that master in `replicaof` meanwhile, and a promotion
+    /// that is not completed puts them back. Changed under `promotion`.
+    deferred_from: parking_lot::Mutex<(Option<(String, u16)>, String)>,
+    /// A `CONFIG REWRITE` made while a promotion waits for its thread, as it
+    /// is to be made once the promotion completes: without `replicaof`
+    /// ([`ReplState::rewrite_once_promoted`]).
+    rewrite_once_promoted: parking_lot::Mutex<Option<RewriteOnce>>,
+    /// The live dataset was dropped for a full sync and the master's is not
+    /// in its place yet (`repl-diskless-load` dropping first): set as it is
+    /// dropped, cleared once the master's is loaded. A promotion left to its
+    /// thread is not completed on such a dataset.
+    pub dataset_replacing: AtomicBool,
+    /// Linking threads ([`ReplState::link_on_own_thread`]) that stopped
+    /// before they were done, in a row: while not 0, the hub's clock starts
+    /// another now and then ([`ReplState::retry_compaction_links`]). Back to
+    /// 0 there once the links are made.
+    links_stops: AtomicU32,
+    /// Linking threads ([`ReplState::link_on_own_thread`]) started and not
+    /// ended: the hub's clock starts none while one runs. A count, as a
+    /// promotion's thread and a first write's can run at once.
+    linkers_running: AtomicU32,
+    /// Taken to change `promotion_pending`, and by that thread while it
+    /// looks at it and ends the promotion. After the write gate, if both.
+    promotion: parking_lot::Mutex<()>,
+    /// The number (`promotion_seq`) of a promotion asked for inside a write
+    /// of the promoting thread while `dataset_commit` or the applier's lock
+    /// was held, which a thread of its own completes once they are let go
+    /// of ([`ReplState::defer_promotion`]); 0 for none. Changed under
+    /// `promotion`.
+    promotion_deferred: AtomicU64,
+    /// This state, for the thread that completes a deferred promotion. Set
+    /// by the hub as it starts ([`start_hub`]).
+    this: std::sync::OnceLock<std::sync::Weak<ReplState>>,
+}
+
+/// How long a role change made inside a write of its own thread (`EXEC`)
+/// waits for `dataset_commit` or the applier's lock. Their holders may be
+/// waiting for that write to end: a full sync putting a dataset in place,
+/// and a save, cut through the write gate with them held.
+const LOCK_WAIT_IN_WRITE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The locks a promotion takes, held: `dataset_commit`, and on a replica
+/// the applier's lock (see [`ReplState::promotion_locks_in_write`]).
+pub struct PromotionLocks<'a> {
+    commit: parking_lot::MutexGuard<'a, ()>,
+    applying: Option<parking_lot::MutexGuard<'a, ()>>,
+}
+
+impl<'a> PromotionLocks<'a> {
+    /// `dataset_commit`, held.
+    pub fn commit(&self) -> &parking_lot::MutexGuard<'a, ()> {
+        &self.commit
+    }
+}
+
+/// The refusal of `CLUSTER FAILOVER TAKEOVER` inside a write while a full
+/// sync or a save holds the locks a promotion takes.
+pub const SYNC_OR_SAVE_IN_PROGRESS: &str =
+    "a full sync or a save is in progress; send the command again outside MULTI or later";
+
+/// The refusal of a role change inside a write while a full sync is putting
+/// a dataset in place (see [`ReplState::dataset_commit_for_command`]).
+pub const FULL_SYNC_IN_PLACE: &str =
+    "a full sync is putting a dataset in place; send the command again outside MULTI or later";
+
+/// What links the time series compactions the node holds as 1.1 kept them
+/// (`snapshot::link_compactions`): the store and stream the node writes to,
+/// and the node's own state, for a thread that links. Installed at startup.
+pub struct CompactionLinker {
+    store: crate::store::Store,
+    hub_tx: HubTx,
+    state: std::sync::Weak<ReplState>,
+}
+
+impl CompactionLinker {
+    pub fn new(store: crate::store::Store, hub_tx: HubTx, state: &Arc<ReplState>) -> Self {
+        CompactionLinker {
+            store,
+            hub_tx,
+            state: Arc::downgrade(state),
+        }
+    }
+
+    /// Link, with writes held by the caller, `candidates` read before
+    /// (`snapshot::compaction_candidates`).
+    fn link(&self, state: &ReplState, candidates: Vec<(usize, String, String)>) -> usize {
+        crate::snapshot::link_compactions(&self.store, state, &self.hub_tx, candidates)
+    }
+
+    /// The compaction rules to link, read without holding writes.
+    fn candidates(&self) -> Vec<(usize, String, String)> {
+        crate::snapshot::compaction_candidates(&self.store)
+    }
+}
+
+impl std::fmt::Debug for CompactionLinker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompactionLinker")
+    }
 }
 
 /// The replication client's view of the cluster, installed by
@@ -499,7 +635,10 @@ pub struct ReplicaProgress {
     pub base: u64,
     /// Stream bytes queued for this replica since it registered.
     pub sent: AtomicU64,
-    /// Its latest `REPLCONF ACK` value (absolute: `base` + bytes it received).
+    /// Its latest `REPLCONF ACK` value (absolute: `base` + bytes it received);
+    /// 0 until the replica's first. Not `base`: a replica whose
+    /// acknowledgements wait for its AOF may not hold `base` there yet, and
+    /// only its own acknowledgement says so (see [`Self::reached`]).
     pub acked: AtomicU64,
     /// Unix ms of the latest ACK; registration time until the first arrives.
     pub last_ack_ms: AtomicU64,
@@ -510,6 +649,10 @@ pub struct ReplicaProgress {
     /// with the hub (`HubMsg::RegisterChannel::pending_bytes`). Set once the
     /// hub feeds it.
     queue: std::sync::OnceLock<Arc<ReplicaQueue>>,
+    /// While its full-sync payload is ready and not yet all written: when
+    /// the replica last took part of it ([`mono_ms`]); 0 otherwise. See
+    /// [`ReplState::replica_timed_out`].
+    sync_progress_ms: AtomicU64,
 }
 
 impl ReplicaProgress {
@@ -517,10 +660,32 @@ impl ReplicaProgress {
         Self {
             base,
             sent: AtomicU64::new(0),
-            acked: AtomicU64::new(base),
+            acked: AtomicU64::new(0),
             last_ack_ms: AtomicU64::new(unix_ms()),
             state: AtomicU8::new(ReplicaState::WaitBgsave as u8),
             queue: std::sync::OnceLock::new(),
+            sync_progress_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Its full-sync payload is ready to be written, or the replica has
+    /// just taken part of it: `repl-timeout` counts from now.
+    pub fn note_sync_progress(&self) {
+        self.sync_progress_ms.store(mono_ms(), Ordering::Relaxed);
+    }
+
+    /// Its full-sync payload is all written (or given up): `repl-timeout`
+    /// applies again only once it is online.
+    pub fn note_sync_written(&self) {
+        self.sync_progress_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether its full-sync payload is being written and the replica has
+    /// taken none of it for longer than `timeout_ms`.
+    fn sync_stalled(&self, timeout_ms: u64) -> bool {
+        match self.sync_progress_ms.load(Ordering::Relaxed) {
+            0 => false,
+            at => mono_ms().saturating_sub(at) > timeout_ms,
         }
     }
 
@@ -547,6 +712,18 @@ impl ReplicaProgress {
         self.acked.load(Ordering::Relaxed).saturating_sub(self.base)
     }
 
+    /// Whether the replica has itself acknowledged the stream up to the end
+    /// of the first `sent` bytes queued for it: offset `base + sent`, in the
+    /// offsets its acknowledgements carry. A partial resync registers it at
+    /// the offset it continues from, a full sync at the offset the sync
+    /// announced; either way it counts only from an acknowledgement of its
+    /// own at or past that offset. A replica that acknowledges what it has
+    /// applied does so at once; one whose acknowledgements wait for its AOF
+    /// does so once its AOF holds it.
+    pub fn reached(&self, sent: u64) -> bool {
+        self.acked.load(Ordering::Relaxed) >= self.base.saturating_add(sent)
+    }
+
     /// Bytes sent but not yet acknowledged.
     pub fn behind_bytes(&self) -> u64 {
         self.sent
@@ -568,7 +745,72 @@ pub fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The most of a full sync's payload one write offers a replica's socket:
+/// the replica is timed out on its taking part of the payload, not all of it
+/// (`ReplState::replica_timed_out`).
+pub const SYNC_WRITE_MAX: usize = 4 * 1024 * 1024;
+
+/// Milliseconds on a clock that does not go backwards, from 1 at the first
+/// call: never 0, which [`ReplicaProgress::sync_progress_ms`] keeps for "no
+/// payload being written".
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
+}
+
+/// A config file rewrite left for a promotion's thread
+/// (`ReplState::rewrite_once_promoted`).
+pub struct RewriteOnce(Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for RewriteOnce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RewriteOnce")
+    }
+}
+
 impl ReplState {
+    /// Say what is queued for the replicas and not yet written to their
+    /// sockets, which is not counted against `maxmemory`
+    /// (`memory_use::set_replica_queued`): the longest of their queues
+    /// ([`ReplicaQueue::memory`]), each replica being queued the same
+    /// payloads. Said by whatever changes a queue, as soon as it has: the
+    /// hub once it has queued a payload, a forwarder once it has written a
+    /// batch ([`QueueRx::written`]).
+    pub fn publish_replica_queued(&self) {
+        let queues = self.replica_queues.lock();
+        self.publish_queued(&queues);
+    }
+
+    /// [`Self::publish_replica_queued`], the hub's queues being `queues`:
+    /// kept as the list the forwarders read.
+    fn publish_hub_queues<'a>(&self, queues: impl Iterator<Item = &'a Arc<ReplicaQueue>> + Clone) {
+        let mut listed = self.replica_queues.lock();
+        let same = listed.len() == queues.clone().count()
+            && listed
+                .iter()
+                .zip(queues.clone())
+                .all(|(listed, queue)| Arc::ptr_eq(listed, queue));
+        if !same {
+            listed.clear();
+            listed.extend(queues.cloned());
+        }
+        self.publish_queued(&listed);
+    }
+
+    /// Under the lock of the list, so that the last figure said is the
+    /// last read.
+    fn publish_queued(&self, queues: &[Arc<ReplicaQueue>]) {
+        let queued = queues.iter().map(|queue| queue.memory()).max().unwrap_or(0);
+        crate::memory_use::set_replica_queued(queued as usize);
+        if self.replica_queued_memory.load(Ordering::Relaxed) != queued {
+            self.replica_queued_memory.store(queued, Ordering::Relaxed);
+        }
+    }
+
     pub fn new_master() -> Self {
         Self {
             role: RwLock::new("master".into()),
@@ -597,6 +839,7 @@ impl ReplState {
             stream_taps: std::sync::atomic::AtomicUsize::new(0),
             taps: RwLock::new(Vec::new()),
             replica_queued_memory: AtomicU64::new(0),
+            replica_queues: parking_lot::Mutex::new(Vec::new()),
             repl_generation: AtomicU64::new(0),
             dataset_commit: parking_lot::Mutex::new(()),
             master_addr: RwLock::new(None),
@@ -615,6 +858,7 @@ impl ReplState {
             shutdown_timeout_secs: AtomicU64::new(10),
             replica_priority: AtomicU32::new(100),
             replica_announced: AtomicBool::new(true),
+            replica_announce_ip: RwLock::new(String::new()),
             stream_closed: AtomicBool::new(false),
             hll_write_redis: AtomicBool::new(false),
             min_replicas_to_write: AtomicU32::new(0),
@@ -642,6 +886,7 @@ impl ReplState {
             sync_partial_err: AtomicU64::new(0),
             resync_point: parking_lot::Mutex::new(None),
             has_resync_point: AtomicBool::new(false),
+            aof_holds: parking_lot::Mutex::new(None),
             apply_lock: parking_lot::Mutex::new(()),
             flush_before_load: AtomicBool::new(true),
             repl_id2: RwLock::new(None),
@@ -649,7 +894,208 @@ impl ReplState {
             stream_origin: RwLock::new(None),
             my_node_id: RwLock::new(None),
             replica_node_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            replica_run_ids: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cluster_link: std::sync::OnceLock::new(),
+            compaction_linker: std::sync::OnceLock::new(),
+            promotion_pending: AtomicBool::new(false),
+            promotion_seq: AtomicU64::new(0),
+            deferred_from: parking_lot::Mutex::new((None, String::new())),
+            rewrite_once_promoted: parking_lot::Mutex::new(None),
+            dataset_replacing: AtomicBool::new(false),
+            links_stops: AtomicU32::new(0),
+            linkers_running: AtomicU32::new(0),
+            promotion: parking_lot::Mutex::new(()),
+            promotion_deferred: AtomicU64::new(0),
+            this: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Give the node what links its compactions as it is promoted (once).
+    pub fn install_compaction_linker(&self, linker: CompactionLinker) {
+        let _ = self.compaction_linker.set(linker);
+    }
+
+    /// Link the compactions the node holds as 1.1 kept them, if it holds
+    /// any, with writes held: the rules read first, then writes held, then
+    /// each linked. For a master at startup, before it serves a client.
+    pub fn link_compactions_now(&self) {
+        if !crate::snapshot::links_undecided() {
+            return;
+        }
+        let Some(linker) = self.compaction_linker.get() else {
+            return;
+        };
+        let candidates = linker.candidates();
+        let _cut = crate::write_gate::cut();
+        linker.link(self, candidates);
+    }
+
+    /// Link the compactions the node holds as 1.1 kept them on a thread of
+    /// its own, which can hold writes: the caller is inside a write, where
+    /// they cannot be held. `promotion`: to end promotion `seq` left pending
+    /// (`promotion_pending`), first, which it does only if nothing has
+    /// changed the node's role since; otherwise for a master, which the
+    /// node still is then.
+    ///
+    /// However the thread ends, promotion `seq` is ended with it, if still
+    /// pending: when the thread stops before it links (a panic), the node
+    /// takes writes as a master all the same, its links left undecided, and
+    /// says so in the log. The hub's clock then starts another thread to
+    /// make them ([`ReplState::retry_compaction_links`]); a later promotion
+    /// or start as a master makes them too.
+    fn link_on_own_thread(&self, promotion: Option<u64>) {
+        let Some(linker) = self.compaction_linker.get() else {
+            return;
+        };
+        let state = linker.state.clone();
+        /// Counts a linking thread out of `linkers_running` however it
+        /// ends, a panic included.
+        struct Running<'a>(&'a AtomicU32);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.linkers_running.fetch_add(1, Ordering::SeqCst);
+        use crate::cpus::BuilderExt as _;
+        let spawned = std::thread::Builder::new()
+            .name("ts-links".into())
+            .spawn_released(move || {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                let _running = Running(&state.linkers_running);
+                let linked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    state.link_with_writes_held(promotion)
+                }));
+                // Said once for the stops in a row: the hub's clock tries
+                // again, less often after each (`retry_compaction_links`).
+                let first_stop =
+                    linked.is_err() && state.links_stops.fetch_add(1, Ordering::SeqCst) == 0;
+                let ended_here = promotion.is_some_and(|seq| state.end_pending_promotion(seq));
+                if ended_here {
+                    log_warn!(
+                        "Replication: Promotion ended without the compaction links, which the \
+                         thread making them did not reach; they are made later, with writes held"
+                    );
+                } else if first_stop {
+                    log_warn!(
+                        "Time series: The thread making the compaction links stopped before it \
+                         was done; they are made later, with writes held"
+                    );
+                }
+                crate::aof::failpoint("ts-links-ended");
+            });
+        if let Err(e) = spawned {
+            log_warn!("Time series: the compaction links could not be made: {e}");
+            self.linkers_running.fetch_sub(1, Ordering::SeqCst);
+            self.links_stops.fetch_add(1, Ordering::SeqCst);
+            if let Some(seq) = promotion {
+                self.end_pending_promotion(seq);
+            }
+        }
+    }
+
+    /// The hub's clock, once a second. A linking thread
+    /// ([`ReplState::link_on_own_thread`]) that stopped before it was done
+    /// (`links_stops`) left the links undecided: on a master, another thread
+    /// makes them, started here: at the first tick after the first stop,
+    /// then, while each stops again, 2, 4 and up to 64 ticks after the one
+    /// before (`wait`: the ticks left). Not while a linking thread runs (a
+    /// slow one is waited for, not joined by another), and not on a
+    /// replica, which links them as it is promoted. Nothing to do once they
+    /// are made.
+    fn retry_compaction_links(&self, wait: &mut u32) {
+        let stops = self.links_stops.load(Ordering::SeqCst);
+        if stops == 0 {
+            return;
+        }
+        if !crate::snapshot::links_undecided() {
+            // A stop counted since the load is left for the next tick.
+            let _ = self
+                .links_stops
+                .compare_exchange(stops, 0, Ordering::SeqCst, Ordering::SeqCst);
+            *wait = 0;
+            return;
+        }
+        if *wait > 0 {
+            *wait -= 1;
+            if *wait > 0 {
+                return;
+            }
+        }
+        if self.is_slave() || self.linkers_running.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        *wait = 1 << stops.min(6);
+        if stops == 1 {
+            log_info!("Time series: The compaction links are made again, with writes held");
+        }
+        self.link_on_own_thread(None);
+    }
+
+    /// The work of [`ReplState::link_on_own_thread`]'s thread: the rules
+    /// read, writes held, promotion `promotion` ended if it is still
+    /// pending, and the rules linked.
+    fn link_with_writes_held(&self, promotion: Option<u64>) {
+        let Some(linker) = self.compaction_linker.get() else {
+            return;
+        };
+        // Read while writes go on: as a replica still, if it is promoted,
+        // none of a client's. With the number of the dataset they are of.
+        let dataset = crate::snapshot::dataset_number();
+        let mut candidates = linker.candidates();
+        crate::aof::failpoint("ts-links-gate");
+        let _cut = crate::write_gate::cut();
+        if crate::aof::injected("ts-links-panic")
+            || crate::aof::injected_failure_for_now("ts-links-panic-for-now")
+        {
+            panic!("test fault ts-links-panic");
+        }
+        match promotion {
+            // The dataset changes only on a replica (a full sync), and a
+            // replica promoted again has a later promotion: this one is not
+            // pending then, and the rules read are not linked.
+            Some(seq) => {
+                if !self.end_pending_promotion(seq) {
+                    return;
+                }
+                log_info!("Replication: Promotion ended, compaction links made");
+            }
+            None if self.is_slave() => return,
+            // Another dataset took the place of the one the rules were read
+            // from (the node made a replica, sent a dataset, and promoted
+            // meanwhile): its own rules are read, with writes held.
+            None if crate::snapshot::dataset_number() != dataset => {
+                candidates = linker.candidates();
+            }
+            None => {}
+        }
+        linker.link(self, candidates);
+    }
+
+    /// End promotion `seq`, left pending: from here the node takes writes as
+    /// a master. Whether it did: not once the node was made a replica again
+    /// (`become_slave`), or promoted again since, which its own thread ends.
+    fn end_pending_promotion(&self, seq: u64) -> bool {
+        let _promotion = self.promotion.lock();
+        if self.promotion_seq.load(Ordering::SeqCst) != seq
+            || !self.promotion_pending.swap(false, Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.slave_mode.store(false, Ordering::Release);
+        stale::note_role(false);
+        true
+    }
+
+    /// The node gave up its saved resync point with a write of its own, as a
+    /// master: compaction links it held back for that point are made now,
+    /// after this write, with writes held.
+    #[cold]
+    fn link_after_giving_up_point(&self) {
+        if !self.is_slave() && crate::snapshot::links_undecided() {
+            self.link_on_own_thread(None);
         }
     }
 
@@ -775,6 +1221,58 @@ impl ReplState {
         ids.insert(replica_id, node_id);
     }
 
+    /// Master side: the run id replica link `replica_id` gave
+    /// (`REPLCONF run-id`), with the port it announced: the replica is the
+    /// server of that run id that serves that port (one process can hold
+    /// several servers, in tests). Kept and let go of as the node ids are.
+    pub fn note_replica_run_id(
+        &self,
+        replica_id: u64,
+        run_id: Option<String>,
+        listening_port: Option<u16>,
+    ) {
+        let Some(run_id) = run_id else {
+            return;
+        };
+        let run_id = format!("{run_id}:{}", listening_port.unwrap_or(0));
+        let mut ids = self.replica_run_ids.lock();
+        if ids.len() >= 1024 {
+            let live = self.replica_progress.lock();
+            ids.retain(|id, _| live.contains_key(id));
+        }
+        ids.insert(replica_id, run_id);
+    }
+
+    /// The other links registered from the replica link `replica_id` came
+    /// from (the same run id and port): none for a replica that gave no run
+    /// id.
+    fn other_links_of(&self, replica_id: u64) -> Vec<u64> {
+        let ids = self.replica_run_ids.lock();
+        let Some(run_id) = ids.get(&replica_id) else {
+            return Vec::new();
+        };
+        let live = self.replica_progress.lock();
+        ids.iter()
+            .filter(|(id, other)| **id != replica_id && *other == run_id && live.contains_key(id))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The replica links attached now, for [`links_of_replicas`].
+    pub fn replica_links(&self) -> Vec<LinkSeen> {
+        let ids = self.replica_node_ids.lock();
+        self.replica_peers
+            .lock()
+            .iter()
+            .map(|(id, ip, port)| LinkSeen {
+                id: *id,
+                ip: ip.clone(),
+                port: *port,
+                node_id: ids.get(id).cloned(),
+            })
+            .collect()
+    }
+
     /// On a thread that may block (off the runtime, holding no gate or
     /// lock): wait until each replica in `required` has a link to this
     /// master, online, that has acknowledged everything written before now,
@@ -796,19 +1294,6 @@ impl ReplState {
         deadline: std::time::Instant,
     ) -> Result<(), ReplicaBehind> {
         let pause = || std::thread::sleep(std::time::Duration::from_millis(1));
-        let seen_links = || -> Vec<LinkSeen> {
-            let ids = self.replica_node_ids.lock();
-            self.replica_peers
-                .lock()
-                .iter()
-                .map(|(id, ip, port)| LinkSeen {
-                    id: *id,
-                    ip: ip.clone(),
-                    port: *port,
-                    node_id: ids.get(id).cloned(),
-                })
-                .collect()
-        };
         let attached_from = |links: &[LinkSeen]| {
             links
                 .iter()
@@ -833,7 +1318,7 @@ impl ReplState {
                         return Err(ReplicaBehind {
                             index: 0,
                             linked: None,
-                            attached_from: attached_from(&seen_links()),
+                            attached_from: attached_from(&self.replica_links()),
                         });
                     }
                     pause();
@@ -844,7 +1329,7 @@ impl ReplState {
         let mut targets: std::collections::HashMap<u64, (Arc<ReplicaProgress>, u64)> =
             std::collections::HashMap::new();
         loop {
-            let mut links = seen_links();
+            let mut links = self.replica_links();
             {
                 let live = self.replica_progress.lock();
                 targets.retain(|id, _| live.contains_key(id));
@@ -857,7 +1342,7 @@ impl ReplState {
             links.retain(|l| targets.contains_key(&l.id));
             let caught_up = |id: u64| {
                 targets.get(&id).is_some_and(|(p, target)| {
-                    p.state() == ReplicaState::Online && p.delivered() >= *target
+                    p.state() == ReplicaState::Online && p.reached(*target)
                 })
             };
             let of = links_of_replicas(&wanted, &links);
@@ -874,7 +1359,7 @@ impl ReplState {
                 return Err(ReplicaBehind {
                     index,
                     linked: Some(!of[index].ids.is_empty()),
-                    attached_from: attached_from(&seen_links()),
+                    attached_from: attached_from(&self.replica_links()),
                 });
             }
             pause();
@@ -884,6 +1369,12 @@ impl ReplState {
     /// The node whose stream this replica's dataset is from, if known.
     pub fn stream_origin(&self) -> Option<String> {
         self.stream_origin.read().clone()
+    }
+
+    /// Whether this replica's dataset is a copy of what `node` had at some
+    /// moment: a full sync from it has been loaded, or its stream continued.
+    pub fn holds_dataset_of(&self, node: &str) -> bool {
+        self.resync_point.lock().is_some() && self.stream_origin.read().as_deref() == Some(node)
     }
 
     pub fn set_stream_origin(&self, node: Option<String>) {
@@ -928,6 +1419,7 @@ impl ReplState {
     pub fn note_local_write(&self) {
         if self.has_resync_point.load(Ordering::Relaxed) {
             self.set_resync_point(None);
+            self.link_after_giving_up_point();
         }
     }
 
@@ -938,6 +1430,7 @@ impl ReplState {
     pub fn note_local_write_of(&self, name: &str) {
         if self.has_resync_point.load(Ordering::Relaxed) && !matches!(name, "SELECT" | "SCRIPT") {
             self.set_resync_point(None);
+            self.link_after_giving_up_point();
         }
     }
 
@@ -1059,6 +1552,15 @@ impl ReplState {
         *self.requirepass.write() = password.to_string();
     }
 
+    /// The current `replica-announce-ip` (empty: none).
+    pub fn replica_announce_ip(&self) -> String {
+        self.replica_announce_ip.read().clone()
+    }
+
+    pub fn set_replica_announce_ip(&self, ip: &str) {
+        *self.replica_announce_ip.write() = ip.to_string();
+    }
+
     /// A master-role state carrying the replication settings from `config`.
     pub fn from_config(config: &crate::config::Config) -> Self {
         let state = Self::new_master();
@@ -1093,6 +1595,7 @@ impl ReplState {
         state.set_master_user(&config.masteruser);
         state.set_master_auth(&config.masterauth);
         state.set_requirepass(&config.requirepass);
+        state.set_replica_announce_ip(&config.replica_announce_ip);
         state
             .backlog_size
             .store(config.repl_backlog_size, Ordering::Relaxed);
@@ -1153,16 +1656,19 @@ impl ReplState {
     }
 
     /// Whether replica `replica_id`'s connection is to be closed: it is
-    /// online and has sent no `REPLCONF ACK` for longer than `repl-timeout`
-    /// (`Some(true)`), or the hub has let go of it (`Some(false)`).
+    /// online and has sent no `REPLCONF ACK` for longer than `repl-timeout`,
+    /// or its full-sync payload is being written and it has taken none of it
+    /// for that long (`Some(true)`); or the hub has let go of it
+    /// (`Some(false)`).
     fn replica_is_done(&self, replica_id: u64) -> Option<bool> {
         let timeout_ms = self.repl_timeout().as_millis() as u64;
         match self.replica_progress.lock().get(&replica_id) {
             None => Some(false),
             Some(p)
-                if p.state() == ReplicaState::Online
+                if (p.state() == ReplicaState::Online
                     && unix_ms().saturating_sub(p.last_ack_ms.load(Ordering::Relaxed))
-                        > timeout_ms =>
+                        > timeout_ms)
+                    || p.sync_stalled(timeout_ms) =>
             {
                 Some(true)
             }
@@ -1189,6 +1695,11 @@ impl ReplState {
     /// `connected_slaves`, until the master restarted. Redis drops it after
     /// `repl-timeout`, as this does. Only once online: a replica sends no ACK
     /// while it loads the dataset.
+    ///
+    /// While its full-sync payload is written, the replica is timed out on
+    /// the payload instead: one that takes no part of it for `repl-timeout`
+    /// is let go of, and the payload and its queue with it. One that takes
+    /// it slowly, a little at a time, is not ([`ReplicaProgress::note_sync_progress`]).
     pub async fn replica_timed_out(&self, replica_id: u64) -> bool {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -1314,7 +1825,8 @@ impl ReplState {
     /// `sent` bytes and is in `replica_state`: a partial resync, sent its
     /// backlog and online at once. Both are set before anything can see the
     /// replica, so that a `WAIT` never takes it for one that has been sent
-    /// nothing.
+    /// nothing. It has acknowledged nothing until it says so, not even
+    /// `base` ([`ReplicaProgress::acked`]).
     pub fn register_replica_at(
         &self,
         replica_id: u64,
@@ -1372,7 +1884,7 @@ impl ReplState {
     pub fn count_reached(targets: &[(Arc<ReplicaProgress>, u64)]) -> i64 {
         targets
             .iter()
-            .filter(|(p, target)| p.state() == ReplicaState::Online && p.delivered() >= *target)
+            .filter(|(p, target)| p.state() == ReplicaState::Online && p.reached(*target))
             .count() as i64
     }
 
@@ -1455,17 +1967,73 @@ impl ReplState {
     /// previous task without each call site having to remember to do it.
     #[inline]
     pub fn begin_replication_epoch(&self) -> u64 {
-        let _commit = self.dataset_commit.lock();
+        let commit = self.dataset_commit.lock();
+        self.claim_replication_epoch(&commit)
+    }
+
+    /// [`Self::begin_replication_epoch`] with `dataset_commit` held by the
+    /// caller (`commit`, from [`Self::dataset_commit_for_command`]), who
+    /// lets go of it.
+    pub fn begin_replication_epoch_holding(&self, commit: &parking_lot::MutexGuard<'_, ()>) -> u64 {
+        self.claim_replication_epoch(commit)
+    }
+
+    /// The epoch change itself, `dataset_commit` held. A promotion left to
+    /// a thread of its own (`promotion_deferred`) is superseded by it.
+    fn claim_replication_epoch(&self, _commit: &parking_lot::MutexGuard<'_, ()>) -> u64 {
+        {
+            let _promotion = self.promotion.lock();
+            self.promotion_deferred.store(0, Ordering::SeqCst);
+            self.rewrite_once_promoted.lock().take();
+        }
         self.repl_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// `dataset_commit`, for a role change made by a command: waited for
+    /// outside a write; inside one (`EXEC`), only for
+    /// [`LOCK_WAIT_IN_WRITE`], and `Err` says why not then. Its holder, a
+    /// full sync putting a dataset in place, cuts through the write gate
+    /// before it lets go of it, and that cut waits for this thread's write
+    /// to end.
+    pub fn dataset_commit_for_command(&self) -> Result<parking_lot::MutexGuard<'_, ()>, String> {
+        if !crate::write_gate::held_by_this_thread() {
+            return Ok(self.dataset_commit.lock());
+        }
+        self.dataset_commit
+            .try_lock_for(LOCK_WAIT_IN_WRITE)
+            .ok_or_else(|| FULL_SYNC_IN_PLACE.to_string())
     }
 
     #[inline]
     pub fn become_master(&self) {
+        // An error is logged where it is made.
+        let _ = self.try_become_master();
+    }
+
+    /// [`Self::become_master`] for a command (`REPLICAOF NO ONE`, `CLUSTER
+    /// RESET`): `Err` says why the node is not promoted, with nothing
+    /// changed.
+    pub fn try_become_master(&self) -> Result<(), String> {
+        // Inside a write of this thread (`EXEC`), `dataset_commit` and the
+        // applier's lock are taken only if they are free within a moment:
+        // a full sync putting a dataset in place and a save hold them while
+        // they cut through the write gate, and that cut waits for this
+        // thread's write to end. Otherwise a thread of its own completes
+        // the promotion once they are let go of (`defer_promotion`).
+        if crate::write_gate::held_by_this_thread() {
+            return match self.promotion_locks_in_write() {
+                Some(locks) => {
+                    self.become_master_holding(locks);
+                    Ok(())
+                }
+                None => self.defer_promotion(),
+            };
+        }
         // Promotion supersedes any in-flight replication task, including one
         // blocked mid-stream on a master that no longer exists. Not while a
         // full sync is putting the master's dataset in place: see
         // `dataset_commit`.
-        let _commit = self.dataset_commit.lock();
+        let commit = self.dataset_commit.lock();
         self.repl_generation.fetch_add(1, Ordering::AcqRel);
         // Where this replica stands in the stream it followed, read between
         // two of its applier's batches: that stream goes on as this master's
@@ -1474,13 +2042,276 @@ impl ReplState {
             let _applying = self.apply_lock.lock();
             self.resync_point.lock().clone()
         });
+        self.promote(commit, followed);
+        Ok(())
+    }
+
+    /// `dataset_commit`, and on a replica the applier's lock, for a
+    /// promotion inside a write of this thread: each if free within
+    /// [`LOCK_WAIT_IN_WRITE`], or `None`, neither held. The applier is not
+    /// between them meanwhile: it takes its lock only once it is through
+    /// the command gate, which `EXEC` holds alone.
+    pub fn promotion_locks_in_write(&self) -> Option<PromotionLocks<'_>> {
+        let commit = self.dataset_commit.try_lock_for(LOCK_WAIT_IN_WRITE)?;
+        if !self.slave_mode.load(Ordering::Acquire) {
+            return Some(PromotionLocks {
+                commit,
+                applying: None,
+            });
+        }
+        let applying = self.apply_lock.try_lock_for(LOCK_WAIT_IN_WRITE)?;
+        Some(PromotionLocks {
+            commit,
+            applying: Some(applying),
+        })
+    }
+
+    /// [`Self::become_master`] with its locks already held (`locks`, from
+    /// [`Self::promotion_locks_in_write`]): the promotion is made now.
+    pub fn become_master_holding(&self, locks: PromotionLocks<'_>) {
+        let PromotionLocks { commit, applying } = locks;
+        self.repl_generation.fetch_add(1, Ordering::AcqRel);
+        let followed = applying.map(|_applying| self.resync_point.lock().clone());
+        self.promote(commit, followed);
+    }
+
+    /// Whether a promotion asked for inside a write is waiting for its
+    /// thread ([`Self::defer_promotion`]): the node answers as a master and
+    /// refuses writes until that thread completes it.
+    pub fn promotion_deferred(&self) -> bool {
+        self.promotion_deferred.load(Ordering::SeqCst) != 0
+    }
+
+    /// A promotion asked for inside a write of this thread while a full
+    /// sync or a save holds `dataset_commit` or the applier's lock. The
+    /// node answers as a master from here (`ROLE`, `INFO`, `CONFIG
+    /// REWRITE`), and keeps refusing writes as a replica until a thread of
+    /// its own, which waits for those locks, completes the promotion
+    /// ([`Self::complete_deferred_promotion`]). A later epoch change
+    /// (`REPLICAOF host port`) or `become_slave` supersedes it. `Err` if
+    /// that thread cannot be started, the node left as it was.
+    fn defer_promotion(&self) -> Result<(), String> {
+        let Some(me) = self.this.get().and_then(std::sync::Weak::upgrade) else {
+            // Without a hub (unit tests) there is no thread to hand it to,
+            // nor any full sync or save to wait for.
+            let commit = self.dataset_commit.lock();
+            self.repl_generation.fetch_add(1, Ordering::AcqRel);
+            let followed = self.slave_mode.load(Ordering::Acquire).then(|| {
+                let _applying = self.apply_lock.lock();
+                self.resync_point.lock().clone()
+            });
+            self.promote(commit, followed);
+            return Ok(());
+        };
+        // The role and the number change together, under `promotion`: an
+        // epoch change or `become_slave` from another thread meanwhile
+        // comes wholly before this or wholly after. A promotion already
+        // waiting keeps what the node was before it.
+        let (seq, was, generation) = {
+            let _promotion = self.promotion.lock();
+            let was = if self.promotion_deferred.load(Ordering::SeqCst) != 0 {
+                self.deferred_from.lock().clone()
+            } else {
+                (self.master_addr.read().clone(), self.role.read().clone())
+            };
+            *self.deferred_from.lock() = was.clone();
+            let seq = self.promotion_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.promotion_deferred.store(seq, Ordering::SeqCst);
+            *self.master_addr.write() = None;
+            *self.role.write() = "master".into();
+            (seq, was, self.repl_generation.load(Ordering::Acquire))
+        };
+        log_info!(
+            "Replication: Promotion waits for a full sync or a save in progress; a thread of its \
+             own completes it, and writes are refused until then"
+        );
+        use crate::cpus::BuilderExt as _;
+        let spawned = std::thread::Builder::new()
+            .name("kividb-promote".into())
+            .spawn_released(move || me.complete_deferred_promotion(seq));
+        if let Err(e) = spawned {
+            log_error!("Replication: the promotion could not be completed: {e}");
+            let _promotion = self.promotion.lock();
+            if self
+                .promotion_deferred
+                .compare_exchange(seq, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                *self.master_addr.write() = was.0;
+                *self.role.write() = was.1;
+                self.rewrite_once_promoted.lock().take();
+            }
+            return Err(format!(
+                "the promotion waits for a full sync or a save, and the thread that completes \
+                 it could not be started: {e}"
+            ));
+        }
+        // The replication session stops at its next look at the epoch: the
+        // node reports itself a master, and applies nothing more of the old
+        // master's stream, nor a full sync that has not reached
+        // `dataset_commit` yet. One that holds it finishes, and the thread
+        // completes the promotion after it. Moved here without
+        // `dataset_commit`, which its holder keeps until that cut is done;
+        // the thread moves it again with it held. Only from where it stood
+        // above: if the thread, or an epoch change of another thread, has
+        // moved it since, that already stopped the session.
+        let _ = self.repl_generation.compare_exchange(
+            generation,
+            generation + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        Ok(())
+    }
+
+    /// The thread of [`Self::defer_promotion`]: once `dataset_commit` and
+    /// the applier's lock are let go of, the promotion `seq`, unless an
+    /// epoch change or `become_slave` has superseded it meanwhile.
+    fn complete_deferred_promotion(&self, seq: u64) {
+        let commit = self.dataset_commit.lock();
+        {
+            let _promotion = self.promotion.lock();
+            if self.promotion_deferred.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            // The full sync it waited for dropped the dataset and did not
+            // load the master's in its place: the node holds part of the
+            // master's data, or none. Not made a master on it, whose
+            // replicas would take that dataset: it reports itself what it
+            // is, a replica refusing writes, and a failover picks another.
+            if self.dataset_replacing.load(Ordering::SeqCst) {
+                self.promotion_deferred.store(0, Ordering::SeqCst);
+                self.rewrite_once_promoted.lock().take();
+                let (master, role) = self.deferred_from.lock().clone();
+                log_error!(
+                    "Replication: The promotion asked for in a transaction is not completed: \
+                     the full sync it waited for dropped this node's dataset and did not load \
+                     the master's, so the node holds part of the master's data or none of it. \
+                     It stays a replica{} and refuses writes; point it at a master (REPLICAOF \
+                     host port) to load a whole dataset",
+                    master
+                        .as_ref()
+                        .map(|(host, port)| format!(" of {host}:{port}"))
+                        .unwrap_or_default()
+                );
+                *self.master_addr.write() = master;
+                *self.role.write() = role;
+                return;
+            }
+        }
+        self.repl_generation.fetch_add(1, Ordering::AcqRel);
+        let followed = self.slave_mode.load(Ordering::Acquire).then(|| {
+            let _applying = self.apply_lock.lock();
+            self.resync_point.lock().clone()
+        });
+        self.promote(commit, followed);
+        log_info!("Replication: Promotion completed");
+        // A `CONFIG REWRITE` made meanwhile kept `replicaof`: made again
+        // now, without it.
+        let rewrite = self.rewrite_once_promoted.lock().take();
+        if let Some(RewriteOnce(rewrite)) = rewrite {
+            rewrite();
+        }
+    }
+
+    /// The master `CONFIG REWRITE` names in `replicaof`: the one this node
+    /// follows, or while a promotion waits for its thread, the one it
+    /// followed before it, so that a node restarted before the promotion
+    /// completes starts as the replica it still is.
+    pub fn master_for_config(&self) -> Option<(String, u16)> {
+        let _promotion = self.promotion.lock();
+        if self.promotion_deferred.load(Ordering::SeqCst) != 0 {
+            return self.deferred_from.lock().0.clone();
+        }
+        self.master_addr().filter(|_| self.is_slave())
+    }
+
+    /// `rewrite`, the config file as it is to be once the promotion that
+    /// waits for its thread completes: made by that thread then, or now if
+    /// it has completed already. Dropped if it is superseded or not
+    /// completed.
+    pub fn rewrite_once_promoted(&self, rewrite: Box<dyn FnOnce() + Send>) {
+        {
+            let _promotion = self.promotion.lock();
+            if self.promotion_deferred.load(Ordering::SeqCst) != 0 {
+                *self.rewrite_once_promoted.lock() = Some(RewriteOnce(rewrite));
+                return;
+            }
+        }
+        if !self.is_slave() {
+            rewrite();
+        }
+    }
+
+    /// The promotion, `dataset_commit` held (`_commit`, until it is done)
+    /// and the epoch already moved on: `followed` is where this node stood
+    /// in the stream it followed, if it was a replica.
+    fn promote(
+        &self,
+        _commit: parking_lot::MutexGuard<'_, ()>,
+        followed: Option<Option<ResyncPoint>>,
+    ) {
         // The old master's imports this node knew of are this one's to
         // settle now (#741); and its replicas, the moment one can attach,
         // are to be told of them. At every promotion, with a resync point
         // or not: the markers its hub has kept must be this node's own.
         self.slot_imports_event(SlotImportsEvent::Promoted);
-        self.slave_mode.store(false, Ordering::Release);
-        stale::note_role(false);
+        // With compaction rules kept as 1.1 kept them in its dataset
+        // (`snapshot::links_undecided`), no write of a client comes before
+        // the links. The rules are read first, while it is a replica still
+        // and refuses them; then writes are held from here until it has
+        // linked them, below. Taken with the applier's lock let go: the
+        // applier enters the gate with that lock held.
+        let linker = crate::snapshot::links_undecided()
+            .then(|| self.compaction_linker.get())
+            .flatten();
+        // Inside a write of its own (`EXEC`), writes cannot be held here:
+        // the node stays a replica to writes, and a thread of its own ends
+        // the promotion with writes held, once this write is over.
+        let pending = linker.is_some() && crate::write_gate::held_by_this_thread();
+        let candidates = linker
+            .filter(|_| !pending)
+            .map(CompactionLinker::candidates);
+        let _cut = if candidates.is_some() {
+            crate::write_gate::cut()
+        } else {
+            None
+        };
+        // Its new stream starts where it had read the old one to, and keeps
+        // the old one's id as its second: the old master's other replicas
+        // ask to be continued under that id, from where each of them is,
+        // and get what they missed from the backlog this node kept as a
+        // replica. As Redis's `shiftReplicationId`.
+        //
+        // Set up while the node still refuses writes, before `slave_mode`
+        // changes below: the first write a client makes finds the offset,
+        // the backlog and the hub ready for it. One accepted before them
+        // is in this node's dataset and not in its stream, and a replica
+        // continued later is not sent it, and counts itself in step.
+        if let Some(Some(point)) = &followed {
+            self.repl_offset.store(point.offset, Ordering::Relaxed);
+            *self.repl_id2.write() = Some((point.repl_id.clone(), point.offset + 1));
+            self.backlog_active.store(true, Ordering::Relaxed);
+            // A test lets the hub's timer run here.
+            crate::aof::failpoint("promotion-stream");
+            if let Some(hub) = self.hub.get().and_then(|w| w.upgrade()) {
+                let _ = hub.send(HubMsg::Resume {
+                    offset: point.offset,
+                });
+            }
+        }
+        let seq = {
+            let _promotion = self.promotion.lock();
+            self.promotion_pending.store(pending, Ordering::SeqCst);
+            self.promotion_deferred.store(0, Ordering::SeqCst);
+            if !pending {
+                self.slave_mode.store(false, Ordering::Release);
+                stale::note_role(false);
+            }
+            self.promotion_seq.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        // A test writes to the node here, the moment it takes writes.
+        crate::aof::failpoint("promotion-takes-writes");
         *self.master_addr.write() = None;
         *self.role.write() = "master".into();
         // A master has no upstream link. Leaving these set would have a later
@@ -1498,22 +2329,7 @@ impl ReplState {
         // A master's dataset is its own from here on.
         self.set_resync_point(None);
         self.set_stream_origin(None);
-        // Its new stream starts where it had read the old one to, and keeps
-        // the old one's id as its second: the old master's other replicas
-        // ask to be continued under that id, from where each of them is,
-        // and get what they missed from the backlog this node kept as a
-        // replica. As Redis's `shiftReplicationId`.
         if let Some(Some(point)) = followed {
-            self.repl_offset.store(point.offset, Ordering::Relaxed);
-            *self.repl_id2.write() = Some((point.repl_id.clone(), point.offset + 1));
-            // Recorded from here on, before any client writes: a replica
-            // continued later must find every write since the promotion.
-            self.backlog_active.store(true, Ordering::Relaxed);
-            if let Some(hub) = self.hub.get().and_then(|w| w.upgrade()) {
-                let _ = hub.send(HubMsg::Resume {
-                    offset: point.offset,
-                });
-            }
             log_info!(
                 "Replication: Promoted; the stream {} goes on as {} from offset {} — its replicas \
                  can be continued",
@@ -1521,6 +2337,13 @@ impl ReplState {
                 self.repl_id(),
                 point.offset
             );
+        }
+        // Its links go into its own stream and AOF, after where the old
+        // stream ends, as `TS.CREATERULE`s.
+        if let (Some(linker), Some(candidates)) = (linker, candidates) {
+            linker.link(self, candidates);
+        } else if pending {
+            self.link_on_own_thread(Some(seq));
         }
     }
 
@@ -1560,12 +2383,31 @@ impl ReplState {
         // (`feeds_hub`); a write of this node's own after it clears it
         // (`note_local_write`). The new master continues it only if it read
         // exactly this far: a byte more here, and it sends the dataset.
-        let was_master = !self.slave_mode.load(Ordering::Acquire);
+        //
+        // A promotion left pending (`promotion_pending`) counts as a master
+        // here: its stream is its own from the promotion on, and its thread
+        // may be about to end it. Both read under `promotion`, which that
+        // thread holds as it ends the promotion.
+        let was_master = {
+            let _promotion = self.promotion.lock();
+            !self.slave_mode.load(Ordering::Acquire)
+                || self.promotion_pending.load(Ordering::SeqCst)
+        };
         let _cut = if was_master {
             crate::write_gate::cut()
         } else {
             None
         };
+        // A promotion left pending is not ended: the node is a replica. Its
+        // thread, holding writes after this, finds nothing pending and
+        // neither links nor changes the role; holding them before, it ended
+        // the promotion and linked, and the node is demoted as a master.
+        {
+            let _promotion = self.promotion.lock();
+            self.promotion_pending.store(false, Ordering::SeqCst);
+            self.promotion_deferred.store(0, Ordering::SeqCst);
+            self.rewrite_once_promoted.lock().take();
+        }
         if was_master && self.feeds_hub() {
             let offset = self.repl_offset.load(Ordering::Relaxed);
             if offset > 0 {
@@ -1612,6 +2454,29 @@ impl ReplState {
         *self.startup_digest.lock() = None;
     }
 
+    /// The stream stops here: from now on this master's writes are not sent
+    /// to the hub, and without the AOF not counted either, so that the
+    /// offset stands still while the dataset goes on. No position in the
+    /// stream so far may be continued after that, not even one at the offset
+    /// the next full sync starts from: a new id, no second one, and no
+    /// fingerprint of the dataset at offset 0, as Redis takes a new
+    /// replication id when it frees its backlog. A replica that comes back
+    /// is sent the dataset.
+    ///
+    /// And the offset takes one step, which no byte of a stream stands for:
+    /// a replica that syncs from here on is ahead of every one that was
+    /// away since before, for an election that compares their offsets. The
+    /// backlog, empty now, starts at the offset of the next full sync.
+    ///
+    /// Called inside the write gate, with no replica attached.
+    fn stop_feeding(&self) {
+        self.repl_offset.fetch_add(1, Ordering::Relaxed);
+        *self.repl_id2.write() = None;
+        *self.repl_id.write() = generate_repl_id();
+        *self.startup_digest.lock() = None;
+        self.backlog_active.store(false, Ordering::Release);
+    }
+
     /// This node's replication id, as a master.
     pub fn repl_id(&self) -> String {
         self.repl_id.read().clone()
@@ -1631,6 +2496,23 @@ impl ReplState {
              data will be continued rather than sent it",
             started.elapsed().as_millis()
         );
+    }
+
+    /// Why this node takes no replica now, whoever asks (`PSYNC`, `SYNC`):
+    /// it is a replica itself (#144), or a cluster master that has just
+    /// started and does not know yet whether another node has taken its slots
+    /// over (`ClusterState::checking_its_slots`). Its dataset may be older
+    /// than what the replica holds or can get from the new owner; the replica
+    /// asks again a second later. A master back without its dataset answers in
+    /// its own words ([`Self::psync_offer`]).
+    pub fn takes_no_replica(&self, cluster: &crate::cluster::ClusterState) -> Option<&'static str> {
+        if self.is_slave() {
+            Some(NOT_A_MASTER)
+        } else if cluster.checking_its_slots() && !cluster.lost_dataset() {
+            Some(SLOTS_NOT_CHECKED)
+        } else {
+            None
+        }
     }
 
     /// What to answer a replica's `PSYNC` with, if not the sync itself.
@@ -1777,11 +2659,17 @@ impl ReplState {
         self.resume_as_master(repl_id, offset, hub_tx);
     }
 
-    /// Hot-path: relaxed load only (no [`Self::role`] lock — use [`Self::become_master`] /
+    /// Hot-path: one load (no [`Self::role`] lock — use [`Self::become_master`] /
     /// [`Self::become_slave`] whenever the string changes).
+    ///
+    /// `Acquire`, for the `Release` a promotion stores it with
+    /// ([`Self::promote`]): a write that finds this node a master finds the
+    /// offset, the second replication id and the backlog the promotion set
+    /// before it too, on a CPU that reorders loads (ARM64) as on x86, where
+    /// it is the same instruction as a relaxed load.
     #[inline]
     pub fn is_slave(&self) -> bool {
-        self.slave_mode.load(Ordering::Relaxed)
+        self.slave_mode.load(Ordering::Acquire)
     }
 
     /// A master's stream keeps `VADD` quantization; a replica's only if its master's does.
@@ -2029,34 +2917,48 @@ pub fn save_dataset(
     // No other checkpoint or save from here to the point saved beside the
     // dump below, which must be the point of this dump. Taken before the
     // applier's lock, so the applier does not wait while this waits for
-    // its turn (and nothing that has its turn waits for that lock).
+    // its turn. A shutdown and a save hold their turn while they wait for
+    // that lock; the applier never waits for a turn holding it.
     let turn = crate::aof::checkpoint_turn()?;
-    // The replica's applier is between commands, and stays there until the
-    // save is done: the point read here is the dataset written below.
-    let _applying = repl_state.apply_lock.lock();
-    save_dataset_with(&turn, store, index_store, repl_state, false)
+    save_dataset_with(
+        &turn,
+        store,
+        index_store,
+        repl_state,
+        Some(&repl_state.apply_lock),
+        false,
+    )
 }
 
-/// [`save_dataset`], with the checkpoint turn and the applier's lock held.
+/// [`save_dataset`], with the checkpoint turn held. `applier`: the applier's
+/// lock, to take while the dataset is captured, or `None` when the caller
+/// holds it. The applier is then between commands at the capture, and the
+/// point read there is the point of the dataset captured; it goes on
+/// applying, past that point, while the dataset is written. `clean_shutdown`: the
+/// save is a shutdown's, after which nothing is written.
 fn save_dataset_with(
     turn: &crate::aof::CheckpointTurn,
     store: &crate::store::Store,
     index_store: &crate::vector::IndexStore,
     repl_state: &ReplState,
+    applier: Option<&parking_lot::Mutex<()>>,
     clean_shutdown: bool,
 ) -> std::io::Result<()> {
     // First, so that a save that fails half-way cannot leave an old point
     // beside a new dump.
     let _ = std::fs::remove_file(RESYNC_PATH);
-    let point = repl_state.resync_point.lock().clone();
 
-    // On a master with its stream live, where the stream stands at the
-    // instant the dataset is captured: no write is half-way then.
+    // Both read at the instant the dataset is captured, with writes held: on
+    // a replica, the point of its master's stream its dataset is at; on a
+    // master with its stream live, where that stream stands.
+    let mut point: Option<ResyncPoint> = None;
     let mut master_point: Option<(String, u64)> = None;
     let aof_on = crate::aof::AOF_ENABLED.load(Ordering::Relaxed);
     if aof_on {
-        crate::aof::checkpoint_noting(turn, store, index_store, &mut || {
-            if !repl_state.is_slave() && repl_state.feeds_hub() {
+        crate::aof::checkpoint_noting(turn, store, index_store, applier, &mut || {
+            if repl_state.is_slave() {
+                point = repl_state.resync_point.lock().clone();
+            } else if repl_state.feeds_hub() {
                 master_point = Some((
                     repl_state.repl_id(),
                     repl_state.repl_offset.load(Ordering::Relaxed),
@@ -2074,14 +2976,21 @@ fn save_dataset_with(
         // and a crash, and without an AOF those writes would be lost while
         // `exact_dump` would still be true on restart.
         let frozen = {
-            let _cut = crate::write_gate::cut();
-            if clean_shutdown && !repl_state.is_slave() && repl_state.feeds_hub() {
+            // Before the cut, and only for it: see `checkpoint_noting`.
+            let applying = applier.map(|lock| lock.lock());
+            if applying.is_some() {
+                crate::aof::failpoint("save-applying");
+            }
+            let cut = crate::write_gate::cut();
+            if repl_state.is_slave() {
+                point = repl_state.resync_point.lock().clone();
+            } else if clean_shutdown && repl_state.feeds_hub() {
                 master_point = Some((
                     repl_state.repl_id(),
                     repl_state.repl_offset.load(Ordering::Relaxed),
                 ));
             }
-            crate::snapshot::freeze_dataset_for_disk(store, Some(index_store))
+            crate::snapshot::freeze_disk_at_cut(store, Some(index_store), cut.as_ref())
         }?;
         let tmp = crate::aof::temp_dump_name();
         // With a save number of its own, as a checkpoint's: put in place
@@ -2110,7 +3019,7 @@ fn save_dataset_with(
     }
 
     // Best effort: without the file, the next start does a full resync.
-    let saved = match (point.filter(|_| repl_state.is_slave()), master_point) {
+    let saved = match (point, master_point) {
         (Some(point), _) => Some((
             RESYNC_MAGIC,
             point.repl_id,
@@ -2154,6 +3063,18 @@ fn save_dataset_with(
     crate::stats::RDB_SAVES.fetch_add(1, Ordering::Relaxed);
     crate::stats::record_save();
     Ok(())
+}
+
+/// How far a replica's AOF is known to hold a stream (`ReplState::aof_holds`).
+#[derive(Debug, Clone)]
+pub struct AofHolds {
+    /// The stream's replication id.
+    pub repl_id: String,
+    /// The offset up to which the AOF holds the stream's records.
+    pub offset: u64,
+    /// Whether they were synced to disk (`appendfsync always`), not only
+    /// written to the file.
+    pub synced: bool,
 }
 
 /// The resync point saved beside `dump.kdb`, if it was saved for the dump
@@ -2543,13 +3464,39 @@ impl ReplicaQueue {
 pub struct QueueRx {
     rx: Option<mpsc::UnboundedReceiver<ReplPayload>>,
     queue: Arc<ReplicaQueue>,
+    /// Where what the queues hold is said
+    /// ([`ReplState::publish_replica_queued`]): once a batch is written, and
+    /// once this is dropped ([`Self::publishing_to`]).
+    state: std::sync::Weak<ReplState>,
+    /// The payloads of the batch being copied ([`Self::batch`]), its room
+    /// kept from one batch to the next.
+    payloads: Vec<ReplPayload>,
 }
+
+/// The room [`QueueRx`] keeps for a batch's payloads, at most: a burst of
+/// small payloads does not leave a large list behind.
+const BATCH_PAYLOADS_KEPT: usize = 1024;
 
 impl QueueRx {
     pub fn new(rx: mpsc::UnboundedReceiver<ReplPayload>, queue: Arc<ReplicaQueue>) -> Self {
         Self {
             rx: Some(rx),
             queue,
+            state: std::sync::Weak::new(),
+            payloads: Vec::new(),
+        }
+    }
+
+    /// Say what the queues hold to `state` once a batch is written
+    /// ([`Self::written`]) and once this is dropped.
+    pub fn publishing_to(mut self, state: &Arc<ReplState>) -> Self {
+        self.state = Arc::downgrade(state);
+        self
+    }
+
+    fn publish(&self) {
+        if let Some(state) = self.state.upgrade() {
+            state.publish_replica_queued();
         }
     }
 
@@ -2563,13 +3510,98 @@ impl QueueRx {
             None => Err(mpsc::error::TryRecvError::Disconnected),
         }
     }
+
+    /// The forwarder's next batch for the replica's socket: `first`, and
+    /// the payloads queued behind it up to `max` bytes, copied into one
+    /// buffer of exactly their size. The buffer is part of the queue until
+    /// [`Self::written`], as the payloads were: left out of what
+    /// `maxmemory` is measured against, and held to the replica's limits.
+    /// While it is filled, the payloads and the buffer both exist, and both
+    /// are left out ([`InFlightCopy`]); the payloads are let go of before
+    /// the buffer is counted with the queue alone.
+    pub fn batch(&mut self, first: ReplPayload, max: usize) -> StreamBatch {
+        let mut len = first.len();
+        let mut payloads = std::mem::take(&mut self.payloads);
+        payloads.push(first);
+        let mut closed = false;
+        while len < max {
+            match self.try_recv() {
+                Ok(payload) => {
+                    len += payload.len();
+                    payloads.push(payload);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        let held: u64 = payloads
+            .iter()
+            .map(|payload| ReplicaQueue::held_for(payload.len()))
+            .sum();
+        let copying = InFlightCopy::new(len);
+        let mut buf = Vec::with_capacity(len);
+        for payload in &payloads {
+            buf.extend_from_slice(payload);
+        }
+        payloads.clear();
+        if payloads.capacity() <= BATCH_PAYLOADS_KEPT {
+            self.payloads = payloads;
+        }
+        drop(copying);
+        StreamBatch { buf, held, closed }
+    }
+
+    /// A batch of `len` bytes, whose payloads held `held`
+    /// ([`StreamBatch`]), has been written or given up, and freed: taken off
+    /// the queue, and said at once ([`ReplState::publish_replica_queued`]).
+    pub fn written(&self, len: usize, held: u64) {
+        self.queue.taken(len, held);
+        self.publish();
+    }
+}
+
+/// What [`QueueRx::batch`] copies out of a replica's queue.
+pub struct StreamBatch {
+    /// The payloads' bytes, in order: as much room as that.
+    pub buf: Vec<u8>,
+    /// The memory the payloads took while queued
+    /// ([`ReplicaQueue::held_for`] of each).
+    pub held: u64,
+    /// The hub's end of the queue is gone: nothing more will come.
+    pub closed: bool,
+}
+
+/// A copy of part of the stream on its way to the replicas, made while
+/// another copy of it is left out of what `maxmemory` is measured against:
+/// left out too, from just before it is allocated until it is the only
+/// copy, or is counted out with a replica's queue
+/// (`memory_use::in_flight`). Counted out on the thread that makes it, back
+/// in on the thread that drops it; the sum over the threads is exact.
+pub struct InFlightCopy(usize);
+
+impl InFlightCopy {
+    pub fn new(bytes: usize) -> Self {
+        crate::memory_use::in_flight(crate::memory_use::Queue::Hub, bytes as isize);
+        InFlightCopy(bytes)
+    }
+}
+
+impl Drop for InFlightCopy {
+    fn drop(&mut self) {
+        crate::memory_use::in_flight(crate::memory_use::Queue::Hub, -(self.0 as isize));
+    }
 }
 
 impl Drop for QueueRx {
     fn drop(&mut self) {
-        // The queue's contents first, then the word that they are gone.
+        // The queue's contents first, then the word that they are gone,
+        // said at once.
         drop(self.rx.take());
         self.queue.receiver_dropped();
+        self.publish();
     }
 }
 
@@ -2618,6 +3650,9 @@ pub enum HubMsg {
     /// the registration is handed back and a full sync follows.
     Continue {
         registration: ReplicaRegistration,
+        /// The stream it asked for, looked at again by the hub: the id it
+        /// was allowed by may have been given up while this was queued.
+        repl_id: String,
         offset: u64,
         reply: tokio::sync::oneshot::Sender<Result<(), ReplicaRegistration>>,
     },
@@ -2789,6 +3824,11 @@ impl LinksOf {
     }
 }
 
+/// What a cluster master that has just started answers a `PSYNC` with: see
+/// [`ReplState::takes_no_replica`].
+pub const SLOTS_NOT_CHECKED: &str = "LOADING this master has just started, and does not know yet \
+     whether its slots are still its own";
+
 /// What a replica answers a node that asks to replicate from it: KiviDB does
 /// not chain replicas, and one that took the request would send its data
 /// once and nothing after (#144).
@@ -2825,6 +3865,14 @@ impl Backlog {
         self.end - self.buf.len() as u64
     }
 
+    /// What the ring has allocated: its capacity. The ring grows to
+    /// `repl-backlog-size` and no further ([`Backlog::push`]); after the
+    /// setting is lowered it keeps what it had until a push finds it holding
+    /// more than twice the new size ([`Backlog::fit`]).
+    fn allocated(&self) -> usize {
+        self.buf.capacity()
+    }
+
     /// A full sync was cut at `base`. If the backlog already ends there it
     /// carries on; if not — it was inactive, so writes went by unrecorded —
     /// it starts again from `base`.
@@ -2850,12 +3898,39 @@ impl Backlog {
         let capacity = capacity.max(16 * 1024);
         if payload.len() >= capacity {
             self.buf.clear();
+            crate::memory_use::set_backlog_allocated(self.buf.capacity().max(capacity));
             self.buf.extend(&payload[payload.len() - capacity..]);
+            self.fit(capacity);
+            crate::memory_use::set_backlog_allocated(self.buf.capacity());
             return;
         }
         let overflow = (self.buf.len() + payload.len()).saturating_sub(capacity);
         self.buf.drain(..overflow);
+        // Grown by doubling while that stays within `capacity`, and then
+        // to it exactly: a ring left to grow by itself doubles to twice it.
+        let needed = self.buf.len() + payload.len();
+        if needed > self.buf.capacity() {
+            let to = (self.buf.capacity().max(4096) * 2)
+                .max(needed)
+                .min(capacity);
+            // Left out of what `maxmemory` is measured against before it is
+            // allocated, not after: a write on another thread that looks
+            // meanwhile finds the larger ring left out a moment early,
+            // rather than counted, and evicts nothing for it.
+            crate::memory_use::set_backlog_allocated(to.max(self.buf.capacity()));
+            self.buf.reserve_exact(to - self.buf.len());
+        }
         self.buf.extend(payload);
+        self.fit(capacity);
+        crate::memory_use::set_backlog_allocated(self.buf.capacity());
+    }
+
+    /// After `repl-backlog-size` was lowered: shrink to it, on the next push,
+    /// once the ring holds more than twice it.
+    fn fit(&mut self, capacity: usize) {
+        if self.buf.capacity() > 2 * capacity {
+            self.buf.shrink_to(capacity);
+        }
     }
 
     /// Everything after `offset`, if all of it is still here.
@@ -3312,8 +4387,62 @@ enum Inbox {
 /// What the hub's end of the inbox hands over, in the stream's order.
 enum Delivery {
     /// A run of writes, whole.
-    Run(Vec<u8>),
+    Run(Run),
     Msg(HubMsg),
+}
+
+/// The buffer a run of writes is copied into ([`HubTx::append`]), from the
+/// moment a writer opens it until it is freed: queued, taken by the hub,
+/// or kept empty to be filled again ([`WriteRuns::give_back`]). The whole
+/// of its allocation, whether full or empty, is left out of what
+/// `maxmemory` is measured against (`memory_use::in_flight`), as Redis
+/// leaves out its replicas' output buffers: deleting keys gives none of it
+/// back, and the `DEL` of an evicted key adds nothing to what is counted.
+/// Counted out on the thread that allocates it, as it is allocated, and
+/// back in on the thread that frees it, as it is freed; the sum over the
+/// threads is exact. It is never grown (a write that does not fit opens
+/// another run), so what was counted out is its capacity throughout. While
+/// the hub keeps up, the open run, the one it is copying and the
+/// [`SPARE_RUNS`] it keeps, of [`RUN_ROOM_MAX`] at most, are left out
+/// besides the cap on what is in flight (`memory_use::HUB_ROOM_KEPT`).
+struct Run(Vec<u8>);
+
+impl Run {
+    /// A run with room for `room` bytes of writes.
+    fn with_room(room: usize) -> Self {
+        Self::from_vec(Vec::with_capacity(room))
+    }
+
+    /// `buf` as a run: its allocation counted out from now on.
+    fn from_vec(buf: Vec<u8>) -> Self {
+        crate::memory_use::in_flight(crate::memory_use::Queue::Hub, buf.capacity() as isize);
+        Run(buf)
+    }
+
+    /// Append `write`, for which there is room: the buffer is not moved.
+    #[inline]
+    fn push(&mut self, write: &[u8]) {
+        debug_assert!(self.0.capacity() - self.0.len() >= write.len());
+        self.0.extend_from_slice(write);
+    }
+
+    /// Empty, its room kept.
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        crate::memory_use::in_flight(crate::memory_use::Queue::Hub, -(self.0.capacity() as isize));
+    }
+}
+
+impl std::ops::Deref for Run {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
 }
 
 /// [`HubTx`] that does not keep the hub alive.
@@ -3341,14 +4470,14 @@ struct WriteRuns {
 
 struct RunQueue {
     /// Not yet taken by the hub, oldest first: runs `taken` to `opened - 1`.
-    runs: std::collections::VecDeque<Vec<u8>>,
+    runs: std::collections::VecDeque<Run>,
     /// The last of `runs` takes the next write.
     open: bool,
     /// Runs opened so far, and taken by the hub so far.
     opened: u64,
     taken: u64,
     /// Runs the hub has emptied, kept to be filled again.
-    spare: Vec<Vec<u8>>,
+    spare: Vec<Run>,
     /// The room a run is opened with: from [`RUN_ROOM_MIN`] to
     /// [`RUN_ROOM_MAX`], doubled when a run fills up before the hub takes
     /// it, halved when the hub takes one filled to less than a quarter.
@@ -3374,6 +4503,10 @@ impl Default for RunQueue {
 
 /// How many emptied runs are kept to be filled again.
 const SPARE_RUNS: usize = 2;
+// What the hub has of runs alive while it keeps up, at most (the open run,
+// the one being copied, the spares), is what is left out for it besides the
+// cap on what is in flight (`memory_use::HUB_ROOM_KEPT`).
+const _: () = assert!((SPARE_RUNS + 2) * RUN_ROOM_MAX <= crate::memory_use::HUB_ROOM_KEPT);
 /// The room a run is opened with, at least and at most. A run is never
 /// grown under the lock: a write that does not fit in the open run opens
 /// another (whose room is then doubled), so no write waits for a run to be
@@ -3462,6 +4595,8 @@ impl HubTx {
         if write.len() >= OWN_MESSAGE_FROM {
             return self.append_large(write);
         }
+        // Not counted against `maxmemory`: the run's room is not, whether
+        // full or empty (see `Run`).
         let opened = {
             let mut queue = self.writes.queue.lock();
             let fits = queue.open && {
@@ -3477,7 +4612,7 @@ impl HubTx {
                 let room = queue.room;
                 let run = match queue.spare.pop() {
                     Some(run) if run.capacity() >= room => run,
-                    _ => Vec::with_capacity(room),
+                    _ => Run::with_room(room),
                 };
                 queue.runs.push_back(run);
                 queue.open = true;
@@ -3486,11 +4621,7 @@ impl HubTx {
             });
             // Never more than the run's room (`write.len()` is under
             // `OWN_MESSAGE_FROM`, at most `RUN_ROOM_MIN`): no reallocation.
-            queue
-                .runs
-                .back_mut()
-                .expect("an open run")
-                .extend_from_slice(write);
+            queue.runs.back_mut().expect("an open run").push(write);
             opened
         };
         // The news of a run opened, out of the lock (see `HubTx`).
@@ -3525,7 +4656,7 @@ impl WeakHubTx {
 impl WriteRuns {
     /// A run the hub is done with, to be filled again. Freed outside the
     /// lock when it is not kept.
-    fn give_back(&self, mut run: Vec<u8>) {
+    fn give_back(&self, mut run: Run) {
         if run.capacity() > RUN_ROOM_MAX {
             return;
         }
@@ -3730,7 +4861,7 @@ mod write_run_tests {
             // A writer that has opened run 0 and appended to it, and has
             // not queued the news yet.
             let mut queue = tx.writes.queue.lock();
-            queue.runs.push_back(b"a".to_vec());
+            queue.runs.push_back(super::Run::from_vec(b"a".to_vec()));
             queue.open = true;
             queue.opened = 1;
         }
@@ -3949,6 +5080,125 @@ mod write_run_tests {
         assert!(queue.spare.is_empty());
         assert_eq!(queue.room, super::RUN_ROOM_MIN);
     }
+
+    /// A run's room, full or empty, is left out of what is counted from the
+    /// moment a writer opens it until it is freed, on whichever thread frees
+    /// it. While runs are queued, what is in flight for the hub is their
+    /// whole room, a run opened for one byte included, and the writer's
+    /// share of memory use is as it was. Taken by the hub, emptied and kept,
+    /// they are still in flight and the hub's share is as it was; let go of,
+    /// what the writer allocated the hub has freed (but for what starting a
+    /// thread and queuing the news of runs take).
+    #[test]
+    fn a_runs_room_is_left_out_until_it_is_freed_on_any_thread() {
+        use crate::memory_use::{Queue, allocated_by_this_thread, counted_by_this_thread, queued};
+        // In a process of its own: other tests' hubs open and free runs at
+        // the same time, and a test binary that has run many tests has no
+        // counters of their own left to give its threads.
+        const CHILD: &str = "KIVIDB_WRITE_RUN_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "replication::write_run_tests::a_runs_room_is_left_out_until_it_is_freed_on_any_thread",
+                    "--exact",
+                    "--test-threads",
+                    "1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "failed in a process of its own");
+            return;
+        }
+        const SLACK: isize = 256 << 10;
+        let (tx, mut rx) = HubTx::channel();
+        let write = vec![b'w'; 1000];
+        let counted = counted_by_this_thread().expect("a counter of its own");
+        let allocated = allocated_by_this_thread().unwrap();
+        for _ in 0..3000 {
+            assert!(tx.append(&write));
+        }
+        // A message closes the open run: one byte then opens another, all
+        // but empty.
+        tx.send(HubMsg::Deregister(0)).unwrap();
+        assert!(tx.append(b"x"));
+        let (room, last) = {
+            let queue = tx.writes.queue.lock();
+            let room = queue.runs.iter().map(|run| run.capacity()).sum::<usize>();
+            let last = queue.runs.back().expect("a run");
+            assert_eq!(last.len(), 1);
+            (room, last.capacity())
+        };
+        assert!(room >= 3_000_000, "{room} bytes of runs");
+        let in_flight = queued(Queue::Hub);
+        assert!(
+            in_flight >= room,
+            "{in_flight} bytes in flight for the hub, with {room} bytes of runs queued, \
+             {last} of them in a run holding one byte"
+        );
+        let room = room as isize;
+        let counted_now = counted_by_this_thread().unwrap();
+        assert!(
+            (counted_now - counted).abs() < SLACK,
+            "{counted} counted here before, {counted_now} with {room} bytes of runs queued"
+        );
+        let allocated_now = allocated_by_this_thread().unwrap();
+        assert!(
+            (allocated_now - allocated - room).abs() < SLACK,
+            "{allocated} allocated here before, {allocated_now} with {room} bytes of runs"
+        );
+        // Taken, emptied, kept and let go of by another thread, as the hub.
+        let (kept, in_flight_kept, counted_kept, counted_there, allocated_there) =
+            crate::cpus::spawn(move || {
+                let counted = counted_by_this_thread().expect("a counter of its own");
+                let allocated = allocated_by_this_thread().unwrap();
+                while let Ok(delivery) = rx.try_next() {
+                    if let super::Delivery::Run(run) = delivery {
+                        rx.writes.give_back(run);
+                    }
+                }
+                let kept = {
+                    let queue = rx.writes.queue.lock();
+                    assert!(queue.runs.is_empty());
+                    queue.spare.iter().map(|run| run.capacity()).sum::<usize>()
+                };
+                let in_flight_kept = queued(Queue::Hub);
+                let counted_kept = counted_by_this_thread().unwrap() - counted;
+                rx.writes.trim_if_idle();
+                rx.writes.trim_if_idle();
+                assert!(rx.writes.queue.lock().spare.is_empty());
+                (
+                    kept,
+                    in_flight_kept,
+                    counted_kept,
+                    counted_by_this_thread().unwrap() - counted,
+                    allocated_by_this_thread().unwrap() - allocated,
+                )
+            })
+            .join()
+            .unwrap();
+        assert!(kept > 0, "no run was kept");
+        assert!(
+            in_flight_kept >= kept,
+            "{in_flight_kept} bytes in flight for the hub with {kept} bytes of runs kept"
+        );
+        assert!(
+            counted_kept.abs() < SLACK,
+            "the hub's share moved by {counted_kept} as it took and kept the runs"
+        );
+        assert!(
+            counted_there.abs() < SLACK,
+            "the hub's share moved by {counted_there}"
+        );
+        assert!(
+            (allocated_there + room).abs() < SLACK,
+            "the hub freed {} of {room} bytes of runs",
+            -allocated_there
+        );
+        // Nothing was freed here.
+        let allocated_after = allocated_by_this_thread().unwrap();
+        assert!((allocated_after - allocated_now).abs() < SLACK);
+    }
 }
 
 /// Spawn the replication hub task. Returns the sender used to
@@ -3977,6 +5227,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
     let (hub_tx, mut hub_rx) = HubTx::channel();
     let writes = Arc::clone(&hub_rx.writes);
     let _ = state.hub.set(hub_tx.downgrade());
+    let _ = state.this.set(Arc::downgrade(&state));
     // For the heartbeat, which the hub sends to itself. Weak, so that the hub
     // still ends when every real sender is gone.
     let own_tx = hub_tx.downgrade();
@@ -4018,6 +5269,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
         let mut paced = false;
         // Messages taken in a row without waiting.
         let mut drained = 0u32;
+        // Ticks until the compaction links are tried again, if a linking
+        // thread stopped (`ReplState::retry_compaction_links`).
+        let mut links_wait = 0u32;
 
         loop {
             // What is queued for the replicas and not yet taken by their
@@ -4027,20 +5281,21 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
             // keys for it gives nothing back (#284). All of the memory it
             // takes, not only the stream's bytes (#542). Each replica is
             // queued the same writes, shared: the longest queue is what they
-            // hold. Taken again after every message and every second.
+            // hold. Said again after every message and every second, as soon
+            // as a payload is queued, and by each forwarder as soon as it has
+            // written a batch (`ReplState::publish_replica_queued`).
             if !leaving.is_empty() {
                 leaving.retain(|queue| queue.memory() > 0);
             }
-            let queued = channel_replicas
-                .iter()
-                .map(|r| r.pending_bytes.memory())
-                .chain(leaving.iter().map(|queue| queue.memory()))
-                .max()
-                .unwrap_or(0);
-            crate::memory_use::set_replica_queued(queued as usize);
-            if state.replica_queued_memory.load(Ordering::Relaxed) != queued {
-                state.replica_queued_memory.store(queued, Ordering::Relaxed);
-            }
+            state.publish_hub_queues(
+                channel_replicas
+                    .iter()
+                    .map(|r| &r.pending_bytes)
+                    .chain(leaving.iter()),
+            );
+            // Nor is what the backlog has allocated, bounded by
+            // `repl-backlog-size`.
+            crate::memory_use::set_backlog_allocated(backlog.allocated());
             // With no replica attached, the writes sent here only go into the
             // backlog, and nothing waits for that. Waiting on the inbox
             // between them had every write wake this thread (an eventfd write
@@ -4105,6 +5360,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     _ = tick.tick() => {
                         backlog.report(&state);
                         writes.trim_if_idle();
+                        state.retry_compaction_links(&mut links_wait);
                         // A queue under the soft limit now is no longer over it,
                         // though nothing was written to find that out: its clock
                         // starts again. Without this, a replica that went over,
@@ -4121,17 +5377,25 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         }
                         // Give the backlog up once no replica has been attached
                         // for `repl-backlog-ttl`: keeping it means encoding every
-                        // write for a replica that is not coming back.
-                        if channel_replicas.is_empty() && backlog.valid {
+                        // write for a replica that is not coming back. Not on
+                        // a replica, as in Redis: it has no replicas of its
+                        // own, and what it keeps is for its master's others,
+                        // should it be promoted. The time counts from then.
+                        if channel_replicas.is_empty() && backlog.valid && !state.is_slave() {
                             let since = *without_replicas.get_or_insert_with(tokio::time::Instant::now);
                             let ttl = state.backlog_ttl_secs.load(Ordering::Relaxed);
-                            if ttl > 0 && since.elapsed() >= std::time::Duration::from_secs(ttl) {
+                            // A test ends the time to live with a file.
+                            if (ttl > 0 && since.elapsed() >= std::time::Duration::from_secs(ttl))
+                                || crate::aof::injected_failure_for_now("repl-backlog-ttl")
+                            {
                                 // As a writer in the gate, so that this cannot
                                 // cross the cut of a full sync that is switching
                                 // the backlog on.
                                 let _gate = crate::write_gate::enter();
-                                if state.connected_replicas.load(Ordering::Relaxed) == 0 {
-                                    state.backlog_active.store(false, Ordering::Relaxed);
+                                if state.connected_replicas.load(Ordering::Relaxed) == 0
+                                    && !state.is_slave()
+                                {
+                                    state.stop_feeding();
                                     backlog.give_up();
                                     backlog.report(&state);
                                     log_info!(
@@ -4194,6 +5458,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     }
                 }
             };
+            // The payload a run is copied into, left out of what `maxmemory`
+            // is measured against until its replicas' queues count it out.
+            let mut copy_in_flight: Option<InFlightCopy> = None;
             // A run of writes (see `HubTx`): into the backlog at once with no
             // replica attached, without the copy a payload to share is.
             let msg = match msg {
@@ -4203,6 +5470,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         writes.give_back(run);
                         continue;
                     }
+                    // Left out from before it is made, as the run is.
+                    copy_in_flight =
+                        Some(InFlightCopy::new(ReplicaQueue::held_for(run.len()) as usize));
                     let payload: ReplPayload = Arc::from(run.as_slice());
                     writes.give_back(run);
                     HubMsg::Propagate(payload)
@@ -4233,9 +5503,14 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
 
                 HubMsg::Continue {
                     registration,
+                    repl_id,
                     offset,
                     reply,
                 } => match backlog.after(offset) {
+                    Some(_) if !state.continues_stream(&repl_id, offset + 1) => {
+                        state.sync_partial_err.fetch_add(1, Ordering::Relaxed);
+                        let _ = reply.send(Err(registration));
+                    }
                     // What follows a replica's position begins a command. If
                     // it does not, the position is not one in this backlog's
                     // numbering, and a replica sent it would read nothing of
@@ -4266,7 +5541,9 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         // Online, and sent the backlog, from the moment it is
                         // seen: a `WAIT` must not count it before it has
                         // acknowledged the backlog, which may hold the very
-                        // writes the `WAIT` is for.
+                        // writes the `WAIT` is for; nor before it has
+                        // acknowledged `offset` itself, which may follow
+                        // writes its AOF does not hold yet.
                         let progress = state.register_replica_at(
                             registration.replica_id,
                             registration.peer_ip.clone(),
@@ -4354,11 +5631,19 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             soft_armed: false,
                             slot_imports: registration.slot_imports,
                         });
+                        let replica_id = registration.replica_id;
                         if reply.send(Ok(())).is_err() {
                             // The connection went away while it was asking.
                             if let Some(gone) = channel_replicas.pop() {
-                                forget_replica(&state, gone.id);
+                                let_go(&state, &gone, &mut leaving);
                             }
+                        } else {
+                            supersede_links(
+                                &state,
+                                &mut channel_replicas,
+                                &mut leaving,
+                                replica_id,
+                            );
                         }
                     }
                     None => {
@@ -4378,7 +5663,17 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                 },
 
                 HubMsg::Resume { offset } => {
-                    backlog.align(offset);
+                    // `repl-backlog-ttl` counts from here.
+                    without_replicas = None;
+                    // Unless the clock ran out between the sender switching
+                    // the backlog on and this: the writes made since are
+                    // not in it, and a replica that asks for them is sent
+                    // the dataset.
+                    if state.backlog_active.load(Ordering::Relaxed) {
+                        backlog.align(offset);
+                    } else {
+                        backlog.give_up();
+                    }
                     backlog.report(&state);
                 }
                 HubMsg::Received { bytes, end } => {
@@ -4409,15 +5704,18 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     forget_replica(&state, replica_id);
                 }
                 HubMsg::DropReplicas => {
+                    // `repl-backlog-ttl` does not count on a replica, however
+                    // short the time it is one.
+                    without_replicas = None;
                     // This node's claims as a master are no longer to be
                     // sent: it follows another's now, and makes new ones if
                     // promoted again.
                     slot_claims_sync.clear();
                     claims_floor = backlog.end;
                     // Dropping each `tx` ends its forwarder, and so its
-                    // connection, as an eviction does.
+                    // connection, as an eviction does: let go of as one.
                     for replica in channel_replicas.drain(..) {
-                        forget_replica(&state, replica.id);
+                        let_go(&state, &replica, &mut leaving);
                         log_info!(
                             "Replication: Replica {} disconnected: this node is now a replica \
                              itself",
@@ -4474,7 +5772,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             backlog.end
                         );
                         for replica in channel_replicas.drain(..) {
-                            forget_replica(&state, replica.id);
+                            let_go(&state, &replica, &mut leaving);
                         }
                         *state.repl_id.write() = generate_repl_id();
                         *state.repl_id2.write() = None;
@@ -4539,6 +5837,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         slot_imports,
                     });
                     log_info!("Replication: Channel replica registered: {addr}");
+                    supersede_links(&state, &mut channel_replicas, &mut leaving, replica_id);
                 }
 
                 HubMsg::SlotImports { live, sync } => {
@@ -4549,7 +5848,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         {
                             return true;
                         }
-                        forget_replica(&state, replica.id);
+                        let_go(&state, replica, &mut leaving);
                         false
                     });
                 }
@@ -4561,7 +5860,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         {
                             return true;
                         }
-                        forget_replica(&state, replica.id);
+                        let_go(&state, replica, &mut leaving);
                         false
                     });
                     slot_claims_sync.push((marker, backlog.end));
@@ -4575,7 +5874,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         {
                             return true;
                         }
-                        forget_replica(&state, replica.id);
+                        let_go(&state, replica, &mut leaving);
                         false
                     });
                 }
@@ -4595,8 +5894,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                     // Fan out to socket replicas
                     let mut alive_sockets = Vec::with_capacity(socket_replicas.len());
                     for mut r in socket_replicas.drain(..) {
-                        use tokio::io::AsyncWriteExt;
-                        match r.writer.write_all(&payload).await {
+                        match crate::server::write_whole(&mut r.writer, &payload).await {
                             Ok(_) => {
                                 crate::stats::TOTAL_NET_REPL_OUTPUT_BYTES
                                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
@@ -4630,16 +5928,41 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         state.replica_sync_max_backlog_bytes.load(Ordering::Relaxed),
                     )
                     .max(streaming_limit);
-                    for mut replica in channel_replicas.drain(..) {
+                    // The last replica is handed the hub's own reference:
+                    // once the payload is queued the hub holds none, and it
+                    // is freed as soon as the last forwarder has copied it.
+                    let len = payload.len();
+                    let last = channel_replicas.len().saturating_sub(1);
+                    let mut payload = Some(payload);
+                    for (i, mut replica) in channel_replicas.drain(..).enumerate() {
                         // Account for the payload *before* handing it over. The
                         // forwarder subtracts as soon as it has the payload, and
                         // it runs on another thread: counting afterwards let it
                         // subtract first, wrapping the counter below zero. A
                         // debug build then panicked on the addition here, which
                         // killed the hub and with it all replication.
-                        let now_pending = replica.pending_bytes.add(payload.len());
-                        if let Err(_closed) = replica.tx.send(Arc::clone(&payload)) {
-                            forget_replica(&state, replica.id);
+                        let now_pending = replica.pending_bytes.add(len);
+                        let queued = if i == last {
+                            payload.take().expect("handed over once")
+                        } else {
+                            Arc::clone(payload.as_ref().expect("not handed over yet"))
+                        };
+                        let sent = replica.tx.send(queued);
+                        if i == last {
+                            // Every queue has it: counted out by the queues,
+                            // and the copy let go of, before anything else is
+                            // done for the replicas.
+                            state.publish_hub_queues(
+                                alive_channels
+                                    .iter()
+                                    .map(|r: &ChannelReplica| &r.pending_bytes)
+                                    .chain(std::iter::once(&replica.pending_bytes))
+                                    .chain(leaving.iter()),
+                            );
+                            drop(copy_in_flight.take());
+                        }
+                        if let Err(_closed) = sent {
+                            let_go(&state, &replica, &mut leaving);
                             log_warn!(
                                 "Replication: Channel replica {} disconnected (hub send failed)",
                                 replica.addr
@@ -4649,7 +5972,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         replica
                             .progress
                             .sent
-                            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                            .fetch_add(len as u64, Ordering::Relaxed);
 
                         replica.peak = replica.peak.max(now_pending);
                         let limit = if replica.syncing {
@@ -4692,9 +6015,7 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                             // need a full resync to catch back up. What is in its
                             // queue is let go of rather than sent: see
                             // `ReplicaQueue::abandon`.
-                            replica.pending_bytes.abandon();
-                            leaving.push(Arc::clone(&replica.pending_bytes));
-                            forget_replica(&state, replica.id);
+                            let_go(&state, &replica, &mut leaving);
                             if over_soft_too_long && now_pending <= limit {
                                 log_warn!(
                                     "Replication: Channel replica {} has had {now_pending} bytes \
@@ -4743,6 +6064,15 @@ pub fn start_hub(state: Arc<ReplState>) -> HubTx {
                         alive_channels.push(replica);
                     }
                     channel_replicas = alive_channels;
+                    // The list of queues the forwarders read: a replica let
+                    // go of above is in `leaving`, or gone.
+                    state.publish_hub_queues(
+                        channel_replicas
+                            .iter()
+                            .map(|r| &r.pending_bytes)
+                            .chain(leaving.iter()),
+                    );
+                    drop(copy_in_flight.take());
                 }
             }
         }
@@ -4941,6 +6271,7 @@ pub async fn request_continuation(
     let (reply, answer) = tokio::sync::oneshot::channel();
     let request = HubMsg::Continue {
         registration,
+        repl_id: psync.repl_id.clone(),
         // It asked for the byte after the last one it has.
         offset: psync.offset - 1,
         reply,
@@ -4954,6 +6285,61 @@ pub async fn request_continuation(
         // The hub is gone; so is the registration it was holding.
         Err(_) => Ok(()),
     }
+}
+
+/// The hub lets go of a replica whose connection may still be running:
+/// every path that takes one out of `channel_replicas` other than the
+/// link's own `Deregister` (its queue over its limit, a newer link of the
+/// same replica, this node becoming a replica, the stream's offset moving
+/// apart from what the replicas were sent, a payload or marker that could
+/// not be queued). What is in its queue is not to be sent
+/// ([`ReplicaQueue::abandon`]), and is kept in `leaving`, out of
+/// `maxmemory` like any replica's queue, until its forwarder has let go of
+/// it (`leaving` drops a queue once it holds nothing). The caller drops the
+/// replica's `tx`, which ends its forwarder and so its connection; that
+/// connection's own `Deregister` then finds nothing left to undo
+/// ([`forget_replica`] is idempotent).
+fn let_go(state: &ReplState, replica: &ChannelReplica, leaving: &mut Vec<Arc<ReplicaQueue>>) {
+    replica.pending_bytes.abandon();
+    leaving.push(Arc::clone(&replica.pending_bytes));
+    forget_replica(state, replica.id);
+}
+
+/// Link `replica_id` has registered, and is in `channel_replicas`. Of the
+/// links of the same replica (run id and port) fed here, all but the one
+/// that started last (the highest link id: ids are taken as connections
+/// turn into replica links) are let go of ([`let_go`]): the earlier links,
+/// or this one, if it started before a link already registered (an older
+/// link whose full sync was cut after a newer one had continued). A link
+/// of the same replica registered but not yet fed here (its full sync
+/// still being cut) is looked at when it is. Each replica is then counted
+/// once, by its newest link: by `WAIT`, a shutdown's wait,
+/// `connected_slaves`, `INFO`'s replica lines and `min-replicas-to-write`.
+/// The newest, because the replica reads what is sent on that one only,
+/// and what it acknowledged on the others is carried by the new link's own
+/// first acknowledgement where that still holds (the same stream).
+fn supersede_links(
+    state: &ReplState,
+    channel_replicas: &mut Vec<ChannelReplica>,
+    leaving: &mut Vec<Arc<ReplicaQueue>>,
+    replica_id: u64,
+) {
+    let others = state.other_links_of(replica_id);
+    if others.is_empty() {
+        return;
+    }
+    let newest = others.iter().copied().fold(replica_id, u64::max);
+    channel_replicas.retain(|r| {
+        let goes = r.id != newest && (r.id == replica_id || others.contains(&r.id));
+        if goes {
+            log_info!(
+                "Replication: Replica {} has a newer link: this one is closed",
+                r.addr
+            );
+            let_go(state, r, leaving);
+        }
+        !goes
+    });
 }
 
 /// A replica fed through a channel (every replica today; the socket-backed
@@ -5032,6 +6418,7 @@ fn forget_replica(state: &ReplState, replica_id: u64) {
         .lock()
         .retain(|(id, _, _)| *id != replica_id);
     state.replica_node_ids.lock().remove(&replica_id);
+    state.replica_run_ids.lock().remove(&replica_id);
     state.replica_progress.lock().remove(&replica_id);
     if state.replica_acks.lock().remove(&replica_id).is_some() {
         // Pairs with fetch_add on successful RegisterChannel in the hub task.
@@ -5135,7 +6522,7 @@ pub fn save_dataset_held(
     index_store: &crate::vector::IndexStore,
     repl_state: &ReplState,
 ) -> std::io::Result<()> {
-    save_dataset_with(&hold.turn, store, index_store, repl_state, true)
+    save_dataset_with(&hold.turn, store, index_store, repl_state, None, true)
 }
 
 /// What a shutdown logs when [`dataset_for_final_save`] says no.
@@ -5216,18 +6603,26 @@ pub fn report_replicas_at_shutdown(
                  will be sent it again after the restart",
                 p.state().as_str()
             );
-        } else if p.delivered() >= sent {
+        } else if p.reached(sent) {
             log_info!(
                 "Replication: Shutdown: replica {addr} has the whole stream, to offset {end} \
                  ({waited} ms); it can be continued after the restart"
             );
         } else {
+            let acked = p.acked.load(Ordering::Relaxed);
+            let at = if acked < p.base {
+                format!(
+                    "it has acknowledged no offset since its link began at offset {}, of {end}",
+                    p.base
+                )
+            } else {
+                format!("it is at offset {acked} of {end}")
+            };
             log_warn!(
                 "Replication: Shutdown: replica {addr} did not acknowledge the end of the stream \
-                 within shutdown-timeout ({} s): it is at offset {} of {end}; it will be sent \
-                 the dataset after the restart",
+                 within shutdown-timeout ({} s): {at}; it will be sent the dataset after the \
+                 restart",
                 state.shutdown_timeout_secs.load(Ordering::Relaxed),
-                p.acked.load(Ordering::Relaxed)
             );
         }
     }
@@ -5270,7 +6665,7 @@ fn wait_for_replicas_until(state: &ReplState, hub_tx: &HubTx, deadline: std::tim
     while std::time::Instant::now() < deadline
         && !crate::shutdown::abort_requested()
         && replicas_at_shutdown(state).iter().any(|(_, p)| {
-            p.state() == ReplicaState::Online && p.delivered() < p.sent.load(Ordering::Relaxed)
+            p.state() == ReplicaState::Online && !p.reached(p.sent.load(Ordering::Relaxed))
         })
     {
         std::thread::sleep(pause);
@@ -5505,6 +6900,20 @@ pub fn replicate_one_write(ctx: &crate::commands::ctx::Ctx<'_>, parts: &[Vec<u8>
     // Only advance after bytes are emitted: writes that ran with no replicas must not
     // consume the implicit `SELECT`, or the first observer would miss `{select *}` on stream.
     advance_stream_db(ctx);
+}
+
+/// The commands `feeds`, which stand for the one write `name` that has just
+/// run (`script_feed::commands_for_propagation`). A `SORT` sent as the list
+/// it stored is two: between a `MULTI` and an `EXEC`, so that no reader of a
+/// replica, and no replay of an AOF cut short, finds its destination between
+/// them.
+#[inline(never)]
+pub fn replicate_feeds(ctx: &crate::commands::ctx::Ctx<'_>, name: &str, feeds: &[Vec<Vec<u8>>]) {
+    let _whole = (feeds.len() > 1 && name == "SORT")
+        .then(|| PropagationGroup::begin(ctx.repl_state, ctx.hub_tx, ctx.aof_tx));
+    for parts in feeds {
+        replicate_one_write(ctx, parts);
+    }
 }
 
 /// Hand something other than a write — a `PUBLISH` — to replicas: now, or,
@@ -5918,6 +7327,7 @@ pub fn is_write_command(name: &str) -> bool {
                 | "SMOVE"
                 | "XNACK"
                 | "XTRIM"
+                | "ZMOVE"
                 | "ZMPOP"
         ),
         6 => {
@@ -5930,6 +7340,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "ARSEEK"
                     | "BLMOVE"
                     | "BLMPOP"
+                    | "BZMOVE"
                     | "BZMPOP"
                     | "DECRBY"
                     | "EXPIRE"
@@ -5948,6 +7359,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "PSETEX"
                     | "RENAME"
                     | "RPUSHX"
+                    | "SADDEX"
                     | "SELECT"
                     | "SETBIT"
                     | "SWAPDB"
@@ -5974,6 +7386,7 @@ pub fn is_write_command(name: &str) -> bool {
                 | "PFDEBUG"
                 | "PFMERGE"
                 | "RESTORE"
+                | "SEXPIRE"
                 | "TS.MADD"
                 | "XACKDEL"
                 | "XCFGSET"
@@ -5998,6 +7411,8 @@ pub fn is_write_command(name: &str) -> bool {
                     | "JSON.SET"
                     | "RENAMENX"
                     | "SETRANGE"
+                    | "SPERSIST"
+                    | "SPEXPIRE"
                     | "TS.ALTER"
                     | "VSETATTR"
             ) || (matches!(name.as_bytes()[0], b'C' | b'T')
@@ -6012,6 +7427,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "JSON.MSET"
                     | "PEXPIREAT"
                     | "RPOPLPUSH"
+                    | "SEXPIREAT"
                     | "TS.CREATE"
                     | "TS.DECRBY"
                     | "TS.INCRBY"
@@ -6029,6 +7445,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "JSON.CLEAR"
                     | "JSON.MERGE"
                     | "SDIFFSTORE"
+                    | "SPEXPIREAT"
                     | "XAUTOCLAIM"
                     | "XREADGROUP"
                     | "ZDIFFSTORE"
@@ -6049,6 +7466,7 @@ pub fn is_write_command(name: &str) -> bool {
                     | "SUNIONSTORE"
                     | "XIDMPRECORD"
                     | "ZINTERSTORE"
+                    | "ZMOVEMEMBER"
                     | "ZRANGESTORE"
                     | "ZUNIONSTORE"
             ) || (matches!(name.as_bytes()[0], b'C' | b'T')
@@ -6112,6 +7530,7 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "BLPOP",
     "BRPOP",
     "BRPOPLPUSH",
+    "BZMOVE",
     "BZMPOP",
     "BZPOPMAX",
     "BZPOPMIN",
@@ -6213,6 +7632,7 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "RPUSH",
     "RPUSHX",
     "SADD",
+    "SADDEX",
     "SDIFFSTORE",
     "SELECT",
     "SET",
@@ -6220,9 +7640,14 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "SETEX",
     "SETNX",
     "SETRANGE",
+    "SEXPIRE",
+    "SEXPIREAT",
     "SINTERSTORE",
     "SMOVE",
     "SORT",
+    "SPERSIST",
+    "SPEXPIRE",
+    "SPEXPIREAT",
     "SPOP",
     "SREM",
     "SUNIONSTORE",
@@ -6265,6 +7690,8 @@ pub(crate) const WRITE_COMMANDS_FOR_TEST: &[&str] = &[
     "ZDIFFSTORE",
     "ZINCRBY",
     "ZINTERSTORE",
+    "ZMOVE",
+    "ZMOVEMEMBER",
     "ZMPOP",
     "ZPOPMAX",
     "ZPOPMIN",
@@ -6304,10 +7731,12 @@ fn is_write_command_reference(name: &str) -> bool {
         // Sets
         "SADD" | "SREM" | "SPOP" | "SMOVE" | "SUNIONSTORE" | "SINTERSTORE" |
         "SDIFFSTORE" |
+        // Set member expiry (Redis 8.12)
+        "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT" | "SPERSIST" | "SADDEX" |
         // Sorted sets
         "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZRANGESTORE" |
         "ZDIFFSTORE" | "ZUNIONSTORE" | "ZINTERSTORE" | "ZMPOP" | "BZMPOP" |
-        "BZPOPMIN" | "BZPOPMAX" |
+        "BZPOPMIN" | "BZPOPMAX" | "ZMOVE" | "BZMOVE" | "ZMOVEMEMBER" |
         "ZREMRANGEBYLEX" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" |
         // Hashes
         "HSET" | "HMSET" | "HSETNX" | "HDEL" | 
@@ -6419,6 +7848,13 @@ pub struct WaitEnd {
 /// written before the `WAIT`; for one that connected since, its full sync or
 /// its partial resync's backlog (registered with `sent` already counting
 /// it) covers those writes, and the rest is what was sent after.
+///
+/// Reached is judged in the replica's own acknowledged offset
+/// ([`ReplicaProgress::reached`]), never assumed from where it registered:
+/// a replica continued past a write it applied in its last session counts
+/// for that write only once it acknowledges the offset it continued from,
+/// which a replica whose acknowledgements wait for its AOF does once its
+/// AOF holds it.
 #[derive(Default)]
 pub struct WaitTargets(std::collections::HashMap<u64, (Arc<ReplicaProgress>, u64)>);
 
@@ -6435,7 +7871,7 @@ impl WaitTargets {
         }
         self.0
             .values()
-            .filter(|(p, target)| p.state() == ReplicaState::Online && p.delivered() >= *target)
+            .filter(|(p, target)| p.state() == ReplicaState::Online && p.reached(*target))
             .count() as i64
     }
 }
@@ -6561,6 +7997,8 @@ pub fn is_denied_on_readonly_replica(name: &str, cmd: &[&[u8]]) -> bool {
         "MIGRATE" => true,
         // Only HIMPORT SET writes; PREPARE / DISCARD are session state.
         "HIMPORT" => crate::commands::hash_import::is_write(cmd),
+        // `BLESS SET` and `CLEAR`; `GET` and `SCAN` read, on a replica too.
+        "BLESS" => crate::commands::bless::is_write(cmd),
         // The script cache is not the dataset, and a replica's is its own:
         // clients load their scripts on a replica before they run them there
         // by their SHA. Redis runs `SCRIPT LOAD` and `SCRIPT FLUSH` on a
@@ -6638,6 +8076,7 @@ pub fn command_mutates_for_replication(name: &str, cmd: &[&[u8]]) -> bool {
         // `script_feed::commands_for_propagation`.
         "MIGRATE" => true,
         "HIMPORT" => crate::commands::hash_import::is_write(cmd),
+        "BLESS" => crate::commands::bless::is_write(cmd),
         "SCRIPT" if cmd.len() >= 2 => {
             let sub = cmd[1];
             matches!(
@@ -6698,6 +8137,7 @@ pub fn inner_command_blocked_in_readonly_script(name: &str, cmd: &[&[u8]]) -> bo
         "PFDEBUG" => pfdebug_mutates(cmd),
         "MIGRATE" => true,
         "HIMPORT" => crate::commands::hash_import::is_write(cmd),
+        "BLESS" => crate::commands::bless::is_write(cmd),
         "SCRIPT" if cmd.len() >= 2 => {
             let sub = cmd[1];
             matches!(
@@ -6891,6 +8331,47 @@ mod replication_invariants_tests {
         await_connected(&state, 1).await;
         hub.send(HubMsg::Deregister(9001)).unwrap();
         await_connected(&state, 0).await;
+    }
+
+    /// `repl-backlog-ttl` starts again on a node demoted, and on one whose
+    /// stream is resumed (promoted), between two of the hub's one-second
+    /// looks: one that ran out just then leaves the backlog on.
+    #[tokio::test(start_paused = true)]
+    async fn hub_backlog_ttl_starts_again_at_a_role_change() {
+        for (what, change) in [
+            ("demoted", HubMsg::DropReplicas),
+            ("promoted", HubMsg::Resume { offset: 0 }),
+        ] {
+            let state = Arc::new(ReplState::new_master());
+            state.backlog_active.store(true, Ordering::Relaxed);
+            state.backlog_ttl_secs.store(4, Ordering::Relaxed);
+            let hub = start_hub(Arc::clone(&state));
+            hub.send(HubMsg::Resume { offset: 0 }).unwrap();
+            // The clock started at the first look, a second in at most.
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            assert!(state.backlog_active.load(Ordering::Relaxed), "{what}");
+            hub.send(change).unwrap();
+            // Past the time to live from the first look, not from `change`.
+            tokio::time::sleep(std::time::Duration::from_millis(3300)).await;
+            assert!(state.backlog_active.load(Ordering::Relaxed), "{what}");
+            assert_eq!(state.backlog_first_offset.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    /// A stream resumed after the hub gave the backlog up has writes the
+    /// backlog does not: nothing is continued from it.
+    #[tokio::test]
+    async fn hub_does_not_resume_a_backlog_it_gave_up_meanwhile() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        for (active, first) in [(false, 0), (true, 11)] {
+            state.backlog_active.store(active, Ordering::Relaxed);
+            hub.send(HubMsg::Resume { offset: 10 }).unwrap();
+            let (done, barrier) = tokio::sync::oneshot::channel();
+            hub.send(HubMsg::Barrier(done)).unwrap();
+            barrier.await.unwrap();
+            assert_eq!(state.backlog_first_offset.load(Ordering::Relaxed), first);
+        }
     }
 
     /// With no replica attached, the writes a kept backlog is sent do not
@@ -7399,6 +8880,252 @@ mod replication_invariants_tests {
         assert_eq!(queue.memory(), 0);
     }
 
+    /// A forwarder copies what is queued into one buffer of exactly its
+    /// size, which stays part of the queue until it is written; once it
+    /// is, what is queued for the replicas is said at once, with no
+    /// message to the hub in between.
+    #[tokio::test]
+    async fn a_written_batch_is_taken_out_of_what_is_queued_at_once() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let pending = Arc::new(ReplicaQueue::default());
+        let mut rx = QueueRx::new(register_syncing(&hub, 9012, &pending), Arc::clone(&pending))
+            .publishing_to(&state);
+        await_connected(&state, 1).await;
+        for _ in 0..3 {
+            propagate(&hub, vec![7u8; 50]);
+            barrier(&hub).await;
+        }
+        write_alone(&hub, vec![8u8; 70_000]);
+        barrier(&hub).await;
+        let queued = pending.memory();
+        assert!(queued >= 3 * ReplicaQueue::held_for(50) + ReplicaQueue::held_for(70_000));
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+
+        let first = rx.recv().await.unwrap();
+        let batch = rx.batch(first, usize::MAX);
+        assert!(!batch.closed);
+        assert_eq!(batch.buf.len() as u64, pending.bytes());
+        assert_eq!(batch.buf.capacity(), batch.buf.len());
+        assert_eq!(batch.held, pending.held());
+        assert_eq!(&batch.buf[..50], &[7u8; 50][..]);
+        assert_eq!(&batch.buf[batch.buf.len() - 70_000..], &[8u8; 70_000][..]);
+        // Until it is written, it is part of the queue.
+        assert_eq!(pending.memory(), queued);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+
+        let (len, held) = (batch.buf.len(), batch.held);
+        drop(batch);
+        rx.written(len, held);
+        assert_eq!(pending.memory(), 0);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// Dropping a forwarder's end of its queue (the forwarder ends, or is
+    /// aborted at `repl-timeout`) says at once that the queue holds nothing.
+    #[tokio::test]
+    async fn a_dropped_queue_is_taken_out_of_what_is_queued_at_once() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let pending = Arc::new(ReplicaQueue::default());
+        let rx = QueueRx::new(register_syncing(&hub, 9013, &pending), Arc::clone(&pending))
+            .publishing_to(&state);
+        await_connected(&state, 1).await;
+        propagate(&hub, vec![7u8; 50]);
+        barrier(&hub).await;
+        assert_eq!(
+            state.replica_queued_memory.load(Ordering::Relaxed),
+            pending.memory()
+        );
+        assert!(pending.memory() > 0);
+        drop(rx);
+        assert_eq!(pending.memory(), 0);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// A link of a replica that registers again takes the earlier link's
+    /// place: the earlier one's queue (here a megabyte, as a full sync's
+    /// can be) is let go of, not sent, and stays out of `maxmemory` until
+    /// its forwarder has dropped it.
+    #[tokio::test]
+    async fn a_superseded_link_keeps_its_queue_out_of_maxmemory_until_it_is_freed() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let run_id = Some("ab".repeat(20));
+        state.note_replica_run_id(9101, run_id.clone(), Some(7000));
+        state.note_replica_run_id(9102, run_id, Some(7000));
+        let old = Arc::new(ReplicaQueue::default());
+        let old_rx = QueueRx::new(register_syncing(&hub, 9101, &old), Arc::clone(&old))
+            .publishing_to(&state);
+        await_connected(&state, 1).await;
+        write_alone(&hub, vec![8u8; 1 << 20]);
+        barrier(&hub).await;
+        let queued = old.memory();
+        assert!(queued >= 1 << 20);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+
+        // Registered at the stream's end, as a full sync cut now would be.
+        let new = Arc::new(ReplicaQueue::default());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ReplPayload>();
+        hub.send(HubMsg::RegisterChannel {
+            addr: "replica-9102".into(),
+            peer_ip: "127.0.0.1".into(),
+            peer_port: 7000,
+            tx,
+            replica_id: 9102,
+            pending_bytes: Arc::clone(&new),
+            base: 1 << 20,
+            slot_imports: false,
+        })
+        .unwrap();
+        let _new_rx = QueueRx::new(rx, Arc::clone(&new)).publishing_to(&state);
+        barrier(&hub).await;
+        assert!(
+            state.replica(9101).is_none(),
+            "the earlier link is let go of"
+        );
+        assert!(state.replica(9102).is_some());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 1);
+        assert!(old.abandoned(), "its queue is not to be sent");
+        assert_eq!(
+            state.replica_queued_memory.load(Ordering::Relaxed),
+            queued,
+            "its queue is still left out of maxmemory"
+        );
+
+        drop(old_rx);
+        barrier(&hub).await;
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// A replica with a megabyte queued, registered with the hub: its
+    /// queue, the receiving end and what the queue takes.
+    async fn replica_with_a_queue(
+        state: &Arc<ReplState>,
+        hub: &super::HubTx,
+        id: u64,
+    ) -> (Arc<ReplicaQueue>, QueueRx, u64) {
+        let queue = Arc::new(ReplicaQueue::default());
+        let rx = QueueRx::new(register_syncing(hub, id, &queue), Arc::clone(&queue))
+            .publishing_to(state);
+        await_connected(state, 1).await;
+        write_alone(hub, vec![8u8; 1 << 20]);
+        barrier(hub).await;
+        let queued = queue.memory();
+        assert!(queued >= 1 << 20);
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+        (queue, rx, queued)
+    }
+
+    /// The hub lets go of its replicas as this node becomes a replica: each
+    /// queue is let go of, not sent, and stays out of `maxmemory` until
+    /// its forwarder has dropped it.
+    #[tokio::test]
+    async fn replicas_dropped_as_the_node_becomes_a_replica_keep_their_queues_out_of_maxmemory() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let (queue, rx, queued) = replica_with_a_queue(&state, &hub, 9401).await;
+        hub.send(HubMsg::DropReplicas).unwrap();
+        barrier(&hub).await;
+        assert!(state.replica(9401).is_none());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 0);
+        assert!(queue.abandoned(), "its queue is not to be sent");
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+        // The link's own teardown afterwards changes nothing.
+        hub.send(HubMsg::Deregister(9401)).unwrap();
+        barrier(&hub).await;
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 0);
+        drop(rx);
+        barrier(&hub).await;
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// A registration at an offset that is not where the replicas attached
+    /// were sent the stream to lets them go: each queue is let go of, not
+    /// sent, and stays out of `maxmemory` until its forwarder has dropped
+    /// it. The new replica stays.
+    #[tokio::test]
+    async fn replicas_let_go_for_a_moved_offset_keep_their_queues_out_of_maxmemory() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let (queue, rx, queued) = replica_with_a_queue(&state, &hub, 9501).await;
+        // Registered at offset 0, where the backlog is a megabyte further.
+        let new = Arc::new(ReplicaQueue::default());
+        let _new_rx = QueueRx::new(register_syncing(&hub, 9502, &new), Arc::clone(&new))
+            .publishing_to(&state);
+        barrier(&hub).await;
+        assert!(state.replica(9501).is_none());
+        assert!(state.replica(9502).is_some());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 1);
+        assert!(queue.abandoned(), "its queue is not to be sent");
+        assert!(!new.abandoned());
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), queued);
+        drop(rx);
+        barrier(&hub).await;
+        assert_eq!(state.replica_queued_memory.load(Ordering::Relaxed), 0);
+    }
+
+    /// Of two links of one replica, the one that started later stays,
+    /// whichever registers last: an earlier link whose full sync was cut
+    /// after the later one had registered is let go of.
+    #[tokio::test]
+    async fn a_link_that_started_earlier_does_not_take_a_later_ones_place() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        let run_id = Some("cd".repeat(20));
+        state.note_replica_run_id(9201, run_id.clone(), Some(7001));
+        state.note_replica_run_id(9202, run_id, Some(7001));
+        let later = Arc::new(ReplicaQueue::default());
+        let _later_rx = QueueRx::new(register_syncing(&hub, 9202, &later), Arc::clone(&later));
+        await_connected(&state, 1).await;
+        let earlier = Arc::new(ReplicaQueue::default());
+        let _earlier_rx =
+            QueueRx::new(register_syncing(&hub, 9201, &earlier), Arc::clone(&earlier));
+        barrier(&hub).await;
+        assert!(state.replica(9202).is_some());
+        assert!(state.replica(9201).is_none());
+        assert!(earlier.abandoned());
+        assert!(!later.abandoned());
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 1);
+    }
+
+    /// Links of replicas with different run ids, or the same run id and
+    /// another port, are different replicas.
+    #[tokio::test]
+    async fn links_of_different_replicas_are_all_kept() {
+        let state = Arc::new(ReplState::new_master());
+        let hub = start_hub(Arc::clone(&state));
+        state.note_replica_run_id(9301, Some("ef".repeat(20)), Some(7002));
+        state.note_replica_run_id(9302, Some("ef".repeat(20)), Some(7003));
+        state.note_replica_run_id(9303, Some("01".repeat(20)), Some(7002));
+        let mut rxs = Vec::new();
+        for id in [9301, 9302, 9303, 9304] {
+            let queue = Arc::new(ReplicaQueue::default());
+            rxs.push(QueueRx::new(register_syncing(&hub, id, &queue), queue));
+        }
+        await_connected(&state, 4).await;
+        barrier(&hub).await;
+        assert_eq!(state.connected_replicas.load(Ordering::Relaxed), 4);
+    }
+
+    /// `REPLCONF ACK <offset>`, and Redis 7's and Valkey's
+    /// `REPLCONF ACK <offset> FACK <aof offset>`, carry the offset.
+    #[test]
+    fn an_ack_with_fack_carries_its_offset() {
+        let ack = |args: &[&str]| {
+            let cmd: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+            super::replica_client::ack_offset(&cmd)
+        };
+        assert_eq!(ack(&["REPLCONF", "ACK", "120"]), Some(120));
+        assert_eq!(ack(&["replconf", "ack", "120"]), Some(120));
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "FACK", "100"]), Some(120));
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "fack", "0"]), Some(120));
+        assert_eq!(ack(&["REPLCONF", "ACK", "x"]), None);
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "OTHER", "1"]), None);
+        assert_eq!(ack(&["REPLCONF", "ACK", "120", "FACK"]), None);
+        assert_eq!(ack(&["REPLCONF", "GETACK", "*"]), None);
+    }
+
     #[test]
     fn slave_loading_whitelist_allows_ping_not_get() {
         assert!(slave_command_allowed_during_loading("PING"));
@@ -7818,6 +9545,7 @@ mod replication_invariants_tests {
     async fn kept_claims_reach_a_replica_in_their_places() {
         let state = Arc::new(ReplState::new_master());
         let hub = start_hub(Arc::clone(&state));
+        state.backlog_active.store(true, Ordering::Relaxed);
         hub.send(HubMsg::Resume { offset: 100 }).unwrap();
         let w = |k: &str| format!("*3\r\n$3\r\nSET\r\n$1\r\n{k}\r\n$1\r\nv\r\n").into_bytes();
         let n = w("a").len() as u64;
@@ -7839,12 +9567,14 @@ mod replication_invariants_tests {
 
         let continued = |id: u64, offset: u64, markers: bool| {
             let hub = hub.clone();
+            let repl_id = state.repl_id();
             async move {
                 let (mut r, mut rx) = registration(id, id as u16);
                 r.slot_imports = markers;
                 let (reply, answer) = tokio::sync::oneshot::channel();
                 hub.send(HubMsg::Continue {
                     registration: r,
+                    repl_id,
                     offset,
                     reply,
                 })
@@ -7921,6 +9651,7 @@ mod replication_invariants_tests {
         let (reply, answer) = tokio::sync::oneshot::channel();
         hub.send(HubMsg::Continue {
             registration: r,
+            repl_id: state.repl_id(),
             offset: 100,
             reply,
         })
@@ -8073,6 +9804,7 @@ mod replication_invariants_tests {
     async fn a_partial_resync_counts_once_its_backlog_is_acknowledged() {
         let state = Arc::new(ReplState::new_master());
         let hub = start_hub(Arc::clone(&state));
+        state.backlog_active.store(true, Ordering::Relaxed);
         hub.send(HubMsg::Resume { offset: 100 }).unwrap();
         let write = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n".to_vec();
         let n = write.len() as u64;
@@ -8082,9 +9814,20 @@ mod replication_invariants_tests {
         let mut targets = super::WaitTargets::default();
         assert_eq!(targets.count(&state), 0);
         let (registration, mut rx) = registration(7001, 7001);
+        // Not under an id this master has given up since it was asked.
         let (reply, answer) = tokio::sync::oneshot::channel();
         hub.send(HubMsg::Continue {
             registration,
+            repl_id: super::generate_repl_id(),
+            offset: 100,
+            reply,
+        })
+        .unwrap();
+        let registration = answer.await.unwrap().expect_err("another stream's id");
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        hub.send(HubMsg::Continue {
+            registration,
+            repl_id: state.repl_id(),
             offset: 100,
             reply,
         })
@@ -8178,6 +9921,29 @@ mod replication_invariants_tests {
         assert_eq!(ReplState::count_reached(&state.wait_targets()), 1);
     }
 
+    /// A replica whose full-sync payload is being written is timed out on
+    /// its taking part of it: not before `repl-timeout` has passed since the
+    /// last part, and not once the payload is all written.
+    #[test]
+    fn a_replica_is_timed_out_on_its_full_sync_payload() {
+        let state = ReplState::new_master();
+        let progress = state.register_replica(7004, "127.0.0.1".into(), 7004, 0);
+        state.repl_timeout_secs.store(1, Ordering::Relaxed);
+        for sending in [ReplicaState::WaitBgsave, ReplicaState::SendBulk] {
+            progress.set_state(sending);
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+            progress.note_sync_progress();
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1_200));
+            assert_eq!(state.replica_is_done(7004), Some(true), "{sending:?}");
+            progress.note_sync_progress();
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1_200));
+            progress.note_sync_written();
+            assert_eq!(state.replica_is_done(7004), None, "{sending:?}");
+        }
+    }
+
     /// `register_replica_at` registers a replica with the `sent` and state
     /// it is given, and wakes the waiters: a `WAIT` counts it once it has
     /// acknowledged that much.
@@ -8196,6 +9962,34 @@ mod replication_invariants_tests {
         assert_eq!(targets.count(&state), 0);
         seen.acked.store(50 + 37, Ordering::Relaxed);
         assert_eq!(targets.count(&state), 1);
+    }
+
+    /// A replica continued with nothing to send it (it has every write) is
+    /// counted by `WAIT`, the shutdown's wait and the per-link wait only
+    /// once it has itself acknowledged the offset it continued from: not on
+    /// registering, not on an acknowledgement below it (what its AOF held),
+    /// and at once on one that reaches it.
+    #[test]
+    fn a_replica_continued_with_no_backlog_counts_from_its_own_acknowledgement() {
+        let state = ReplState::new_master();
+        let progress =
+            state.register_replica_at(7005, "127.0.0.1".into(), 7005, 500, 0, ReplicaState::Online);
+        let mut targets = super::WaitTargets::default();
+        assert_eq!(targets.count(&state), 0, "registered");
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 0);
+        assert!(!progress.reached(0));
+        for below in [0, 120, 499] {
+            progress.acked.store(below, Ordering::Relaxed);
+            assert_eq!(targets.count(&state), 0, "acknowledged {below}");
+        }
+        progress.acked.store(500, Ordering::Relaxed);
+        assert_eq!(targets.count(&state), 1);
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 1);
+        // What is sent after it is counted from there.
+        progress.sent.store(30, Ordering::Relaxed);
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 0);
+        progress.acked.store(530, Ordering::Relaxed);
+        assert_eq!(ReplState::count_reached(&state.wait_targets()), 1);
     }
 
     /// A master that becomes a replica keeps where its own stream stands as
@@ -8219,6 +10013,37 @@ mod replication_invariants_tests {
         quiet.repl_offset.store(99, Ordering::Relaxed);
         quiet.become_slave();
         assert!(quiet.resync_point.lock().is_none());
+    }
+
+    /// A promotion left pending, its compaction links still to be made, is
+    /// demoted as a master: made a replica, the node keeps where its own
+    /// stream stands, and the promotion's thread then ends nothing. The
+    /// thread of an earlier promotion ends no later one.
+    #[test]
+    fn a_pending_promotion_is_demoted_as_a_master() {
+        let s = ReplState::new_master();
+        s.become_slave();
+        s.backlog_active.store(true, Ordering::Relaxed);
+        s.repl_offset.store(1234, Ordering::Relaxed);
+        // As `become_master` leaves a promotion made inside a write.
+        let pending = |seq: u64| {
+            let _promotion = s.promotion.lock();
+            s.promotion_pending.store(true, Ordering::SeqCst);
+            s.promotion_seq.store(seq, Ordering::SeqCst);
+        };
+        pending(1);
+        let id = s.repl_id();
+        s.become_slave();
+        let point = s.resync_point.lock().clone().expect("a resync point");
+        assert_eq!((point.repl_id.as_str(), point.offset), (id.as_str(), 1234));
+        assert!(!s.end_pending_promotion(1));
+        assert!(s.is_slave());
+
+        pending(3);
+        assert!(!s.end_pending_promotion(2));
+        assert!(s.is_slave());
+        assert!(s.end_pending_promotion(3));
+        assert!(!s.is_slave());
     }
 
     /// Link state drives both `ROLE` and `master_link_status`; "up" must mean

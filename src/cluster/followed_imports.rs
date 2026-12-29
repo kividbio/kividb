@@ -663,11 +663,7 @@ pub(crate) fn save_not_held(cluster: &ClusterState) {
             write_synced(&tmp, text.as_bytes()).and_then(|()| std::fs::rename(&tmp, &path))
         }
     };
-    if let Some(dir) = path.parent()
-        && let Ok(dir) = std::fs::File::open(dir)
-    {
-        let _ = dir.sync_all();
-    }
+    crate::cluster::persist::sync_side_file_dir(&path);
     match saved {
         Ok(()) => *written = Some(text),
         Err(e) => log_warn!(

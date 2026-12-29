@@ -220,7 +220,7 @@ pub struct Config {
     /// Start a rewritten AOF with a KDB image of the dataset, so recovery loads
     /// the bulk at snapshot speed and replays only what came after it.
     /// Disable to emit the plain command log older builds produce.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
     pub aof_preamble: bool,
 
     /// Which scripts run beside each other instead of one at a time for the
@@ -232,6 +232,13 @@ pub struct Config {
     /// See docs/SCRIPTS.md.
     #[arg(long, default_value = "yes", value_parser = parse_parallel_scripts, num_args = 1)]
     pub lua_parallel_scripts: ParallelScripts,
+
+    /// Serve the connections that keep one hash tag busy with scripts sent
+    /// several together (pipelined) from one io_uring worker, and spread the
+    /// busy tags over the workers. It means something only in a build with
+    /// Lua, on io_uring. See docs/SCRIPTS.md.
+    #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
+    pub lua_connection_affinity: bool,
 
     /// An int8 first pass in FLAT KNN scans over many candidates, re-scored
     /// exactly: the same replies. See docs/CONFIGURATION.md.
@@ -308,7 +315,8 @@ pub struct Config {
     #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
     pub allocator_give_back: bool,
 
-    /// Turn transparent huge pages off for the process at startup (Redis
+    /// Turn transparent huge pages off at startup for all of the process's
+    /// memory but what asks for them, the blocks of vector indexes (Redis
     /// `disable-thp`; see `memory_use::disable_thp`). On unless switched
     /// off; startup only.
     #[arg(long, default_value = "yes", value_parser = parse_yes_no, num_args = 1)]
@@ -324,8 +332,9 @@ pub struct Config {
     #[arg(long, default_value_t = 20)]
     pub active_defrag_threshold_lower: u32,
 
-    /// The most of one core active defrag uses, a percentage (Redis
-    /// `active-defrag-cycle-max`).
+    /// The most of one core an active defrag pass uses, a percentage (Redis
+    /// `active-defrag-cycle-max`); the pass started right after a delete on
+    /// a quiet server runs without rests until a command arrives.
     #[arg(long, default_value_t = 10)]
     pub active_defrag_cycle_max: u32,
 
@@ -379,6 +388,12 @@ pub struct Config {
     /// Defaults to the server's own port.
     #[arg(long, default_value_t = 0)]
     pub replica_announced_port: u16,
+
+    /// This replica's announced address (for REPLCONF ip-address), listed by
+    /// the master in `INFO replication` and `ROLE`. Empty = the address it
+    /// connects from.
+    #[arg(long, alias = "slave-announce-ip", default_value = "")]
+    pub replica_announce_ip: String,
 
     /// Where this replica stands when Sentinel picks one to promote (Redis
     /// `replica-priority`, reported as `slave_priority` by `INFO
@@ -753,6 +768,13 @@ pub struct Config {
     #[arg(long, default_value_t = 100)]
     pub stream_idmp_maxsize: u64,
 
+    /// The folder Redis 7 and later (and Valkey) keep the append-only file
+    /// in (`appenddirname`). KiviDB writes nothing there: a start with no
+    /// `dump.kdb` is refused when it holds data (see
+    /// `aof::check_unread_redis_files`).
+    #[arg(long, default_value = "appendonlydir")]
+    pub appenddirname: String,
+
     /// Directory `BACKUP START` writes a backup into, under the working
     /// directory (Redis 8.10 `backupdirname`). Startup-only.
     #[arg(long, default_value = "backupdir")]
@@ -804,6 +826,7 @@ impl Default for Config {
             aof: false,
             aof_preamble: true,
             lua_parallel_scripts: ParallelScripts::Yes,
+            lua_connection_affinity: true,
             search_flat_int8: false,
             aof_rewrite_percentage: 100,
             aof_rewrite_min_size: 64 * 1024 * 1024,
@@ -831,6 +854,7 @@ impl Default for Config {
             io_model: IoModel::default(),
             replicaof: None,
             replica_announced_port: 0,
+            replica_announce_ip: String::new(),
             replica_priority: 100,
             replica_announced: true,
             requirepass: "".into(),
@@ -897,6 +921,7 @@ impl Default for Config {
             stream_idmp_duration: 100,
             stream_idmp_maxsize: 100,
             backupdirname: "backupdir".into(),
+            appenddirname: "appendonlydir".into(),
             backup_sealed_ttl: 0,
             preload_file: String::new(),
             cluster_slot_migration_handoff_max_lag_bytes: 1024 * 1024,
@@ -909,9 +934,9 @@ impl Default for Config {
 }
 
 impl Config {
-    /// The worker threads to start: `--threads`, or with `0` (auto) half the
-    /// CPUs the process may run on, rounded up, its affinity mask and cgroup CPU quota
-    /// counted (src/cpus.rs).
+    /// The worker threads to start: `--threads`, or with `0` (auto) the
+    /// CPUs the process may run on minus two (all of them below four), its
+    /// affinity mask and cgroup CPU quota counted (src/cpus.rs).
     pub fn resolve_threads(&self) -> usize {
         if self.threads > 0 {
             return self.threads;
@@ -925,7 +950,7 @@ impl Config {
         if self.threads > 0 {
             "--threads"
         } else {
-            "auto: half the available CPUs, at least 2 unless 1 CPU"
+            "auto: the available CPUs minus 2, all of them below 4"
         }
     }
 
@@ -970,6 +995,7 @@ impl Config {
             aof: false,
             aof_preamble: true,
             lua_parallel_scripts: ParallelScripts::Yes,
+            lua_connection_affinity: true,
             search_flat_int8: false,
             aof_rewrite_percentage: 100,
             aof_rewrite_min_size: 64 * 1024 * 1024,
@@ -997,6 +1023,7 @@ impl Config {
             io_model: IoModel::Tokio,
             replicaof: None,
             replica_announced_port: 0,
+            replica_announce_ip: String::new(),
             replica_priority: 100,
             replica_announced: true,
             requirepass: "".to_string(),
@@ -1063,6 +1090,7 @@ impl Config {
             stream_idmp_duration: 100,
             stream_idmp_maxsize: 100,
             backupdirname: "backupdir".into(),
+            appenddirname: "appendonlydir".into(),
             backup_sealed_ttl: 0,
             preload_file: String::new(),
             cluster_slot_migration_handoff_max_lag_bytes: 1024 * 1024,
@@ -1348,13 +1376,16 @@ impl Config {
     pub fn with_values(&self, values: &[(String, String)]) -> Config {
         let mut config = self.clone();
         for (name, value) in values {
-            // A password or a user name is taken whole, spaces, quotes and
-            // all; empty unsets it.
+            // A password, a user name or an announced replica address is
+            // taken whole, spaces, quotes and all; empty unsets it.
             let secret = match name.to_ascii_lowercase().as_str() {
                 "requirepass" => Some(&mut config.requirepass),
                 "masterauth" | "primaryauth" => Some(&mut config.masterauth),
                 "masteruser" | "primaryuser" => Some(&mut config.masteruser),
                 "cluster-bus-secret" => Some(&mut config.cluster_bus_secret),
+                "replica-announce-ip" | "slave-announce-ip" => {
+                    Some(&mut config.replica_announce_ip)
+                }
                 _ => None,
             };
             if let Some(field) = secret {
@@ -1777,6 +1808,15 @@ impl Config {
                 self.replica_announced_port
             ));
         }
+        if !self.replica_announce_ip.is_empty() {
+            out.push_str(&format!(
+                "replica-announce-ip {}\n",
+                quote(&self.replica_announce_ip)
+            ));
+        }
+        if self.appenddirname != "appendonlydir" {
+            out.push_str(&format!("appenddirname {}\n", quote(&self.appenddirname)));
+        }
         // Read on every start, so kept as the file had it.
         if !self.preload_file.is_empty() {
             out.push_str(&format!("preload-file {}\n", quote(&self.preload_file)));
@@ -2133,6 +2173,7 @@ impl Config {
                 };
                 set!(lua_parallel_scripts, mode)
             }
+            "lua-connection-affinity" => set!(lua_connection_affinity, yes_no(key, one()?)?),
             "search-flat-int8" => set!(search_flat_int8, yes_no(key, one()?)?),
             "aof-rewrite-percentage" | "auto-aof-rewrite-percentage" => {
                 set!(aof_rewrite_percentage, number(key, one()?)?)
@@ -2322,6 +2363,9 @@ impl Config {
             "replica-announced-port" | "replica-announce-port" | "slave-announce-port" => {
                 set!(replica_announced_port, number(key, one()?)?)
             }
+            "replica-announce-ip" | "slave-announce-ip" => {
+                set!(replica_announce_ip, one()?.to_string())
+            }
             "replica-priority" | "slave-priority" => {
                 let priority: u32 = number(key, one()?)?;
                 if priority > i32::MAX as u32 {
@@ -2348,6 +2392,13 @@ impl Config {
                     return Err("'backupdirname' cannot be empty".into());
                 }
                 set!(backupdirname, name.to_string())
+            }
+            "appenddirname" => {
+                let name = one()?;
+                if name.is_empty() {
+                    return Err("'appenddirname' cannot be empty".into());
+                }
+                set!(appenddirname, name.to_string())
             }
             "backup-sealed-ttl" => set!(backup_sealed_ttl, number(key, one()?)?),
             "preload-file" => set!(preload_file, one()?.to_string()),
@@ -2532,7 +2583,6 @@ impl Config {
             // expose. They change nothing a client could observe.
             "activerehashing"
             | "always-show-logo"
-            | "appenddirname"
             | "dynamic-hz"
             | "hz"
             | "io-threads"
@@ -3303,7 +3353,7 @@ mod config_file_tests {
         assert!(auto.resolve_threads() >= 1);
         assert_eq!(
             auto.threads_reason(),
-            "auto: half the available CPUs, at least 2 unless 1 CPU"
+            "auto: the available CPUs minus 2, all of them below 4"
         );
     }
 
@@ -3533,8 +3583,8 @@ mod config_file_tests {
             repl-backlog-size 1mb\nrepl-backlog-ttl 1\nrepl-diskless-load swapdb\n\
             hll-write-format redis\n\
             replica-full-sync-guard off\nreplica-full-sync-guard-ratio 1\n\
-            replica-announced-port 1\nreplica-priority 1\nreplica-announced no\n\
-            replicaof h 1\nstream-idmp-duration 1\n\
+            replica-announced-port 1\nreplica-announce-ip a\nreplica-priority 1\n\
+            replica-announced no\nreplicaof h 1\nstream-idmp-duration 1\n\
             stream-idmp-maxsize 1\nbackupdirname b\nbackup-sealed-ttl 1\npreload-file f\n\
             tls-port 1\ntls-cert-file f\ntls-key-file f\ntls-ca-cert-file f\n\
             tls-cluster no\ntls-replication no\ntls-client-cert-file f\ntls-client-key-file f\n\
@@ -3629,6 +3679,7 @@ mod config_file_tests {
             dir: tmp.path().join("data dir").to_string_lossy().into_owned(),
             io_model: IoModel::Tokio,
             replica_announced_port: 7100,
+            replica_announce_ip: "10.9.8.7".into(),
             preload_file: "/backups/seed.kdb".into(),
             tls_port: 6390,
             tls_cert_file: "/etc/kividb/server.crt".into(),
@@ -3649,6 +3700,7 @@ mod config_file_tests {
         assert_eq!(back.dir, config.dir, "{written}");
         assert_eq!(back.io_model, IoModel::Tokio, "{written}");
         assert_eq!(back.replica_announced_port, 7100, "{written}");
+        assert_eq!(back.replica_announce_ip, "10.9.8.7", "{written}");
         assert_eq!(back.preload_file, config.preload_file, "{written}");
         assert_eq!(back.tls_port, 6390, "{written}");
         assert_eq!(back.tls_cert_file, config.tls_cert_file, "{written}");
@@ -3678,6 +3730,7 @@ mod config_file_tests {
         assert!(!written.contains("\ndir "), "{written}");
         assert!(!written.contains("preload-file"), "{written}");
         assert!(!written.contains("replica-announced-port"), "{written}");
+        assert!(!written.contains("replica-announce-ip"), "{written}");
     }
 }
 
