@@ -218,7 +218,7 @@ pub fn make_room_for_exec(ctx: &mut Ctx) -> bool {
     // Room came as values went to disk, which it waited for before its gates,
     // and others took a little of it since.
     limit == 0
-        || crate::store::demote::makes_room() && crate::store::demote::close()
+        || crate::store::demote::makes_room() && crate::store::demote::still_close()
         || crate::eviction::make_room(ctx, limit, true)
 }
 
@@ -1902,7 +1902,7 @@ fn room_in_tier(
         given_back(ctx, READ_BACK_FIRST.to_vec(), routed, beside_others);
         return InTier::Waits(held);
     }
-    if demote::close() {
+    if demote::still_close() {
         crate::eviction::room_asked(true);
         return InTier::Coming;
     }
