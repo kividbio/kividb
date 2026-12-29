@@ -1772,7 +1772,8 @@ impl Found {
 
 #[inline]
 fn grow_at(bits: u8, max_fill: u16) -> usize {
-    (SLOTS << bits) * usize::from(max_fill) / 1000
+    // The product is past 32 bits from some four million elements on.
+    (((SLOTS as u64) << bits) * u64::from(max_fill) / 1000) as usize
 }
 
 /// The fewest bits whose array holds `n` elements under `max_fill`.
@@ -4533,6 +4534,15 @@ mod tests {
         assert_eq!(live().1, chunks0);
     }
 
+    /// Also where the slots times the fill are more than 32 bits hold.
+    #[test]
+    fn the_fill_of_large_arrays() {
+        assert_eq!(grow_at(0, 875), 6);
+        assert_eq!(grow_at(20, 875), 6_422_528);
+        assert_eq!(grow_at(24, 875), 102_760_448);
+        assert_eq!(bits_for(6_000_000, 875), 20);
+    }
+
     #[test]
     fn pack7_is_a_copy() {
         let src = [0x01u8, 0x80, 0xff, 0x7f, 0x00, 0x42, 0x99];
@@ -4569,7 +4579,8 @@ mod tests {
         assert_eq!(field_header_for(128, 1, false).size(), 2 + 8 + 129);
         assert_eq!(member_size(14), 15);
         assert_eq!(member_size(128), 133);
-        // Inline members: every length 0..=7, and they differ from longer ones.
+        // Inline members: every length to `INLINE_MEMBER`, and they differ from
+        // longer ones.
         let mut set = SetT::with_capacity_and_seed(0, 3);
         for len in 0..=9 {
             let m = &b"123456789"[..len];
@@ -4585,9 +4596,10 @@ mod tests {
             set.iter()
                 .filter(|m| matches!(m, MemberRef::Inline(..)))
                 .count(),
-            8
+            INLINE_MEMBER + 1
         );
-        assert_eq!(set.entry_bytes, 9 + 10);
+        let entries: usize = (INLINE_MEMBER + 1..=9).map(member_size).sum();
+        assert_eq!(set.entry_bytes, entries);
     }
 
     /// `allocation_size` is what the counting global allocator counts.
@@ -5801,7 +5813,8 @@ mod tests {
             .filter(|m| matches!(m, MemberRef::Inline(..)))
             .map(|m| m.to_vec())
             .collect();
-        assert_eq!(inline, members.iter().cloned().collect());
+        let short = members.iter().filter(|m| m.len() <= INLINE_MEMBER);
+        assert_eq!(inline, short.cloned().collect());
         assert_eq!(set.len(), members.len() + longer.len());
         set.check();
         for m in members.iter().chain(&longer) {
