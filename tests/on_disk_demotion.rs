@@ -1617,12 +1617,12 @@ fn fields_that_are_due_wait_for_a_busy_disk() {
         let server = Server::start(io, &[]);
         let mut conn = server.conn();
         assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        assert_eq!(conn.cmd("DEBUG TIER REFUSE 120"), "OK");
         for i in 0..50 {
             conn.cmd(&format!("HSET h{i} f 1 g {}", value(i)));
             conn.cmd(&format!("HPEXPIRE h{i} 1000 FIELDS 1 f"));
             assert_eq!(conn.cmd(&format!("DEBUG TIER DEMOTE h{i}")), "1", "{io}");
         }
-        assert_eq!(conn.cmd("DEBUG TIER REFUSE 120"), "OK");
         wait_until("the fields to go", || {
             info(&mut conn, "expired_subkeys:") == 50
         });

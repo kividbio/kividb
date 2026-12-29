@@ -389,7 +389,8 @@ pub struct Captured {
 /// How long a snapshot's read may wait to be admitted: the clients' come first.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a snapshot goes on asking for one that is refused, for that or because
-/// too many wait, before it fails.
+/// too many wait, before it fails: for each record, as one that gets some of them
+/// goes on, however slowly.
 const CAPTURE_REFUSED: Duration = Duration::from_secs(600);
 /// The first pause before it asks again; each is twice the one before, up to a
 /// second.
@@ -850,8 +851,8 @@ impl Reads {
     /// Every value is back, or its key has another. An error if one could not
     /// be read: the command is not to run. What it is to hold while it runs.
     pub async fn done(self) -> std::io::Result<Pins> {
-        // They come whether this waits or not. The first error is the
-        // command's, once the others are back.
+        // The first error is the command's, which is not to run: those not begun
+        // by then are not read, and the others come whether this waits or not.
         let mut outcome = Ok(self.pins);
         let some = !self.waits.is_empty();
         for told in self.waits {
@@ -863,6 +864,9 @@ impl Reads {
                 pins.hold(ended?);
                 Ok(pins)
             });
+            if outcome.is_err() {
+                break;
+            }
         }
         if let Some((wanted, until)) = self.room {
             super::demote::room(wanted, until).await;

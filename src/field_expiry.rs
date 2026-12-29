@@ -739,11 +739,14 @@ pub fn expire_fields_due_before(
                 if crate::store::promote::on()
                     && let Err(e) = crate::store::promote::read_back(db_ref, db, &key)
                 {
-                    crate::log_throttled!(
-                        60,
-                        crate::loglevel::WARN,
-                        "Tiered storage: fields that are due stay for now: {e}"
-                    );
+                    // One the disk had no time for is asked for again.
+                    if e.kind() != std::io::ErrorKind::WouldBlock {
+                        crate::log_throttled!(
+                            60,
+                            crate::loglevel::WARN,
+                            "Tiered storage: fields that are due stay for now: {e}"
+                        );
+                    }
                     all = false;
                     continue;
                 }
