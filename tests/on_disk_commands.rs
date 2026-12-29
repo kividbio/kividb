@@ -343,12 +343,12 @@ HSET a f 1 g 2 | HEXPIREAT a 9999999999 FIELDS 1 f
 HSET a f 1 g 2 | HPEXPIREAT a 9999999999999 FIELDS 1 f
 HSET a f 1 g 2 | HEXPIRE a 100000000 FIELDS 1 f | t
 HSET a f 1 g 2 | HPEXPIRE a 100000000000 FIELDS 1 f | t
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPERSIST a FIELDS 1 f | stays
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HEXPIRETIME a FIELDS 2 f g | stays
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPEXPIRETIME a FIELDS 2 f g | stays
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HTTL a FIELDS 1 g | stays
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPTTL a FIELDS 1 g | stays
-HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HGETALL a | stays
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPERSIST a FIELDS 1 f
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HEXPIRETIME a FIELDS 2 f g
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPEXPIRETIME a FIELDS 2 f g
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HTTL a FIELDS 1 g
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HPTTL a FIELDS 1 g
+HSET a f 1 g 2 ; HPEXPIREAT a 9999999999999 FIELDS 1 f | HGETALL a
 SADD a 1 2 3 | SADD a 4
 SADD a x y z | SREM a x
 SADD a x | SREM a x
@@ -374,11 +374,11 @@ SADD a x y z | SEXPIREAT a 9999999999 MEMBERS 1 x
 SADD a x y z | SPEXPIREAT a 9999999999999 MEMBERS 1 x
 SADD a x y z | SEXPIRE a 100000000 MEMBERS 1 x | t
 SADD a x y z | SPEXPIRE a 100000000000 MEMBERS 1 x | t
-SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPERSIST a MEMBERS 1 x | stays
-SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SEXPIRETIME a MEMBERS 1 x | stays
-SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPEXPIRETIME a MEMBERS 1 x | stays
-SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | STTL a MEMBERS 1 y | stays
-SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPTTL a MEMBERS 1 y | stays
+SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPERSIST a MEMBERS 1 x
+SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SEXPIRETIME a MEMBERS 1 x
+SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPEXPIRETIME a MEMBERS 1 x
+SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | STTL a MEMBERS 1 y
+SADD a x y z ; SPEXPIREAT a 9999999999999 MEMBERS 1 x | SPTTL a MEMBERS 1 y
 ZADD a 1 x 2 y 3 z | ZADD a 5 x 6 w
 ZADD a 1 x 2 y 3 z | ZREM a x
 ZADD a 1 x 2 y 3 z | ZINCRBY a 5 x
@@ -663,9 +663,7 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
             };
             for key in &going {
                 let went = disk.cmd(&["DEBUG", "TIER", "DEMOTE", key]);
-                // `stays`: a value with deadlines of its own.
-                let goes = !marks.contains(&"stays") as i64;
-                assert_eq!(went, Reply::Int(goes), "{case}: {key}");
+                assert_eq!(went, Reply::Int(1), "{case}: {key}");
             }
             let before = disk.int("DEBUG TIER PROMOTED");
             memory.events(&mut heard_memory);
@@ -969,10 +967,13 @@ fn a_key_on_disk_renamed_into_an_index_is_found() {
         assert_eq!(found[0], Reply::Int(n as i64 + 1), "{line}");
     }
     for tries in 0.. {
-        if replica.keys() == ["doc:1", "doc:2"] {
+        // An error while it loads the first sync.
+        let keys = sorted(replica.line("KEYS *"));
+        let both = ["doc:1", "doc:2"].map(|key| Reply::Text(key.into()));
+        if keys == Reply::List(both.into()) {
             break;
         }
-        assert!(tries < 300, "the replica has {:?}", replica.keys());
+        assert!(tries < 300, "the replica has {keys:?}");
         std::thread::sleep(Duration::from_millis(100));
     }
 }

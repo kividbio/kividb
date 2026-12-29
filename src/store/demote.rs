@@ -13,8 +13,9 @@
 //! A collection changes with its entry staying the same, so that the entry cannot
 //! tell: its writers do (`write_order::writes`). It is watched from before it is
 //! serialized until the swap. Hashes and JSON documents that a search index covers
-//! stay ([`is_document`]). Nor do time series and vector sets go, so far, nor
-//! hashes and sets with deadlines of their own.
+//! stay ([`is_document`]). A hash or a set with deadlines of its own leaves the
+//! first of them in its entry, and comes back when that is due (`field_expiry`).
+//! Time series and vector sets do not go, so far.
 
 use super::clean::{self, Clean};
 use super::on_disk::OnDisk;
@@ -330,6 +331,8 @@ fn can_go(entry: &EntryView<'_>) -> bool {
         | super::ValueRef::Stream(_)
         | super::ValueRef::Array(_)
         | super::ValueRef::Hash(_)
+        | super::ValueRef::HashEx(_)
+        | super::ValueRef::SetEx(_)
         | super::ValueRef::Json(_)
         | super::ValueRef::Sketch(_) => true,
         // There already.
@@ -341,8 +344,8 @@ fn can_go(entry: &EntryView<'_>) -> bool {
 
 /// Whether a collection's record is longer than [`LARGEST`], about: counted as far
 /// as that, before anything is serialized. A sketch's size is bounded when it is
-/// made.
-fn too_large(value: &KiviDBValue) -> bool {
+/// made. `document`: its [`document_size`].
+fn too_large(value: &KiviDBValue, document: u32) -> bool {
     /// Counts what each part takes, and stops once it is too much.
     fn sum(parts: impl Iterator<Item = usize>) -> usize {
         let mut sum = 0;
@@ -366,7 +369,15 @@ fn too_large(value: &KiviDBValue) -> bool {
             set.packed_bytes().unwrap_or_else(|| set.allocation_size())
         }
         KiviDBValue::Hash(hash) => hash.read().allocation_size(),
-        KiviDBValue::Json(json) => crate::commands::json::allocated_heap(&json.read()),
+        // The name of what has a deadline is there twice.
+        KiviDBValue::HashEx(hash) => {
+            let hash = hash.read();
+            hash.fields.allocation_size() + sum(hash.expiries.keys().map(|name| name.len()))
+        }
+        KiviDBValue::SetEx(set) => {
+            let set = set.read();
+            set.members.allocation_size() + sum(set.expiries.keys().map(|name| name.len()))
+        }
         KiviDBValue::Stream(stream) => {
             let stream = stream.read();
             let groups = stream.groups.iter().flat_map(|(name, group)| {
@@ -377,16 +388,27 @@ fn too_large(value: &KiviDBValue) -> bool {
             stream.entries.heap_bytes() + sum(groups)
         }
         KiviDBValue::Array(array) => sum(array.read().entries.values().map(|item| item.len())),
-        _ => 0,
+        _ => document as usize,
     };
     size > LARGEST
+}
+
+/// [`OnDisk::in_memory`] of a JSON document, 0 of anything else.
+pub(super) fn document_size(value: &KiviDBValue) -> u32 {
+    match value {
+        KiviDBValue::Json(json) => {
+            let size = crate::commands::json::allocated_heap(&json.read());
+            size.try_into().unwrap_or(u32::MAX)
+        }
+        _ => 0,
+    }
 }
 
 /// Whether a search index covers `key`, whose value is a hash or a JSON document:
 /// it reads the fields of what it finds, which stays in memory for it.
 fn is_document(store: &Store, db: usize, key: &[u8], kind: Kind) -> bool {
     let on = match kind {
-        Kind::Hash => crate::vector::IndexOn::Hash,
+        Kind::Hash | Kind::HashEx => crate::vector::IndexOn::Hash,
         Kind::Json => crate::vector::IndexOn::Json,
         _ => return false,
     };
@@ -406,6 +428,10 @@ struct Written {
     len: u32,
     /// The identity of the database it was written for.
     db: u16,
+    /// [`OnDisk::due`].
+    due: Option<crate::types::FieldDeadline>,
+    /// [`OnDisk::in_memory`].
+    in_memory: u32,
 }
 
 impl Drop for Written {
@@ -437,6 +463,8 @@ struct Passed {
 /// For how long they are passed over: they may have grown, and an entry made
 /// since may be where one was.
 const PASSED: Duration = Duration::from_secs(60);
+/// A hash or a set stays whose first deadline is as near as this.
+const DUE_SOON: Duration = Duration::from_secs(5);
 /// How many batches of nothing else a round goes through.
 const PICKS: usize = 64;
 
@@ -507,10 +535,18 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
                 continue;
             }
         }
+        // It would be back at once.
+        let due = crate::field_expiry::earliest_of(held.value());
+        let soon = crate::types::field_now() + DUE_SOON.as_millis() as u64;
+        if due.is_some_and(|due| due <= soon) {
+            passed.ids.insert(held.id());
+            continue;
+        }
         // A handle on a collection, not a copy: serialized as it is, a write
         // waiting meanwhile.
         let value: KiviDBValue = held.value().to_value();
-        if too_large(&value) {
+        let in_memory = document_size(&value);
+        if too_large(&value, in_memory) {
             passed.ids.insert(held.id());
             continue;
         }
@@ -551,6 +587,8 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
             kind,
             len,
             db: identity,
+            due,
+            in_memory,
         };
         written.push((db, held, at));
         if bytes >= BATCH_BYTES {
@@ -660,6 +698,8 @@ fn swap(store: &Store, db: usize, held: EntryRef, at: Written) -> bool {
         kind: at.kind,
         len: at.len,
         record_of: None,
+        due: at.due,
+        in_memory: at.in_memory,
     };
     let done = {
         let _command = crate::command_gate::enter();

@@ -838,6 +838,11 @@ fn collections_against_a_model(conn: &mut Conn, who: usize, until: Instant) -> u
             5 | 6 => {
                 sets[k].insert(new.clone());
                 assert_eq!(number(conn, &format!("SADD {s} {new}")), 1, "{s}");
+                // Half of them have deadlines of their own.
+                if k % 2 == 1 {
+                    let set = conn.cmd(&format!("SEXPIRE {s} 100000 MEMBERS 1 {new}"));
+                    assert_eq!(set, "[1]", "{s}");
+                }
             }
             7 if !sets[k].is_empty() => {
                 let gone = sets[k].pop_first().unwrap();
@@ -889,6 +894,10 @@ fn collections_against_a_model(conn: &mut Conn, who: usize, until: Instant) -> u
                     is_new,
                     "{h}"
                 );
+                if k % 2 == 1 {
+                    let set = conn.cmd(&format!("HEXPIRE {h} 100000 FIELDS 1 {field}"));
+                    assert_eq!(set, "[1]", "{h}");
+                }
             }
             15 => {
                 let field = format!("f{}", next(&mut seed) % 40);
@@ -1293,5 +1302,164 @@ fn an_index_meets_a_document_it_could_not_read_later() {
             let found = conn.args(&["FT.SEARCH", "a", query, "NOCONTENT"]);
             assert_eq!(found, "[1 alter:1]", "{io}: {query}");
         }
+    }
+}
+/// A hash or a set on disk comes back when a field or a member of it is due, and
+/// not before: what is due goes at its time, wherever the key went meanwhile, and
+/// a replica is told.
+#[test]
+fn fields_on_disk_go_when_they_are_due() {
+    const KEYS: usize = 300;
+    for io in io_models() {
+        let server = Server::start(io, &["--appendonly", "yes"]);
+        let replica = Server::start(io, &[]);
+        let (mut conn, mut copy) = (server.conn(), replica.conn());
+        let line = format!("REPLICAOF 127.0.0.1 {}", server.port);
+        assert_eq!(copy.cmd(&line), "OK");
+        wait_until("the replica to be in step", || {
+            copy.cmd("INFO replication")
+                .contains("master_link_status:up")
+        });
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        let long = value(1);
+        for i in 0..KEYS {
+            conn.cmd(&format!("HSET h{i} stays {long} goes 1"));
+            conn.cmd(&format!("HPEXPIRE h{i} 9000 FIELDS 1 goes"));
+            conn.cmd(&format!("SADD s{i} {long} goes"));
+            conn.cmd(&format!("SPEXPIRE s{i} 9000 MEMBERS 1 goes"));
+            conn.cmd(&format!("HSET whole{i} goes {long}"));
+            conn.cmd(&format!("HPEXPIRE whole{i} 9000 FIELDS 1 goes"));
+        }
+        conn.cmd(&format!("HSET later stays {long} goes 1"));
+        conn.cmd("HEXPIRE later 1000 FIELDS 1 goes");
+        let set = Instant::now();
+        let keys: Vec<String> = (0..KEYS)
+            .flat_map(|i| [format!("h{i}"), format!("s{i}"), format!("whole{i}")])
+            .chain(["later".into()])
+            .collect();
+        for some in keys.chunks(100) {
+            conn.cmd(&format!("DEBUG TIER DEMOTE {}", some.join(" ")));
+        }
+        let all = keys.len() as i64;
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), all, "{io}");
+        let read = number(&mut conn, "DEBUG TIER PROMOTED");
+        // Elsewhere since, still on disk.
+        assert_eq!(conn.cmd("RENAME h0 renamed"), "OK");
+        assert_eq!(conn.cmd("MOVE s0 1"), "1");
+        assert_eq!(conn.cmd("SWAPDB 0 2"), "OK");
+        assert_eq!(conn.cmd("SELECT 2"), "OK");
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), all, "{io}");
+        assert!(set.elapsed() < Duration::from_secs(8), "too slow a machine");
+        assert_eq!(number(&mut conn, "DEBUG TIER PROMOTED"), read, "{io}");
+        assert_eq!(info(&mut conn, "expired_subkeys:"), 0, "{io}");
+        wait_until("those that are due to go", || {
+            info(&mut conn, "expired_subkeys:") == 3 * KEYS as i64
+        });
+        assert!(set.elapsed() >= Duration::from_secs(8), "{io}");
+        // One still on disk, read by nothing.
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 1, "{io}");
+        let back = number(&mut conn, "DEBUG TIER PROMOTED") - read;
+        assert_eq!(back, all - 1, "{io}");
+        conn.cmd("SET last v");
+        copy.cmd("SELECT 2");
+        wait_until("the replica to have the last", || {
+            copy.cmd("GET last") == "v"
+        });
+        for conn in [&mut conn, &mut copy] {
+            assert_eq!(number(conn, "DBSIZE"), 2 * KEYS as i64 + 1, "{io}");
+            for key in ["renamed", "h1", "h299"] {
+                assert_eq!(
+                    conn.cmd(&format!("HGETALL {key}")),
+                    format!("[stays {long}]")
+                );
+            }
+            assert_eq!(conn.cmd("SMEMBERS s1"), format!("[{long}]"), "{io}");
+            assert_eq!(conn.cmd("HGET later goes"), "1", "{io}");
+            assert_eq!(conn.cmd("SELECT 1"), "OK");
+            assert_eq!(conn.cmd("SMEMBERS s0"), format!("[{long}]"), "{io}");
+        }
+    }
+}
+
+/// Fields that are due while their values go to disk and come back all the time go
+/// once each, and the others stay.
+#[test]
+fn fields_are_due_while_values_go_and_come_back() {
+    for io in io_models() {
+        let server = Server::start(io, &["--appendonly", "yes"]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+        let count = std::sync::atomic::AtomicI64::new(0);
+        let until = Instant::now() + Duration::from_secs(9);
+        std::thread::scope(|scope| {
+            for who in 0..4 {
+                let (mut conn, count) = (server.conn(), &count);
+                scope.spawn(move || {
+                    // How many fields of each hash have no deadline.
+                    let mut kept: Vec<i64> = Vec::new();
+                    while Instant::now() < until {
+                        let n = kept.len();
+                        let h = format!("h{who}:{n}");
+                        conn.cmd(&format!("HSET {h} stays {} goes 1", value(n)));
+                        // Far enough for it to go to disk before.
+                        let ms = 5500 + n % 3000;
+                        let set = conn.cmd(&format!("HPEXPIRE {h} {ms} FIELDS 1 goes"));
+                        assert_eq!(set, "[1]");
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        kept.push(1);
+                        // One made before, about when its field is due.
+                        let old = n * 2 / 5;
+                        let new = conn.cmd(&format!("HSET h{who}:{old} f{n} 1"));
+                        assert_eq!(new, "1");
+                        kept[old] += 1;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    std::thread::sleep(Duration::from_secs(10));
+                    for (k, kept) in kept.into_iter().enumerate() {
+                        assert_eq!(number(&mut conn, &format!("HLEN h{who}:{k}")), kept);
+                    }
+                });
+            }
+        });
+        let went = count.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(info(&mut conn, "expired_subkeys:"), went, "{io}");
+        let demoted = number(&mut conn, "DEBUG TIER DEMOTED");
+        assert!(demoted > went, "{io}: {demoted} of {went}");
+    }
+}
+
+/// A document whose text is short and which takes much more in memory counts for
+/// that.
+#[test]
+fn an_index_counts_what_documents_take_in_memory() {
+    const DOCS: usize = 1000;
+    let nulls = vec!["null"; 1000].join(",");
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        for i in 0..DOCS {
+            let set = conn.cmd(&format!("JSON.SET j{i} $ {{\"n\":{i},\"x\":[{nulls}]}}"));
+            assert_eq!(set, "OK");
+        }
+        let before = info(&mut conn, "used_memory:");
+        for from in (0..DOCS).step_by(100) {
+            let keys: Vec<String> = (from..from + 100).map(|i| format!("j{i}")).collect();
+            let went = number(&mut conn, &format!("DEBUG TIER DEMOTE {}", keys.join(" ")));
+            assert_eq!(went, 100, "{io}");
+        }
+        let after = info(&mut conn, "used_memory:");
+        assert!(before - after > 20 << 20, "{io}: {before}, {after}");
+        // Twice their text would fit.
+        let limit = after + (12 << 20);
+        assert_eq!(conn.cmd(&format!("CONFIG SET maxmemory {limit}")), "OK");
+        let made = conn.cmd("FT.CREATE i ON JSON PREFIX 1 j SCHEMA $.n AS n NUMERIC");
+        assert!(made.starts_with("-OOM"), "{io}: {made}");
+        assert_eq!(
+            conn.cmd(&format!("CONFIG SET maxmemory {}", before * 2)),
+            "OK"
+        );
+        let made = conn.cmd("FT.CREATE i ON JSON PREFIX 1 j SCHEMA $.n AS n NUMERIC");
+        assert_eq!(made, "OK", "{io}");
     }
 }

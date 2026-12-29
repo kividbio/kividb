@@ -3133,6 +3133,8 @@ mod tests {
                                 kind: Kind::String,
                                 len: value.len() as u32,
                                 record_of: None,
+                                due: None,
+                                in_memory: 0,
                             };
                             let snapshot = (meanwhile == 1).then(|| map.get_ref(&key));
                             if meanwhile == 0 {
