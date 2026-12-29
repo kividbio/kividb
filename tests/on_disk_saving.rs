@@ -1,0 +1,332 @@
+// tests/on_disk_saving.rs
+//
+// What is saved and sent of a dataset whose values are on disk: a snapshot, a
+// full sync and the base of an AOF have every key with its value, as if all of
+// them were in memory, whatever is written meanwhile.
+#![cfg(debug_assertions)]
+#![allow(clippy::disallowed_methods)]
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Server {
+    child: Child,
+    port: u16,
+    dir: std::sync::Arc<tempfile::TempDir>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Conn(BufReader<TcpStream>);
+
+impl Conn {
+    fn send(&mut self, line: &str) {
+        let args: Vec<&str> = line.split_whitespace().collect();
+        let mut out = format!("*{}\r\n", args.len());
+        for arg in args {
+            out += &format!("${}\r\n{arg}\r\n", arg.len());
+        }
+        self.0.get_mut().write_all(out.as_bytes()).unwrap();
+    }
+
+    /// The next reply, on one line: a list as `[a b]`.
+    fn read(&mut self) -> String {
+        let mut line = String::new();
+        assert!(self.0.read_line(&mut line).unwrap() > 0, "closed");
+        let (kind, rest) = line.trim_end().split_at(1);
+        match kind {
+            "$" if rest == "-1" => "(nil)".into(),
+            "$" => {
+                let mut bytes = vec![0; rest.parse::<usize>().unwrap() + 2];
+                self.0.read_exact(&mut bytes).unwrap();
+                bytes.truncate(bytes.len() - 2);
+                String::from_utf8(bytes).unwrap()
+            }
+            "*" if rest == "-1" => "(nil)".into(),
+            "*" => {
+                let n = rest.parse::<usize>().unwrap();
+                let items: Vec<String> = (0..n).map(|_| self.read()).collect();
+                format!("[{}]", items.join(" "))
+            }
+            _ => line.trim_end().trim_start_matches(['+', ':']).into(),
+        }
+    }
+
+    fn cmd(&mut self, line: &str) -> String {
+        self.send(line);
+        self.read()
+    }
+}
+
+impl Server {
+    fn start(io: &str, extra: &[&str]) -> Server {
+        Self::start_in(std::sync::Arc::new(tempfile::tempdir().unwrap()), io, extra)
+    }
+
+    fn start_in(dir: std::sync::Arc<tempfile::TempDir>, io: &str, extra: &[&str]) -> Server {
+        let (child, port) = common::start_verified(|port| {
+            Command::new(env!("CARGO_BIN_EXE_kividb"))
+                .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
+                .args(["--enable-debug-command", "yes", "--threads", "3"])
+                .args(["--io-model", io])
+                .args(extra)
+                .current_dir(dir.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        });
+        Server { child, port, dir }
+    }
+
+    fn conn(&self) -> Conn {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        Conn(BufReader::new(stream))
+    }
+}
+
+fn io_models() -> &'static [&'static str] {
+    if cfg!(target_os = "linux") {
+        &["uring", "tokio"]
+    } else {
+        &["tokio"]
+    }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < until, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn number(conn: &mut Conn, line: &str) -> i64 {
+    let reply = conn.cmd(line);
+    reply.parse().unwrap_or_else(|_| panic!("{line}: {reply}"))
+}
+
+fn info(conn: &mut Conn, name: &str) -> i64 {
+    let all = conn.cmd("INFO all");
+    let line = all.lines().find_map(|line| line.strip_prefix(name));
+    line.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
+}
+
+fn value(i: usize) -> String {
+    format!("{i}:{}", "v".repeat(1000 + i % 100))
+}
+
+/// Every kind of value that goes to disk, some with a time to live, some kept out
+/// of eviction, some renamed since.
+fn fill(conn: &mut Conn) -> Vec<String> {
+    let long = value(3);
+    assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+    for line in [
+        format!("SET text {long}"),
+        format!("SET timed {long} PXAT 9999999999999"),
+        format!("RPUSH list a {long} b"),
+        format!("SADD set x y {long}"),
+        format!("ZADD zset 1.5 a -inf {long} inf c"),
+        format!("HSET hash f 1 g {long}"),
+        format!("HSET fields f 1 g {long}"),
+        "HPEXPIREAT fields 9999999999999 FIELDS 1 f".into(),
+        format!("SADD members x y {long}"),
+        "SPEXPIREAT members 9999999999999 MEMBERS 1 x".into(),
+        format!("XADD stream 1-1 f {long}"),
+        "XGROUP CREATE stream g 0".into(),
+        "XREADGROUP GROUP g c STREAMS stream >".into(),
+        format!("JSON.SET json $ {{\"a\":[1,2.5,null,\"{long}\"]}}"),
+        format!("ARSET array 7 {long}"),
+        "BF.RESERVE bloom 0.01 100".into(),
+        "BF.ADD bloom x".into(),
+        "CF.ADD cuckoo x".into(),
+        "CMS.INITBYDIM sketch 100 5".into(),
+        "CMS.INCRBY sketch x 7".into(),
+        "TS.CREATE series RETENTION 1000 LABELS k v".into(),
+        "TS.MADD series 1 1 series 2 2 series 900 3".into(),
+        format!("HSET before f {long}"),
+        format!("SET other {long}"),
+        "PEXPIREAT hash 9999999999999".into(),
+        "PEXPIREAT series 9999999999999".into(),
+        "BLESS SET list NO-EVICT".into(),
+    ] {
+        let reply = conn.cmd(&line);
+        assert!(!reply.starts_with('-'), "{line}: {reply}");
+    }
+    let big: Vec<String> = (0..2000).map(|i| format!("m{i}")).collect();
+    conn.cmd(&format!("SADD table {}", big.join(" ")));
+    conn.cmd(&format!("SET large {}", "L".repeat(3 << 20)));
+    conn.cmd("RENAME before after");
+    let keys = conn.cmd("KEYS *");
+    let keys: Vec<String> = keys[1..keys.len() - 1]
+        .split(' ')
+        .map(String::from)
+        .collect();
+    let went = number(conn, &format!("DEBUG TIER DEMOTE {}", keys.join(" ")));
+    assert_eq!(went, keys.len() as i64);
+    // Another key's record from here on, and one in another database.
+    assert_eq!(conn.cmd("RENAME other renamed"), "OK");
+    assert_eq!(conn.cmd("MOVE text 1"), "1");
+    assert_eq!(number(conn, "DEBUG TIER RECORDS"), went);
+    keys
+}
+
+/// What there is: each key's type, time to live, mark and value.
+fn dataset(conn: &mut Conn) -> Vec<String> {
+    let mut all = Vec::new();
+    for db in [1, 0] {
+        assert_eq!(conn.cmd(&format!("SELECT {db}")), "OK");
+        let keys = conn.cmd("KEYS *");
+        let mut keys: Vec<&str> = keys[1..keys.len() - 1].split(' ').collect();
+        keys.sort_unstable();
+        for key in keys.into_iter().filter(|key| !key.is_empty()) {
+            let of = ["TYPE", "PEXPIRETIME", "DEBUG DIGEST-VALUE", "BLESS GET"];
+            let of = of.map(|ask| conn.cmd(&format!("{ask} {key}")));
+            all.push(format!("{db} {key} {}", of.join(" ")));
+        }
+    }
+    all
+}
+
+fn in_step(conn: &mut Conn) {
+    wait_until("the replica to be in step", || {
+        conn.cmd("INFO replication")
+            .contains("master_link_status:up")
+    });
+}
+
+/// A snapshot, plain and compressed, a full sync and an AOF's base have what is on
+/// disk, and nothing is read back into memory for them.
+#[test]
+fn what_is_on_disk_is_saved_and_sent() {
+    for io in io_models() {
+        for compressed in ["no", "yes"] {
+            let extra = ["--rdbcompression", compressed];
+            let server = Server::start(io, &extra);
+            let mut conn = server.conn();
+            fill(&mut conn);
+            let records = number(&mut conn, "DEBUG TIER RECORDS");
+            assert_eq!(conn.cmd("SAVE"), "OK", "{io} {compressed}");
+            let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+            let dump = |dir: &tempfile::TempDir| dir.path().join("dump.kdb");
+            std::fs::copy(dump(&server.dir), dump(&dir)).unwrap();
+            let copy = Server::start(io, &extra);
+            let mut replica = copy.conn();
+            replica.cmd(&format!("REPLICAOF 127.0.0.1 {}", server.port));
+            in_step(&mut replica);
+            assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), records, "{io}");
+            assert_eq!(number(&mut conn, "DEBUG TIER PROMOTED"), 0, "{io}");
+            let loaded = Server::start_in(dir, io, &extra);
+            // Read last: it reads all of it back.
+            let (synced, loaded) = (dataset(&mut replica), dataset(&mut loaded.conn()));
+            let all = dataset(&mut conn);
+            assert_eq!(all.len(), 19, "{all:?}");
+            assert!(all.iter().any(|key| key.contains("NO-EVICT")), "{all:?}");
+            assert_eq!(loaded, all, "{io} {compressed}");
+            assert_eq!(synced, all, "{io} {compressed}");
+        }
+    }
+}
+
+/// A rewritten AOF, and the server started from it.
+#[test]
+fn what_is_on_disk_is_in_a_rewritten_log() {
+    for io in io_models() {
+        let mut server = Server::start(io, &["--appendonly", "yes"]);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        conn.cmd("BGREWRITEAOF");
+        wait_until("the rewrite", || {
+            info(&mut conn, "aof_last_rewrite_time_ms:") >= 0
+        });
+        assert_eq!(number(&mut conn, "DEBUG TIER PROMOTED"), 0, "{io}");
+        conn.cmd("SET since v");
+        let all = dataset(&mut conn);
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+        let again = Server::start_in(server.dir.clone(), io, &["--appendonly", "yes"]);
+        assert_eq!(dataset(&mut again.conn()), all, "{io}");
+    }
+}
+
+/// A snapshot has the dataset as it was when it began, whatever becomes of the keys
+/// while it reads their records: their records are other keys' by then, or gone.
+#[test]
+fn a_snapshot_keeps_what_it_began_with() {
+    const KEYS: usize = 400;
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let (mut conn, mut other) = (server.conn(), server.conn());
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        for i in 0..KEYS {
+            conn.cmd(&format!("SET k{i} {}", value(i)));
+            conn.cmd(&format!("HSET h{i} n {i} t {}", value(i)));
+            conn.cmd(&format!("DEBUG TIER DEMOTE k{i} h{i}"));
+        }
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 30"), "OK");
+        conn.send("SAVE");
+        std::thread::sleep(Duration::from_millis(100));
+        // Four ways for a record to be let go of or to change hands.
+        for i in 0..KEYS {
+            let line = match i % 4 {
+                0 => format!("DEL k{i} h{i}"),
+                1 => format!("SET k{i} other"),
+                2 => format!("RENAME k{i} gone{i}"),
+                _ => format!("MOVE h{i} 1"),
+            };
+            other.cmd(&line);
+        }
+        // New records, in the places of those that went.
+        for i in 0..KEYS {
+            other.cmd(&format!("SET new{i} {}", value(i + 7)));
+            other.cmd(&format!("DEBUG TIER DEMOTE new{i}"));
+        }
+        assert_eq!(conn.read(), "OK", "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 0"), "OK");
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let from = server.dir.path().join("dump.kdb");
+        std::fs::copy(from, dir.path().join("dump.kdb")).unwrap();
+        let loaded = Server::start_in(dir, io, &[]);
+        let mut loaded = loaded.conn();
+        assert_eq!(number(&mut loaded, "DBSIZE"), 2 * KEYS as i64, "{io}");
+        for i in 0..KEYS {
+            assert_eq!(loaded.cmd(&format!("GET k{i}")), value(i), "{io}");
+            let all = format!("[{i} {}]", value(i));
+            assert_eq!(loaded.cmd(&format!("HMGET h{i} n t")), all, "{io}");
+        }
+        assert_eq!(other.cmd("FLUSHALL"), "OK");
+        assert_eq!(number(&mut other, "DEBUG TIER RECORDS"), 0, "{io}");
+    }
+}
+
+/// A value that cannot be read fails the snapshot, and the one before it stays.
+#[test]
+fn a_snapshot_that_cannot_read_a_value_fails() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        assert_eq!(conn.cmd("SAVE"), "OK", "{io}");
+        let dump = server.dir.path().join("dump.kdb");
+        let before = std::fs::read(&dump).unwrap();
+        conn.cmd("SET one more");
+        assert_eq!(conn.cmd("DEBUG TIER FAIL 1"), "OK");
+        let failed = conn.cmd("SAVE");
+        assert!(failed.starts_with('-'), "{io}: {failed}");
+        assert!(std::fs::read(&dump).unwrap() == before, "{io}");
+        assert_eq!(conn.cmd("SAVE"), "OK", "{io}");
+        assert!(std::fs::read(&dump).unwrap() != before, "{io}");
+    }
+}
