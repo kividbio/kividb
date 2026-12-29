@@ -852,7 +852,7 @@ pub fn spawn_active_expire_task(
                 if threshold > 0 && took >= threshold {
                     latency.record("expire-cycle", took.min(u32::MAX as u64) as u32);
                 }
-                crate::field_expiry::sweep(&store, &index_store);
+                crate::field_expiry::sweep_in_turn(&store, &index_store);
             }
         });
     }

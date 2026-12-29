@@ -16,6 +16,14 @@ pub struct OnDisk {
     /// The key hash and database the record was written for, if they are not
     /// the ones of the key that has it now: it was renamed or moved since.
     pub record_of: Option<(u64, u16)>,
+    /// When the first field of a [`Kind::HashEx`], or member of a
+    /// [`Kind::SetEx`], is due: the sweep of those (`field_expiry`) has the
+    /// value read back then, and not before. `None` for every other kind.
+    pub due: Option<crate::types::FieldDeadline>,
+    /// About how much a [`Kind::Json`] takes in memory, which its record does not
+    /// tell: `[null,null]` is short, and its values are not. 0 for every other
+    /// kind.
+    pub in_memory: u32,
 }
 
 /// A value on disk, as a lookup gives it: no more than its key's entry, so
@@ -69,6 +77,24 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Whether what it holds may have deadlines of its own: its entry keeps the
+    /// first of them ([`OnDisk::due`]).
+    #[inline]
+    pub(super) fn has_deadlines(self) -> bool {
+        matches!(self, Kind::HashEx | Kind::SetEx)
+    }
+
+    /// How many bytes its entry on disk keeps for this kind alone:
+    /// [`OnDisk::due`], or [`OnDisk::in_memory`].
+    #[inline]
+    pub(super) fn own_bytes(self) -> usize {
+        match self {
+            Kind::HashEx | Kind::SetEx => 8,
+            Kind::Json => 4,
+            _ => 0,
+        }
+    }
+
     /// Every kind, each at its own number.
     pub const ALL: [Kind; 17] = [
         Kind::String,
