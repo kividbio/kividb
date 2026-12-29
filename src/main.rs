@@ -884,7 +884,10 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
     let dict_store = vector::new_dict_store();
     vector::register_dict_store(&index_store, &dict_store);
     let ts_index = store::new_ts_index();
-    let pubsub = crate::pubsub::PubSubHub::with_limits(&config.client_output_buffer_limit);
+    let pubsub = crate::pubsub::PubSubHub::with_limits_and_backpressure(
+        &config.client_output_buffer_limit,
+        config.pubsub_backpressure,
+    );
     let shutdown = Arc::new(AtomicBool::new(false));
     let repl_state = Arc::new(ReplState::from_config(&config));
     let acl_store = acl::new_acl_store(&config.requirepass);
@@ -1853,7 +1856,10 @@ async fn async_main_tokio(
     let dict_store = vector::new_dict_store();
     vector::register_dict_store(&index_store, &dict_store);
     let ts_index = store::new_ts_index();
-    let pubsub = crate::pubsub::PubSubHub::with_limits(&config.client_output_buffer_limit);
+    let pubsub = crate::pubsub::PubSubHub::with_limits_and_backpressure(
+        &config.client_output_buffer_limit,
+        config.pubsub_backpressure,
+    );
     // Unbounded: a bounded AOF queue drops durability records under load.
     let (aof_tx, aof_rx) = aof::queue();
     // Reachable from the replication applier, which is built too deep to be
@@ -2531,17 +2537,25 @@ async fn async_main_tokio(
                 // connections already open keep running, and a write one made
                 // after the snapshot's cut was acknowledged and then lost.
                 let ended = crate::cpus::spawn_blocking(move || {
-                    crate::shutdown::Final {
+                    let ended = crate::shutdown::Final {
                         store: &store_c,
                         index_store: &index_c,
                         repl_state: &repl_c,
                         hub_tx: &hub_c,
                     }
-                    .run(m, by_command)
+                    .run(m, by_command);
+                    // From here, not from the task that waits for this: every
+                    // worker may be at the command gate, which stays closed,
+                    // with none left to run that task.
+                    if matches!(ended, crate::shutdown::Ended::Exit) {
+                        unsafe { libc::_exit(0) }
+                    }
+                    ended
                 })
                 .await;
                 match ended {
-                    Ok(crate::shutdown::Ended::Exit) => unsafe { libc::_exit(0) },
+                    // Not reached: that thread has ended the process.
+                    Ok(crate::shutdown::Ended::Exit) => {}
                     // Aborted, or failed at a client's request: undone, and
                     // the server runs on.
                     Ok(crate::shutdown::Ended::KeepRunning) => attempting.store(false, Relaxed),

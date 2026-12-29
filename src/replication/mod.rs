@@ -2794,6 +2794,22 @@ const RESYNC_NO_AOF_MAGIC: &str = "kividb-resync 2";
 /// written for.
 pub type DumpFingerprint = (u64, u64);
 
+/// A hash of the whole of the file at `path`. A dump's fingerprint is the same
+/// for two that differ in the middle only, a value of the same length written over;
+/// a point is gone on from only with every byte of its dump there.
+fn whole_hash(path: &str) -> std::io::Result<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(hasher.digest()),
+            n => hasher.update(&buf[..n]),
+        }
+    }
+}
+
 /// How much of each end of a dump its fingerprint hashes.
 const FINGERPRINT_EDGE: usize = 64 * 1024;
 
@@ -3052,8 +3068,10 @@ fn save_dataset_with(
     };
     if let Some((magic, repl_id, offset, db, role)) = saved
         && let Ok((len, hash)) = dump_fingerprint("dump.kdb")
+        && let Ok(whole) = whole_hash("dump.kdb")
     {
-        let text = format!("{magic}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n");
+        // Older releases read the first seven lines.
+        let text = format!("{magic}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n{whole}\n");
         let tmp = format!("{RESYNC_PATH}.tmp");
         let write_ok = (|| -> std::io::Result<()> {
             use std::io::Write;
@@ -3133,6 +3151,19 @@ fn saved_point_with(
         log_info!(
             "Replication: {path} was saved for another dump than the one loaded — \
              not continuing from it"
+        );
+        return None;
+    }
+    // Not there in a point an older release saved, which had none without an AOF.
+    let whole: Option<u64> = match lines.next() {
+        Some(line) => Some(line.parse().ok()?),
+        None if magic == RESYNC_NO_AOF_MAGIC => return None,
+        None => None,
+    };
+    let dump = path.strip_suffix(".repl").unwrap_or(path);
+    if whole.is_some_and(|whole| !whole_hash(dump).is_ok_and(|now| now == whole)) {
+        log_info!(
+            "Replication: {path} was saved for a dump that differs from the one there —              not continuing from it"
         );
         return None;
     }
@@ -3228,12 +3259,15 @@ mod dump_fingerprint_tests {
         let point = dir.path().join("dump.kdb.repl");
         let point_str = point.to_str().unwrap();
         let repl_id = "b".repeat(40);
-        let fp = (1234, 5678);
+        let dump = dir.path().join("dump.kdb");
+        std::fs::write(&dump, vec![7u8; 300_000]).unwrap();
+        let fp = dump_fingerprint(dump.to_str().unwrap()).unwrap();
+        let whole = whole_hash(dump.to_str().unwrap()).unwrap();
 
         std::fs::write(
             &point,
             format!(
-                "{RESYNC_NO_AOF_MAGIC}\n{repl_id}\n200\n0\n{}\n{}\nmaster\n",
+                "{RESYNC_NO_AOF_MAGIC}\n{repl_id}\n200\n0\n{}\n{}\nmaster\n{whole}\n",
                 fp.0, fp.1
             ),
         )
@@ -3242,6 +3276,27 @@ mod dump_fingerprint_tests {
         assert!(saved_point(point_str, fp, false).is_none());
         let loaded = saved_point_with(point_str, fp, true, true).unwrap();
         assert_eq!((loaded.repl_id, loaded.offset), (repl_id, 200));
+
+        // A dump that differs in one byte in the middle, where its fingerprint does
+        // not look.
+        let mut other = vec![7u8; 300_000];
+        other[150_000] = 8;
+        std::fs::write(&dump, other).unwrap();
+        assert_eq!(dump_fingerprint(dump.to_str().unwrap()).unwrap(), fp);
+        assert!(saved_point_with(point_str, fp, true, true).is_none());
+    }
+
+    /// The stream before a restart is continued up to the saved offset, and not a
+    /// byte further.
+    #[test]
+    fn a_saved_stream_is_continued_up_to_its_point() {
+        let state = ReplState::new_master();
+        let saved = "c".repeat(40);
+        *state.repl_id2.write() = Some((saved.clone(), 501));
+        assert!(state.continues_stream(&saved, 500));
+        assert!(state.continues_stream(&saved, 501));
+        assert!(!state.continues_stream(&saved, 502));
+        assert!(!state.continues_stream(&"d".repeat(40), 1));
     }
 }
 

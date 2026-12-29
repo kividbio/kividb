@@ -448,9 +448,16 @@ fn sort_pattern_value(ctx: &Ctx, pat: &[u8], elem: &[u8]) -> Option<Vec<u8>> {
 
 /// Whether `key`'s value is on disk and an index may want it under the name or
 /// in the database it is about to get: it is read back before anything
-/// changes, and the command runs again (`store::promote`).
+/// changes, and the command runs again (`store::promote`). A time series is in
+/// the index of labels, under its key's name.
 fn an_index_needs(ctx: &Ctx, db: usize, key: &[u8]) -> bool {
-    !ctx.index_store.none() && read_lock!(store::get_shard(&ctx.store[db], key)).want(key)
+    if !store::promote::on() {
+        return false;
+    }
+    let map = read_lock!(store::get_shard(&ctx.store[db], key));
+    let series = matches!(map.look(key), Some((ValueRef::OnDisk(disk), _))
+        if disk.at().kind == store::Kind::TimeSeries);
+    (series || !ctx.index_store.none()) && map.want(key)
 }
 
 /// What `RENAME` took from one key, put under `dst` in the same database:

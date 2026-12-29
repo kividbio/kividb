@@ -378,6 +378,52 @@ pub fn read_back(db: &super::Db, at: usize, key: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// How much [`read_all_back`] has in memory at once, about.
+const AT_ONCE: usize = 16 << 20;
+/// How many values it reads at once.
+const READS_AT_ONCE: usize = 64;
+/// How many keys it looks at, most of which may be in memory.
+const LOOKED_AT_ONCE: usize = 1024;
+
+/// Read back the values on disk of the first of `keys`, each with its database, all
+/// at once, waiting for them here: for the sweep of fields (`field_expiry`), and
+/// only those with one that is due at `now`. How many
+/// of the keys it looked at, one at least, how many it read, and why some could not
+/// be.
+pub fn read_all_back(
+    store: &Store,
+    keys: &[(usize, super::Key)],
+    now: crate::types::FieldDeadline,
+) -> (usize, usize, Vec<std::io::Error>) {
+    let mut reads = Vec::new();
+    let (mut looked, mut bytes) = (0, 0);
+    for (db, key) in keys {
+        if reads.len() == READS_AT_ONCE || bytes >= AT_ONCE || looked == LOOKED_AT_ONCE {
+            break;
+        }
+        let held = store
+            .get(*db)
+            .and_then(|db| crate::read_lock!(get_shard(db, key)).get_ref(key));
+        if let Some(held) = held
+            && let Some(at) = held.disk()
+            && at.due.is_some_and(|due| crate::types::field_due(due, now))
+            && let Ok(read) = Read::begin(store, held)
+        {
+            bytes += at.len as usize;
+            reads.push(read);
+        }
+        looked += 1;
+    }
+    let (mut failed, begun) = (Vec::new(), reads.len());
+    for read in reads {
+        let payload = read.payload.wait();
+        if let Err(e) = install(store, read.held, read.db, payload).0 {
+            failed.push(e);
+        }
+    }
+    (looked, begun, failed)
+}
+
 /// A value being read back.
 struct Read {
     held: EntryRef,
@@ -716,15 +762,14 @@ impl Reads {
     }
 }
 
-/// Whether a value of this kind can go to disk. Not a time series, which
-/// other keys may feed or be fed by, nor a vector set. Nor a hash or a set
-/// with deadlines of its own: the sweep that keeps them (`field_expiry`)
-/// looks at the value.
-fn goes_to_disk(kind: Kind) -> bool {
-    !matches!(
-        kind,
-        Kind::TimeSeries | Kind::VectorSet | Kind::HashEx | Kind::SetEx
-    )
+/// Whether a value can go to disk. Not a vector set, nor a time series that
+/// others feed or are fed by ([`super::demote::is_linked`]).
+fn goes_to_disk(value: super::ValueRef<'_>) -> bool {
+    match value {
+        super::ValueRef::VectorSet(_) => false,
+        super::ValueRef::TimeSeries(series) => !super::demote::is_linked(&series.read()),
+        _ => true,
+    }
 }
 
 /// The stand-in store, and all that follows from there being one.
@@ -753,12 +798,13 @@ pub fn demote_for_test(store: &Store, db: usize, key: &[u8]) -> std::io::Result<
         return Ok(false);
     };
     let kind = Kind::of(held.value());
-    if held.disk().is_some() || !goes_to_disk(kind) {
+    if held.disk().is_some() || !goes_to_disk(held.value()) {
         return Ok(false);
     }
     // Written anew, whatever is kept of it.
     drop(super::clean::take(held.id()));
     let value: KiviDBValue = held.value().to_value();
+    let in_memory = super::demote::document_size(&value);
     let payload = crate::snapshot::record_of(&value)?;
     drop(value);
     let extent = tier.append(Record {
@@ -774,6 +820,8 @@ pub fn demote_for_test(store: &Store, db: usize, key: &[u8]) -> std::io::Result<
         kind,
         len,
         record_of: None,
+        due: crate::field_expiry::earliest_of(held.value()),
+        in_memory,
     };
     let done = crate::write_lock!(get_shard(&store[db], key)).demote(held, at);
     if done.is_err() {

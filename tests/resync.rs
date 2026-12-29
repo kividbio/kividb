@@ -7541,9 +7541,9 @@ fn no_aof_master_point_rejects_mismatched_dir_dump_and_ahead_replica() {
     }
 
     // 4b. Replica ahead of the restored master point, and the restarted master
-    // first writes past the replica's offset before the replica reconnects:
-    // repl_id2 is capped at the saved offset + 1, so continues_stream still
-    // refuses +CONTINUE and forces a full sync.
+    // first writes past the replica's offset before the replica reconnects: a
+    // full sync all the same. (That the old stream is continued up to the saved
+    // offset only, `replication`'s own tests say.)
     {
         let mut master = Server::start(&[]);
         let port = master.port.to_string();

@@ -152,6 +152,7 @@ is logged for the directive it overrides. A flag given twice counts once, the la
 | `--tls-auth-clients <yes\|optional\|no>` | `yes` | Whether clients must present a certificate (only with `--tls-ca-cert-file`) |
 | `--tls-auth-clients-allowed-names <names>` | none | Names a client certificate's CN or DNS name must match; `*.` is one label |
 | `--update-check <yes\|no>` | `yes` | The [startup update check](#startup-update-check) |
+| `--pubsub-backpressure <disconnect\|drop>` | `disconnect` | What happens when a subscribed client hits `client-output-buffer-limit pubsub`; `CONFIG SET` takes it (see [Pub/Sub backpressure](#pubsub-backpressure)) |
 | `--lua-connection-affinity <yes\|no>` | `yes` | In a build with Lua, on io_uring: `yes` serves the connections that keep one hash tag (or one key) busy with pipelined scripts, as BullMQ's do, from one worker thread, and spreads the busy tags over the threads. Other connections stay where they are. `CONFIG SET` changes it at any time; `no` leaves every connection on the thread that accepted it. It does nothing in a build without Lua, on Tokio or for connections over TLS. See [Scripts](SCRIPTS.md#connections-of-a-busy-tag). `no`: a connection stays on the thread it was given when it was accepted, and one that has moved goes back at its next script. Changeable with `CONFIG SET`, written by `CONFIG REWRITE` |
 | `--lua-parallel-scripts <yes\|tags\|no>` | `yes` | Which scripts run beside other commands, in a build with Lua: `yes` a script whose `KEYS` all carry a hash tag, under its tags' locks, and a script that keeps to `KEYS` none of which has a tag, under those keys' locks; `tags` only the first kind, as 1.2.2 does, and keys without a tag stop being locked (at once, or, if such a script is running at the switch, at the next look of the thread that lets them go, within 15 s); `no` none, every script alone, as in Redis. In a build without Lua there are no scripts: the server starts at `no`, and `yes` or `tags` set at run time make commands take the locks of their keys' tags. `true` and `false` are taken for `yes` and `no`. Changeable with `CONFIG SET`, written by `CONFIG REWRITE`. See [Scripts](SCRIPTS.md) |
 
@@ -853,6 +854,28 @@ change is given the CPUs the process had at startup; a Kubernetes pod's exclusiv
 under the static CPU manager do not change while its container runs. Redis's `server-cpulist` binds the server's threads to a list of CPUs together,
 not one each; KiviDB accepts it, as it accepts Redis's other settings, and does nothing
 with it.
+
+### Pub/Sub backpressure
+
+`pubsub-backpressure` controls what happens when a subscribed client's output buffer reaches
+`client-output-buffer-limit pubsub` (by default `32mb 8mb 60`, or disabled with `0 0 0`):
+
+- **`disconnect`** (default, as in Redis): when a published message pushes the subscriber's
+  queued output at or above the hard limit, or when it stays at or above the soft limit for
+  longer than `soft_seconds`, the subscriber is disconnected (and counted in
+  `client_output_buffer_limit_disconnections`). `PUBLISH` counts the subscriber because the
+  message is queued before the connection is closed.
+- **`drop`**: when the subscriber is at or above the hard limit, or has been at or above the
+  soft limit for longer than `soft_seconds`, incoming published messages (`message`,
+  `pmessage`, `smessage` — including keyspace notifications, which are published messages)
+  are discarded whole rather than queued, and the subscriber stays connected. A single
+  message whose size is at or above the hard limit is dropped every time in `drop` mode
+  rather than queued. Replies to `SUBSCRIBE`, `UNSUBSCRIBE`, `PING`, and RESP3
+  client-tracking invalidations are never dropped. When `client-output-buffer-limit pubsub`
+  is `0 0 0`, no limit is enforced in either mode. In `drop` mode, `PUBLISH` / `SPUBLISH`
+  does not count a subscriber whose message was dropped; drops are counted globally in
+  `INFO stats` (`pubsub_dropped_messages`, reset by `CONFIG RESETSTAT`) and per client in
+  `CLIENT LIST` / `CLIENT INFO` (`pubsub-dropped`).
 
 ## TLS
 
