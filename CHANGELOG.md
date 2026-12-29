@@ -143,6 +143,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **32-bit builds** (i386 and other 32-bit targets) compile (#1280). CI builds one.
+
 - **Time series are found by their labels after a restart, whenever they were made.**
   `TS.QUERYINDEX`, `TS.MGET`, `TS.MRANGE`, `TS.MREVRANGE` and `TS.QUERYLABELS` find
   the series of the snapshot beside those made since.

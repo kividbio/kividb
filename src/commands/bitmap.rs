@@ -1117,7 +1117,7 @@ fn bitfield_set(bytes: &mut [u8], encoding: &str, bit_offset: usize, value: i64)
         None => return,
     };
     let val = value as u64;
-    debug_assert!(bytes.len() >= (bit_offset + bits as usize).div_ceil(8));
+    debug_assert!(bytes.len() as u64 >= (bit_offset as u64 + u64::from(bits)).div_ceil(8));
     for i in 0..bits as usize {
         let global_bit = bit_offset + i;
         let byte_i = global_bit / 8;

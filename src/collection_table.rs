@@ -16,7 +16,7 @@
 //! u32 vlen` when `LONG`, then `[u32 list position][u64 deadline]` when
 //! `TTL`, then the field and the value. A set entry is `[len:7|LONG:1]`,
 //! `u32 len` when `LONG`, then the member. A set member of at most seven
-//! bytes is no block at all: it lives in the slot, tagged by its low bit
+//! bytes (three on a 32-bit machine) is no block at all: it lives in the slot, tagged by its low bit
 //! (a block's address is a multiple of 8). A field, value or member is at
 //! most [`MAX_LEN`] bytes; a longer one is refused with [`TooLong`] before
 //! anything is allocated.
@@ -1000,8 +1000,9 @@ const ARRAY_SLACK: usize = 64 - 8;
 
 impl Array {
     fn layout(bits: u8) -> Layout {
-        let bytes = std::mem::size_of::<Group>()
+        let bytes = 1usize
             .checked_shl(u32::from(bits))
+            .and_then(|groups| groups.checked_mul(std::mem::size_of::<Group>()))
             .expect("a group array fits in memory");
         let (bytes, align) = if bytes <= crate::value_slab::CHUNK_MAX_BLOCK {
             (bytes, 64)
@@ -1350,11 +1351,12 @@ unsafe fn field_of<'a>(entry: *const u8) -> &'a [u8] {
     }
 }
 
-/// Members of up to this many bytes live in their slot.
-pub const INLINE_MEMBER: usize = 7;
+/// Members of up to this many bytes live in their slot, which is a pointer's
+/// size: 7, and 3 where a pointer has 32 bits.
+pub const INLINE_MEMBER: usize = std::mem::size_of::<*mut u8>() - 1;
 
 /// A member of at most [`INLINE_MEMBER`] bytes as its slot: low bit 1, its
-/// length at bits 1..4, its bytes at bits 8..64. No provenance: it is no
+/// length at bits 1..4, its bytes from bit 8 on. No provenance: it is no
 /// pointer. Two members are equal exactly when their encodings are.
 #[inline]
 fn inline_member(member: &[u8]) -> Option<*mut u8> {
@@ -1771,7 +1773,8 @@ impl Found {
 
 #[inline]
 fn grow_at(bits: u8, max_fill: u16) -> usize {
-    (SLOTS << bits) * usize::from(max_fill) / 1000
+    // The product is past 32 bits from some four million elements on.
+    (((SLOTS as u64) << bits) * u64::from(max_fill) / 1000) as usize
 }
 
 /// The fewest bits whose array holds `n` elements under `max_fill`.
@@ -4532,10 +4535,19 @@ mod tests {
         assert_eq!(live().1, chunks0);
     }
 
+    /// Also where the slots times the fill are more than 32 bits hold.
+    #[test]
+    fn the_fill_of_large_arrays() {
+        assert_eq!(grow_at(0, 875), 6);
+        assert_eq!(grow_at(20, 875), 6_422_528);
+        assert_eq!(grow_at(24, 875), 102_760_448);
+        assert_eq!(bits_for(6_000_000, 875), 20);
+    }
+
     #[test]
     fn pack7_is_a_copy() {
         let src = [0x01u8, 0x80, 0xff, 0x7f, 0x00, 0x42, 0x99];
-        for len in 0..=7 {
+        for len in 0..=INLINE_MEMBER {
             let mut bytes = [0u8; 8];
             bytes[..len].copy_from_slice(&src[..len]);
             assert_eq!(pack7(&src[..len]), u64::from_le_bytes(bytes), "{len}");
@@ -4568,7 +4580,8 @@ mod tests {
         assert_eq!(field_header_for(128, 1, false).size(), 2 + 8 + 129);
         assert_eq!(member_size(14), 15);
         assert_eq!(member_size(128), 133);
-        // Inline members: every length 0..=7, and they differ from longer ones.
+        // Inline members: every length to `INLINE_MEMBER`, and they differ from
+        // longer ones.
         let mut set = SetT::with_capacity_and_seed(0, 3);
         for len in 0..=9 {
             let m = &b"123456789"[..len];
@@ -4584,9 +4597,10 @@ mod tests {
             set.iter()
                 .filter(|m| matches!(m, MemberRef::Inline(..)))
                 .count(),
-            8
+            INLINE_MEMBER + 1
         );
-        assert_eq!(set.entry_bytes, 9 + 10);
+        let entries: usize = (INLINE_MEMBER + 1..=9).map(member_size).sum();
+        assert_eq!(set.entry_bytes, entries);
     }
 
     /// `allocation_size` is what the counting global allocator counts.
@@ -5800,7 +5814,8 @@ mod tests {
             .filter(|m| matches!(m, MemberRef::Inline(..)))
             .map(|m| m.to_vec())
             .collect();
-        assert_eq!(inline, members.iter().cloned().collect());
+        let short = members.iter().filter(|m| m.len() <= INLINE_MEMBER);
+        assert_eq!(inline, short.cloned().collect());
         assert_eq!(set.len(), members.len() + longer.len());
         set.check();
         for m in members.iter().chain(&longer) {
@@ -5852,7 +5867,10 @@ mod tests {
     #[test]
     fn lengths_over_the_limit_are_refused_before_allocating() {
         assert_eq!(check_len(MAX_LEN), Ok(()));
-        assert_eq!(check_len(MAX_LEN + 1), Err(TooLong));
+        // There is no longer one where a length has 32 bits.
+        if let Some(over) = MAX_LEN.checked_add(1) {
+            assert_eq!(check_len(over), Err(TooLong));
+        }
         TEST_MAX_LEN.with(|limit| limit.set(100));
         let (blocks0, ..) = live();
         let mut hash = HashT::with_capacity_and_seed(0, 31);
