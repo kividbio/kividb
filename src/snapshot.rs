@@ -8098,6 +8098,17 @@ pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
             write_active(&mut out, &stream)?;
         }
     }
+    let seed = match value {
+        KiviDBValue::Set(set) => set.read().table().map(|table| table.seed()),
+        KiviDBValue::SortedSet(set) => set.read().table().map(|table| table.seed()),
+        _ => None,
+    };
+    if let Some(seed) = seed {
+        out.push(RECORD_WITH_SEED);
+        seed.0
+            .iter()
+            .for_each(|part| out.extend_from_slice(&part.to_le_bytes()));
+    }
     let start = out.len();
     if serialize_value(value, &mut out).is_err() {
         // A type without a compact encoding: a snapshot of the one key.
@@ -8108,6 +8119,10 @@ pub fn record_of(value: &KiviDBValue) -> io::Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+/// A record that begins with what a set's table hashes with, four u64: a scan of
+/// it goes on where it was.
+const RECORD_WITH_SEED: u8 = 0xF6;
 
 /// A record that begins with when the consumers of a stream's groups were last
 /// handed entries ([`write_active`]): a byte no value begins with.
@@ -8131,6 +8146,12 @@ fn write_active(w: &mut impl Write, stream: &StreamInner) -> io::Result<()> {
 
 /// The value [`record_of`] wrote.
 pub fn value_of_record(record: &[u8]) -> Option<KiviDBValue> {
+    if let Some(rest) = record.strip_prefix(&[RECORD_WITH_SEED]) {
+        let (seed, rest) = rest.split_first_chunk::<32>()?;
+        let part = |i: usize| u64::from_le_bytes(seed[i * 8..][..8].try_into().unwrap());
+        let seed = crate::collection_table::Seed([0, 1, 2, 3].map(part));
+        return crate::collection_table::seeded(seed, || restore_kividb_payload(rest));
+    }
     let Some(mut rest) = record.strip_prefix(&[RECORD_WITH_ACTIVE]) else {
         return restore_kividb_payload(record);
     };

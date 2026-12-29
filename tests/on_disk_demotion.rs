@@ -996,3 +996,93 @@ fn a_stream_keeps_when_its_consumers_were_active() {
         assert_eq!(conn.cmd("DEBUG TIER PROMOTED"), "1", "{io}");
     }
 }
+
+/// A scan of a set that goes to disk between its pages finds every member that is
+/// there throughout.
+#[test]
+fn a_scan_goes_on_over_a_trip_to_disk() {
+    const MEMBERS: usize = 5000;
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        for i in 0..MEMBERS {
+            conn.send(&format!("SADD s member:{i}"));
+            conn.send(&format!("ZADD z {i} member:{i}"));
+        }
+        for _ in 0..2 * MEMBERS {
+            assert_eq!(conn.read(), "1");
+        }
+        for (command, key, step) in [("SSCAN", "s", 1), ("ZSCAN", "z", 2)] {
+            let mut cursor = "0".to_string();
+            let mut seen = std::collections::HashSet::new();
+            loop {
+                assert_eq!(conn.cmd(&format!("DEBUG TIER DEMOTE {key}")), "1", "{io}");
+                let page = conn.cmd(&format!("{command} {key} {cursor} COUNT 300"));
+                let page = page.trim_start_matches('[').trim_end_matches(']');
+                let (next, items) = page.split_once(" [").unwrap();
+                let items = items.split(' ').step_by(step);
+                seen.extend(items.filter(|item| !item.is_empty()).map(str::to_string));
+                cursor = next.to_string();
+                if cursor == "0" {
+                    break;
+                }
+            }
+            assert_eq!(seen.len(), MEMBERS, "{io}: {command}");
+        }
+    }
+}
+
+/// Databases that change places while collections in them are written, and go:
+/// every write that was answered is there.
+#[test]
+fn collections_go_while_databases_change_places() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let until = Instant::now() + Duration::from_secs(6);
+        // The keys are only ever in one of the two.
+        let added: Vec<usize> = std::thread::scope(|scope| {
+            let _stops = Stops(&stop);
+            scope.spawn(|| {
+                let mut conn = server.conn();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert_eq!(conn.cmd("SWAPDB 0 1"), "OK");
+                }
+            });
+            let writers: Vec<_> = (0..4)
+                .map(|who| {
+                    let mut conns = [server.conn(), server.conn()];
+                    assert_eq!(conns[1].cmd("SELECT 1"), "OK");
+                    scope.spawn(move || {
+                        let mut added = 0;
+                        while Instant::now() < until {
+                            let member = format!("{added}-{}", "m".repeat(40));
+                            // In whichever the key is at the time, or both.
+                            for conn in &mut conns {
+                                conn.cmd(&format!("RPUSHX l{who} {member}"));
+                            }
+                            if added == 0 {
+                                conns[0].cmd(&format!("RPUSH l{who} first"));
+                            }
+                            added += 1;
+                        }
+                        added
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert!(added.iter().all(|n| *n > 50), "{io}: {added:?}");
+        assert!(number(&mut conn, "DEBUG TIER DEMOTED") > 20, "{io}");
+        // Every value can be read back.
+        for db in 0..2 {
+            assert_eq!(conn.cmd(&format!("SELECT {db}")), "OK");
+            for who in 0..4 {
+                let len = conn.cmd(&format!("LLEN l{who}"));
+                assert!(!len.starts_with('-'), "{io}: {len}");
+            }
+        }
+    }
+}

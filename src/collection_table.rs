@@ -1879,6 +1879,38 @@ unsafe fn place_full<A: Memory>(
     }
 }
 
+/// See [`CollectionTable::seed`]. Good for this build of the server alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seed(pub [u64; 4]);
+
+const _: () = assert!(
+    std::mem::size_of::<ahash::RandomState>() == 32
+        && !std::mem::needs_drop::<ahash::RandomState>()
+);
+
+thread_local! {
+    static SEED: std::cell::RefCell<Option<ahash::RandomState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `make`, the tables it makes seeded with `seed`: for a collection read back
+/// from disk, whose scan goes on where it was (`tier`). A cursor is a place in the
+/// order of the hash.
+pub fn seeded<T>(seed: Seed, make: impl FnOnce() -> T) -> T {
+    /// Taken away however `make` ends.
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            SEED.set(None);
+        }
+    }
+    // SAFETY: as in `seed`: any four integers are a state.
+    let state = unsafe { std::mem::transmute::<[u64; 4], ahash::RandomState>(seed.0) };
+    SEED.set(Some(state));
+    let _unset = Unset;
+    make()
+}
+
 impl<K: Kind, A: Memory> Default for CollectionTable<K, A> {
     fn default() -> Self {
         Self::new()
@@ -1897,7 +1929,18 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
 
     /// Room for `n` elements before it grows.
     pub fn with_capacity(n: usize) -> Self {
-        Self::build(n, ahash::RandomState::new(), MAX_FILL)
+        Self::build(
+            n,
+            SEED.with_borrow(Option::clone).unwrap_or_default(),
+            MAX_FILL,
+        )
+    }
+
+    /// What the table hashes with: [`seeded`] makes another that places its
+    /// elements as this one does.
+    pub fn seed(&self) -> Seed {
+        // SAFETY: four integers, any of which are a state (asserted below).
+        Seed(unsafe { std::mem::transmute::<ahash::RandomState, [u64; 4]>(self.hasher.clone()) })
     }
 
     /// With the hash seeded from `seed`, for tests and measurements that
