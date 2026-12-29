@@ -73,12 +73,22 @@ impl Server {
     }
 
     fn start_in(dir: std::sync::Arc<tempfile::TempDir>, io: &str, extra: &[&str]) -> Server {
+        Self::start_with(dir, io, extra, &[])
+    }
+
+    fn start_with(
+        dir: std::sync::Arc<tempfile::TempDir>,
+        io: &str,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> Server {
         let (child, port) = common::start_verified(|port| {
             Command::new(env!("CARGO_BIN_EXE_kividb"))
                 .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
                 .args(["--enable-debug-command", "yes", "--threads", "3"])
                 .args(["--io-model", io])
                 .args(extra)
+                .envs(env.iter().copied())
                 .current_dir(dir.path())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -267,7 +277,9 @@ fn what_is_on_disk_is_in_a_rewritten_log() {
 fn a_snapshot_keeps_what_it_began_with() {
     const KEYS: usize = 400;
     for io in io_models() {
-        let server = Server::start(io, &[]);
+        let held_at = [("KIVIDB_TEST_FAILPOINTS", "snapshot-writing")];
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let server = Server::start_with(dir, io, &[], &held_at);
         let (mut conn, mut other) = (server.conn(), server.conn());
         assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
         for i in 0..KEYS {
@@ -276,8 +288,10 @@ fn a_snapshot_keeps_what_it_began_with() {
             conn.cmd(&format!("DEBUG TIER DEMOTE k{i} h{i}"));
         }
         assert_eq!(conn.cmd("DEBUG TIER SLOW 30"), "OK");
-        conn.send("SAVE");
-        std::thread::sleep(Duration::from_millis(100));
+        assert!(conn.cmd("BGSAVE").starts_with("Background"), "{io}");
+        // Captured, and none of the records read.
+        let held = server.dir.path().join("failpoint.snapshot-writing.1");
+        wait_until("the capture", || held.exists());
         // Four ways for a record to be let go of or to change hands.
         for i in 0..KEYS {
             let line = match i % 4 {
@@ -293,7 +307,12 @@ fn a_snapshot_keeps_what_it_began_with() {
             other.cmd(&format!("SET new{i} {}", value(i + 7)));
             other.cmd(&format!("DEBUG TIER DEMOTE new{i}"));
         }
-        assert_eq!(conn.read(), "OK", "{io}");
+        std::fs::remove_file(&held).unwrap();
+        wait_until("the save", || {
+            info(&mut conn, "rdb_bgsave_in_progress:") == 0
+        });
+        let how = conn.cmd("INFO persistence");
+        assert!(how.contains("rdb_last_bgsave_status:ok"), "{io}: {how}");
         assert_eq!(conn.cmd("DEBUG TIER SLOW 0"), "OK");
         let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
         let from = server.dir.path().join("dump.kdb");

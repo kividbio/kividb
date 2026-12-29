@@ -1124,6 +1124,8 @@ fn collections_go_while_databases_change_places() {
                 let mut conn = server.conn();
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     assert_eq!(conn.cmd("SWAPDB 0 1"), "OK");
+                    // For some to go in between.
+                    std::thread::sleep(Duration::from_millis(3));
                 }
             });
             let writers: Vec<_> = (0..4)

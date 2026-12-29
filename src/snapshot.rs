@@ -7716,6 +7716,9 @@ fn write_from_disk(
     let mut left = part.into_iter();
     let mut reading = VecDeque::new();
     let mut bytes = 0;
+    // The records in memory meanwhile are the snapshot's, as the rest of it is:
+    // not counted against `maxmemory`.
+    let mut not_counted = crate::memory_use::NotCounted::default();
     loop {
         while reading.len() < RECORDS_AT_ONCE && bytes < RECORD_BYTES_AT_ONCE {
             let Some(next) = left.next() else { break };
@@ -7723,6 +7726,7 @@ fn write_from_disk(
             bytes += len;
             reading.push_back((len, next.read()));
         }
+        not_counted.set(bytes);
         let Some((len, (entry, record))) = reading.pop_front() else {
             return Ok(());
         };
