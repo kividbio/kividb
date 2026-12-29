@@ -378,6 +378,53 @@ pub fn read_back(db: &super::Db, at: usize, key: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A key whose value is on disk, as a snapshot captured it: its entry, and its
+/// record held where it is. It is read once writes go on again, whatever became of
+/// the key.
+pub struct Captured {
+    held: EntryRef,
+    pinned: <crate::tier::Store as crate::tier::SegmentStore>::Pinned,
+}
+
+/// How long a snapshot's read may wait to be admitted: the clients' come first.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
+
+impl Captured {
+    /// Of `entry`, a key of the database at place `db`, whose shard is locked and
+    /// whose value is on disk.
+    pub fn new(entry: &super::EntryView<'_>, db: usize) -> Captured {
+        let held = entry.hold();
+        let tier = crate::tier::store().expect("a value on disk, and no store");
+        let at = held.disk().expect("a value on disk");
+        let (key_hash, db) = at
+            .record_of
+            .unwrap_or_else(|| (tier.record_hash(held.key()), identity_of(db)));
+        let expect = Expect {
+            key_hash,
+            db,
+            len: at.len,
+        };
+        let pinned = tier.pin(at.extent, expect);
+        Captured { held, pinned }
+    }
+
+    /// The key, and what its value takes on disk.
+    pub fn entry(&self) -> &EntryRef {
+        &self.held
+    }
+
+    pub fn on_disk_len(&self) -> usize {
+        self.held.disk().map_or(0, |at| at.len as usize)
+    }
+
+    /// Begin to read the record.
+    pub fn read(self) -> (EntryRef, Completion<Buf>) {
+        let tier = crate::tier::store().expect("a value on disk, and no store");
+        let payload = tier.read(self.pinned, Instant::now() + CAPTURE_TIMEOUT);
+        (self.held, payload)
+    }
+}
+
 /// How much [`read_all_back`] has in memory at once, about.
 const AT_ONCE: usize = 16 << 20;
 /// How many values it reads at once.
