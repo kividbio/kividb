@@ -10,8 +10,11 @@
 //! It is not a write to the dataset: nobody is told of it, and it goes to no
 //! log and no replica.
 //!
-//! Text values only, so far: a collection changes with its entry staying the
-//! same, so that the swap could not tell.
+//! A collection changes with its entry staying the same, so that the entry cannot
+//! tell: its writers do (`write_order::writes`). It is watched from before it is
+//! serialized until the swap. Not hashes and JSON documents, so far, which
+//! search indexes read, nor time series, vector sets, and hashes and sets with
+//! deadlines of their own.
 
 use super::clean::{self, Clean};
 use super::on_disk::OnDisk;
@@ -293,6 +296,15 @@ fn can_go(entry: &EntryView<'_>) -> bool {
     }
     match entry.value() {
         super::ValueRef::String(text) => text.len() >= MIN_SIZE,
+        super::ValueRef::List(_)
+        | super::ValueRef::Set(_)
+        | super::ValueRef::SortedSet(_)
+        | super::ValueRef::Stream(_)
+        | super::ValueRef::Array(_)
+        | super::ValueRef::Sketch(_) => true,
+        // There already.
+        super::ValueRef::OnDisk(_) => false,
+        // See the module.
         _ => false,
     }
 }
@@ -301,6 +313,7 @@ fn can_go(entry: &EntryView<'_>) -> bool {
 /// does.
 struct Written {
     extent: ExtentId,
+    kind: Kind,
     len: u32,
     /// The identity of the database it was written for.
     db: u16,
@@ -330,22 +343,40 @@ fn round(store: &Store) -> Round {
     let mut written: Vec<(usize, EntryRef, Written)> = Vec::new();
     let mut bytes = 0;
     let (mut tried, mut went) = (0, 0);
+    let mut watched = std::collections::HashSet::new();
     for (db, held) in crate::eviction::coldest(store, BATCH, can_go) {
         if let Some(clean) = clean::take(held.id()) {
             tried += 1;
             went += back(store, db, held, clean) as usize;
             continue;
         }
+        let kind = Kind::of(held.value());
+        if kind != Kind::String {
+            // One of each group in a round: to watch another would forget what
+            // was written to the first.
+            if !watched.insert(crate::write_order::write_group(held.key())) {
+                continue;
+            }
+            let watch = || crate::write_order::watch_writes(held.key());
+            if ordered(db, held.key(), watch).is_none() {
+                continue;
+            }
+        }
+        // A handle on a collection, not a copy: serialized as it is, a write
+        // waiting meanwhile.
         let value: KiviDBValue = held.value().to_value();
         let Ok(payload) = crate::snapshot::record_of(&value) else {
             continue;
         };
         drop(value);
+        if payload.len() < MIN_SIZE {
+            continue;
+        }
         let identity = identity_of(db);
         let record = Record {
             key_hash: tier.record_hash(held.key()),
             db: identity,
-            kind: Kind::String as u8,
+            kind: kind as u8,
             payload: &payload,
         };
         let extent = match tier.append(record) {
@@ -364,6 +395,7 @@ fn round(store: &Store) -> Round {
         let len = payload.len() as u32;
         let at = Written {
             extent,
+            kind,
             len,
             db: identity,
         };
@@ -468,7 +500,7 @@ fn swap(store: &Store, db: usize, held: EntryRef, at: Written) -> bool {
     let key: Box<[u8]> = held.key().into();
     let named = OnDisk {
         extent: at.extent,
-        kind: Kind::String,
+        kind: at.kind,
         len: at.len,
         record_of: None,
     };
@@ -484,6 +516,11 @@ fn swap(store: &Store, db: usize, held: EntryRef, at: Written) -> bool {
             return false;
         }
         let _order = crate::write_order::lock_keys(db, std::iter::once(&*key));
+        // Written since it was serialized.
+        if at.kind != Kind::String && crate::write_order::written(&key) {
+            LEFT.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         crate::write_lock!(get_shard(&store[db], &key)).demote(held, named)
     };
     // The value, or the hold on it, goes here, with nothing locked.

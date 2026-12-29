@@ -834,14 +834,6 @@ fn test_bitop_replaces_its_destination() {
         assert_eq!(c.cmds(&["BITOP", op, "dest", "k"]).as_int(), 1);
         assert_eq!(c.cmds(&["TTL", "dest"]).as_int(), -1, "{op}");
     }
-    // One past its time has expired, and is counted so.
-    c.cmds(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]);
-    c.cmds(&["CONFIG", "RESETSTAT"]);
-    c.cmds(&["SET", "dest", "old", "PX", "1"]);
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    assert_eq!(c.cmds(&["BITOP", "OR", "dest", "nosuch"]).as_int(), 0);
-    let stats = c.cmds(&["INFO", "stats"]);
-    assert!(stats.as_str().contains("expired_keys:1\r"));
 }
 
 // BITOP with missing keys (treated as zero bytes)

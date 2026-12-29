@@ -2161,6 +2161,9 @@ fn syncslots_apply(ctx: &mut Ctx, task_id: &str) -> Vec<u8> {
                 .iter()
                 .map(|pos| ctx.cmd[pos]),
         );
+        if tiered {
+            crate::commands::handler::says_it_writes(&name, &ctx.cmd);
+        }
         let result = crate::commands::handler::dispatch_command_handlers(ctx, &name)
             .unwrap_or_else(|| resp_error("ERR unknown command"));
         if tiered && crate::store::promote::met() {

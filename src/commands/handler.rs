@@ -1121,6 +1121,9 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
         let lookups = crate::stats::lookups_here();
         if tiered {
             crate::stats::errors_from_here();
+            if inner_write {
+                says_it_writes(name2, &ctx.cmd);
+            }
         }
         let result = dispatch_command_handlers(ctx, name2)
             .unwrap_or_else(|| resp_error("ERR Unknown Redis command called from script"));
@@ -2835,6 +2838,14 @@ fn failed_to_read(ctx: &mut Ctx) -> Option<std::io::Error> {
     (Some(failed.0) == nth).then_some(failed.1)
 }
 
+/// The keys `cmd` names are about to be written, for the thread that puts values
+/// on disk. With what orders the write held.
+pub(crate) fn says_it_writes(name: &str, cmd: &[&[u8]]) {
+    for pos in crate::keyspec::key_positions(name, cmd).iter() {
+        crate::write_order::writes(cmd[pos]);
+    }
+}
+
 /// Whether the connection's command is the one that waited for its values on
 /// disk (`BlockingSlot::runs_again`).
 fn waited_for_disk(ctx: &Ctx) -> bool {
@@ -2984,6 +2995,9 @@ impl KeyspaceWatch {
             crate::store::promote::forget_met();
         } else if crate::store::promote::needed_first(ctx.store, *ctx.selected_db, name, &ctx.cmd) {
             return Some(READ_BACK_FIRST.to_vec());
+        }
+        if writes_operation {
+            says_it_writes(name, &ctx.cmd);
         }
         let begun = Self::begin(ctx, name, writes_operation).unwrap_or(KeyspaceWatch {
             absent: Vec::new(),

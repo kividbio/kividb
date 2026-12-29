@@ -768,3 +768,170 @@ fn values_read_back_are_compacted() {
         assert_eq!(number(&mut other, "DEBUG TIER RECORDS"), 0, "{io}");
     }
 }
+
+/// One client, on collections of its own: every answer is what a model of them
+/// says, while they go to disk and come back under it.
+fn collections_against_a_model(conn: &mut Conn, who: usize, until: Instant) -> usize {
+    use std::collections::{BTreeSet, VecDeque};
+    const KEYS: usize = 6;
+    let mut lists: Vec<VecDeque<String>> = vec![VecDeque::new(); KEYS];
+    let mut sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); KEYS];
+    let mut scores: Vec<BTreeSet<(usize, String)>> = vec![BTreeSet::new(); KEYS];
+    let mut streams: Vec<usize> = vec![0; KEYS];
+    let mut seed = 0x51_7c_c1_b7_27_22_0a_95 ^ ((who as u64 + 1) << 32);
+    let mut steps = 0;
+    let shown = |items: Vec<&String>| {
+        let items: Vec<&str> = items.into_iter().map(String::as_str).collect();
+        format!("[{}]", items.join(" "))
+    };
+    while Instant::now() < until {
+        steps += 1;
+        let k = next(&mut seed) % KEYS;
+        let new = format!("{steps}-{}", "y".repeat(20 + next(&mut seed) % 60));
+        let (l, s, z, x) = (
+            format!("l{who}:{k}"),
+            format!("s{who}:{k}"),
+            format!("z{who}:{k}"),
+            format!("x{who}:{k}"),
+        );
+        match next(&mut seed) % 14 {
+            0 | 1 => {
+                lists[k].push_back(new.clone());
+                let len = number(conn, &format!("RPUSH {l} {new}"));
+                assert_eq!(len, lists[k].len() as i64, "{l}");
+            }
+            2 => {
+                let first = lists[k].pop_front().unwrap_or("(nil)".into());
+                assert_eq!(conn.cmd(&format!("LPOP {l}")), first, "{l}");
+            }
+            3 if !lists[k].is_empty() => {
+                let at = next(&mut seed) % lists[k].len();
+                lists[k][at] = new.clone();
+                assert_eq!(conn.cmd(&format!("LSET {l} {at} {new}")), "OK");
+            }
+            4 => {
+                let all = conn.cmd(&format!("LRANGE {l} 0 -1"));
+                assert_eq!(all, shown(lists[k].iter().collect()), "{l}");
+            }
+            5 | 6 => {
+                sets[k].insert(new.clone());
+                assert_eq!(number(conn, &format!("SADD {s} {new}")), 1, "{s}");
+            }
+            7 if !sets[k].is_empty() => {
+                let gone = sets[k].pop_first().unwrap();
+                assert_eq!(number(conn, &format!("SREM {s} {gone}")), 1, "{s}");
+            }
+            8 => {
+                let count = number(conn, &format!("SCARD {s}"));
+                assert_eq!(count, sets[k].len() as i64, "{s}");
+                if let Some(one) = sets[k].last() {
+                    assert_eq!(number(conn, &format!("SISMEMBER {s} {one}")), 1, "{s}");
+                }
+            }
+            9 => {
+                scores[k].insert((steps, new.clone()));
+                assert_eq!(number(conn, &format!("ZADD {z} {steps} {new}")), 1);
+            }
+            10 => {
+                conn.cmd("MULTI");
+                conn.cmd(&format!("ZPOPMIN {z}"));
+                conn.cmd(&format!("ZCARD {z}"));
+                let first = match scores[k].pop_first() {
+                    Some((score, member)) => format!("[{member} {score}]"),
+                    None => "[]".into(),
+                };
+                let left = scores[k].len();
+                assert_eq!(conn.cmd("EXEC"), format!("[{first} {left}]"), "{z}");
+            }
+            11 => {
+                let all = conn.cmd(&format!("ZRANGE {z} 0 -1"));
+                assert_eq!(
+                    all,
+                    shown(scores[k].iter().map(|(_, m)| m).collect()),
+                    "{z}"
+                );
+            }
+            #[cfg(feature = "lua")]
+            12 => {
+                let script = "EVAL redis.call('RPUSH',KEYS[1],ARGV[1]);\
+                              return(redis.call('LLEN',KEYS[1])) 1";
+                lists[k].push_back(new.clone());
+                let len = number(conn, &format!("{script} {l} {new}"));
+                assert_eq!(len, lists[k].len() as i64, "{l}");
+            }
+            _ => {
+                streams[k] += 1;
+                conn.cmd(&format!("XADD {x} * f {new}"));
+                assert_eq!(number(conn, &format!("XLEN {x}")), streams[k] as i64, "{x}");
+            }
+        }
+        if lists[k].len() > 60 {
+            assert_eq!(conn.cmd(&format!("LTRIM {l} 40 -1")), "OK");
+            lists[k].drain(..40);
+        }
+    }
+    for k in 0..KEYS {
+        let all = conn.cmd(&format!("LRANGE l{who}:{k} 0 -1"));
+        assert_eq!(all, shown(lists[k].iter().collect()));
+        let all = conn.cmd(&format!("ZRANGE z{who}:{k} 0 -1"));
+        assert_eq!(all, shown(scores[k].iter().map(|(_, m)| m).collect()));
+        assert_eq!(
+            number(conn, &format!("SCARD s{who}:{k}")),
+            sets[k].len() as i64
+        );
+        assert_eq!(number(conn, &format!("XLEN x{who}:{k}")), streams[k] as i64);
+    }
+    steps
+}
+
+/// Collections go to disk under clients that change them, and a change made while
+/// one is written out is never left out. A replica has the same.
+#[test]
+fn collections_go_under_writers() {
+    for io in io_models() {
+        let server = Server::start(io, &["--appendonly", "yes"]);
+        let replica = Server::start(io, &[]);
+        let mut conn = server.conn();
+        let mut copy = replica.conn();
+        let line = format!("REPLICAOF 127.0.0.1 {}", server.port);
+        assert_eq!(copy.cmd(&line), "OK");
+        wait_until("the replica to be in step", || {
+            copy.cmd("INFO replication")
+                .contains("master_link_status:up")
+        });
+        assert_eq!(copy.cmd("DEBUG TIER KEEP 0"), "OK");
+        assert_eq!(conn.cmd("DEBUG TIER KEEP 0"), "OK");
+        let until = Instant::now() + Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            for who in 0..6 {
+                let mut conn = server.conn();
+                scope.spawn(move || collections_against_a_model(&mut conn, who, until));
+            }
+        });
+        let went = number(&mut conn, "DEBUG TIER DEMOTED");
+        let back = number(&mut conn, "DEBUG TIER PROMOTED");
+        assert!(went > 300 && back > 200, "{io}: {went}, {back}");
+        assert!(number(&mut copy, "DEBUG TIER DEMOTED") > 100, "{io}");
+        conn.cmd("SET last v");
+        wait_until("the replica to have the last", || {
+            copy.cmd("GET last") == "v"
+        });
+        for conn in [&mut conn, &mut copy] {
+            assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+            rest(conn);
+        }
+        for who in 0..6 {
+            for k in 0..6 {
+                for kind in ["l", "s", "z", "x"] {
+                    let line = format!("DEBUG DIGEST-VALUE {kind}{who}:{k}");
+                    assert_eq!(conn.cmd(&line), copy.cmd(&line), "{io}: {line}");
+                }
+            }
+        }
+        assert_eq!(conn.cmd("DBSIZE"), copy.cmd("DBSIZE"), "{io}");
+        assert_eq!(conn.cmd("FLUSHALL"), "OK");
+        wait_until("the records to go", || {
+            number(&mut conn, "DEBUG TIER RECORDS") == 0
+        });
+    }
+}
