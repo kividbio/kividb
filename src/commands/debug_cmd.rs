@@ -125,6 +125,17 @@ fn tier(ctx: &mut Ctx) -> Vec<u8> {
             }
             resp_simple("OK")
         }
+        // How many of the reads to come are refused.
+        Some(b"REFUSE") if ctx.cmd.len() == 4 => {
+            if let Some(store) = crate::tier::store() {
+                store.refuse(atoi(ctx.cmd[3]).max(0) as u64);
+            }
+            resp_simple("OK")
+        }
+        // The most reads that were under way at once.
+        Some(b"MOST") => {
+            resp_integer(crate::tier::store().map_or(0, |store| store.most_under_way() as i64))
+        }
         Some(b"READS") => {
             resp_integer(crate::tier::store().map_or(0, |store| store.reads() as i64))
         }

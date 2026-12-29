@@ -36,9 +36,27 @@ pub struct MemoryStore {
     reads: AtomicU64,
     /// How many of the reads to come fail.
     failing: AtomicU64,
+    /// How many of the reads to come are refused.
+    refusing: AtomicU64,
+    /// The reads under way, and the most there were at once.
+    under_way: Arc<AtomicU64>,
+    most_under_way: AtomicU64,
+}
+
+/// Whether this read is one of the `next` to come, which are one fewer then.
+fn one_of(next: &AtomicU64) -> bool {
+    let mut left = next.load(Ordering::Relaxed);
+    while left > 0 {
+        match next.compare_exchange_weak(left, left - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => left = now,
+        }
+    }
+    false
 }
 
 /// A record held: it can be read after its release.
+#[derive(Clone)]
 pub struct Pinned {
     record: Arc<Kept>,
     expect: Expect,
@@ -53,6 +71,9 @@ impl MemoryStore {
             slow_ms: AtomicU64::new(0),
             reads: AtomicU64::new(0),
             failing: AtomicU64::new(0),
+            refusing: AtomicU64::new(0),
+            under_way: Arc::default(),
+            most_under_way: AtomicU64::new(0),
         }
     }
 }
@@ -66,6 +87,16 @@ impl MemoryStore {
     /// Have the next `n` reads fail.
     pub fn fail(&self, n: u64) {
         self.failing.store(n, Ordering::Relaxed);
+    }
+
+    /// Have the next `n` reads refused, as when too many wait.
+    pub fn refuse(&self, n: u64) {
+        self.refusing.store(n, Ordering::Relaxed);
+    }
+
+    /// The most reads that were under way at once.
+    pub fn most_under_way(&self) -> u64 {
+        self.most_under_way.load(Ordering::Relaxed)
     }
 
     /// Reads asked for since the start.
@@ -134,19 +165,9 @@ impl SegmentStore for MemoryStore {
     fn read(&self, pinned: Pinned, _deadline: Instant) -> Completion<Buf> {
         let Pinned { record, expect } = pinned;
         let found = (record.key_hash, record.db, record.payload.len());
-        let mut left = self.failing.load(Ordering::Relaxed);
-        while left > 0
-            && let Err(now) = self.failing.compare_exchange_weak(
-                left,
-                left - 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            )
-        {
-            left = now;
-        }
-        let fails = left > 0;
-        let answer = if fails {
+        let answer = if one_of(&self.refusing) {
+            Err(io::ErrorKind::WouldBlock.into())
+        } else if one_of(&self.failing) {
             Err(io::Error::other("the read was to fail"))
         } else if found == (expect.key_hash, expect.db, expect.len as usize) {
             Ok(Buf::new(record.payload.clone()))
@@ -162,8 +183,12 @@ impl SegmentStore for MemoryStore {
             return Completion::ready(answer);
         }
         let (completer, completion) = super::completion();
+        let under_way = self.under_way.clone();
+        let now = under_way.fetch_add(1, Ordering::Relaxed) + 1;
+        self.most_under_way.fetch_max(now, Ordering::Relaxed);
         crate::cpus::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(ms));
+            under_way.fetch_sub(1, Ordering::Relaxed);
             completer.complete(answer);
         });
         completion

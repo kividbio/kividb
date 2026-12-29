@@ -6476,6 +6476,23 @@ pub struct FrozenDataset {
     pub(crate) worker_times: Vec<std::time::Duration>,
     /// What the captured time series have of their links.
     series_links: SeriesLinks,
+    /// Whether it is still wanted, if that can change while it is written
+    /// (see [`FrozenDataset::while_wanted`]).
+    wanted: Option<Wanted>,
+}
+
+/// Says whether an image is still wanted.
+type Wanted = Box<dyn Fn() -> bool + Send>;
+
+/// The error of an image that is `wanted` no more.
+fn still_wanted(wanted: Option<&Wanted>) -> io::Result<()> {
+    match wanted {
+        Some(wanted) if !wanted() => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the image is not needed any more",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A buffer the capture lays values out in, which counts what it holds as
@@ -7497,6 +7514,7 @@ fn freeze_with_threads(
     crate::aof::failpoint("snapshot-captured");
 
     Ok(FrozenDataset {
+        wanted: None,
         dbs,
         index_section,
         alias_section,
@@ -7711,6 +7729,7 @@ const RECORD_BYTES_AT_ONCE: usize = 8 << 20;
 fn write_from_disk(
     out: &mut impl Write,
     part: Vec<store::promote::Captured>,
+    wanted: Option<&Wanted>,
     mut timed: impl FnMut(&[u8], u64),
 ) -> io::Result<()> {
     let mut left = part.into_iter();
@@ -7724,16 +7743,21 @@ fn write_from_disk(
             let Some(next) = left.next() else { break };
             let len = next.on_disk_len();
             bytes += len;
-            reading.push_back((len, next.read()));
+            let record = next.read();
+            reading.push_back((len, next, record));
         }
         not_counted.set(bytes);
-        let Some((len, (entry, record))) = reading.pop_front() else {
+        let Some((len, captured, record)) = reading.pop_front() else {
             return Ok(());
         };
+        let entry = captured.entry();
         let unread = |e: io::Error| {
             io::Error::new(e.kind(), format!("a value on disk could not be read: {e}"))
         };
-        let record = record.wait().map_err(unread)?;
+        still_wanted(wanted)?;
+        let record = captured
+            .wait(record, || still_wanted(wanted))
+            .map_err(unread)?;
         if let Some(value) = as_saved(&record) {
             write_key(out, entry.key())?;
             write_blessed(out, entry.blessed())?;
@@ -7762,6 +7786,14 @@ fn frozen_string(entry: &store::EntryRef) -> &[u8] {
 }
 
 impl FrozenDataset {
+    /// Written only as long as `wanted` says so, asked now and then: it fails
+    /// once it is not. For a full sync, whose replica may have left: its next
+    /// one would be laid out in memory beside this.
+    pub fn while_wanted(mut self, wanted: impl Fn() -> bool + Send + 'static) -> Self {
+        self.wanted = Some(Box::new(wanted));
+        self
+    }
+
     /// Lay the captured dataset out as a KDB image.
     #[allow(dead_code)]
     pub fn into_payload(self) -> std::io::Result<Vec<u8>> {
@@ -7903,6 +7935,7 @@ impl FrozenDataset {
             // (#848), and freed with the capture.
             let mut timed_counted = 0usize;
             for part in std::mem::take(&mut db.strings) {
+                still_wanted(self.wanted.as_ref())?;
                 let held = part.capacity() * std::mem::size_of::<store::EntryRef>();
                 for entry in part {
                     write_key(out, entry.key())?;
@@ -7925,7 +7958,7 @@ impl FrozenDataset {
             }
             for part in std::mem::take(&mut db.on_disk) {
                 let held = part.capacity() * std::mem::size_of::<store::promote::Captured>();
-                write_from_disk(out, part, |key, at| {
+                write_from_disk(out, part, self.wanted.as_ref(), |key, at| {
                     timed.push((Key::from(key), at));
                     let now = timed.capacity() * std::mem::size_of::<(Key, u64)>();
                     if now != timed_counted {
@@ -7939,6 +7972,7 @@ impl FrozenDataset {
             // Each piece held in memory goes as soon as it is written, and
             // each spilled one's blocks (#825).
             for encoded in std::mem::take(&mut db.encoded) {
+                still_wanted(self.wanted.as_ref())?;
                 encoded.write_to(out, &mut spills, &mut self.not_counted, &mut read)?;
             }
             // Each copy goes as soon as it is written, as each string's

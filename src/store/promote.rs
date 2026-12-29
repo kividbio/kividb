@@ -19,9 +19,9 @@ use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 thread_local! {
     /// By where each is: once, however often the command names its key. A hold
@@ -380,7 +380,7 @@ pub fn read_back(db: &super::Db, at: usize, key: &[u8]) -> std::io::Result<()> {
 
 /// A key whose value is on disk, as a snapshot captured it: its entry, and its
 /// record held where it is. It is read once writes go on again, whatever became of
-/// the key.
+/// the key, and again if the disk did not take the read.
 pub struct Captured {
     held: EntryRef,
     pinned: <crate::tier::Store as crate::tier::SegmentStore>::Pinned,
@@ -388,6 +388,13 @@ pub struct Captured {
 
 /// How long a snapshot's read may wait to be admitted: the clients' come first.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a snapshot goes on asking for one that is refused, for that or because
+/// too many wait, before it fails: for each record, as one that gets some of them
+/// goes on, however slowly.
+const CAPTURE_REFUSED: Duration = Duration::from_secs(600);
+/// The first pause before it asks again; each is twice the one before, up to a
+/// second.
+const CAPTURE_PAUSE: Duration = Duration::from_millis(5);
 
 impl Captured {
     /// Of `entry`, a key of the database at place `db`, whose shard is locked and
@@ -417,11 +424,34 @@ impl Captured {
         self.held.disk().map_or(0, |at| at.len as usize)
     }
 
-    /// Begin to read the record.
-    pub fn read(self) -> (EntryRef, Completion<Buf>) {
+    /// Begin to read the record: [`Captured::wait`] gives it.
+    pub fn read(&self) -> Completion<Buf> {
         let tier = crate::tier::store().expect("a value on disk, and no store");
-        let payload = tier.read(self.pinned, Instant::now() + CAPTURE_TIMEOUT);
-        (self.held, payload)
+        tier.read(self.pinned.clone(), Instant::now() + CAPTURE_TIMEOUT)
+    }
+
+    /// The record that `read` reads. One the disk had no time for is asked for
+    /// again: a busy disk makes a snapshot slow, and does not fail it. Not once
+    /// `wanted` is an error, which is the answer then.
+    pub fn wait(
+        &self,
+        mut read: Completion<Buf>,
+        wanted: impl Fn() -> std::io::Result<()>,
+    ) -> std::io::Result<Buf> {
+        let began = Instant::now();
+        let mut pause = CAPTURE_PAUSE;
+        loop {
+            match read.wait() {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && began.elapsed() < CAPTURE_REFUSED => {}
+                answer => return answer,
+            }
+            std::thread::sleep(pause);
+            wanted()?;
+            pause = (pause * 2).min(Duration::from_secs(1));
+            read = self.read();
+        }
     }
 }
 
@@ -655,8 +685,8 @@ impl Drop for Reading {
 }
 
 /// The values a command met, on their way: its connection waits for them
-/// ([`Reads::done`]) while its thread serves others. Dropped, they are read
-/// all the same: other connections may wait for them.
+/// ([`Reads::done`]) while its thread serves others. Dropped, those that are
+/// begun are read all the same: other connections may wait for them.
 pub struct Reads {
     waits: Vec<oneshot::Receiver<Outcome>>,
     /// What was read back for the command before.
@@ -668,48 +698,50 @@ pub struct Reads {
     pub room: Option<(usize, tokio::time::Instant)>,
 }
 
-/// Begin to read back what this thread's command met. Never waits. Each read
-/// is a task of its own, whoever asked first: a connection may be held up by
-/// its client, or end, and others wait for the same value.
+/// The most values one command has on their way at once. The disk takes a
+/// limited number of reads, and refuses more: a command that names a hundred
+/// thousand keys leaves room for the others, and is not refused itself.
+const COMMAND_READS: usize = 256;
+
+/// Begin to read back what this thread's command met, [`COMMAND_READS`] of them
+/// at once. Never waits.
 pub fn begin(store: &Store) -> Reads {
-    let mut waits = Vec::new();
-    for held in MET.take().into_values() {
-        let at = held.id();
-        let (tell, told) = oneshot::channel();
-        waits.push(told);
-        match READING.lock().entry(at) {
-            std::collections::btree_map::Entry::Occupied(mut others) => {
-                others.get_mut().push(tell);
-                continue;
-            }
-            std::collections::btree_map::Entry::Vacant(place) => {
-                place.insert(vec![tell]);
-            }
+    let met = MET.take();
+    let mut waits = Vec::with_capacity(met.len());
+    if met.len() <= COMMAND_READS {
+        for held in met.into_values() {
+            let (tell, told) = oneshot::channel();
+            waits.push(told);
+            begin_one(store, held, tell, None);
         }
-        let reading = Reading::new(at);
-        let read = match Read::begin(store, held) {
-            Ok(read) => read,
-            Err(held) => {
-                reading.ended(Ok(None), held);
-                continue;
-            }
-        };
+    } else {
+        let mut asked = Vec::with_capacity(met.len());
+        for held in met.into_values() {
+            let (tell, told) = oneshot::channel();
+            waits.push(told);
+            asked.push((held, tell));
+        }
         let store = store.clone();
-        let long = read.held.disk().is_some_and(|at| at.len > LONG);
         tokio::spawn(async move {
-            let Read { held, db, payload } = read;
-            let payload = payload.await;
-            let put = move || install(&store, held, db, payload);
-            // A large value takes a while to build: not on a thread that serves
-            // connections. `reading` stays here, and tells those that wait
-            // however this ends.
-            let put = if long {
-                crate::cpus::spawn_blocking(put).await
-            } else {
-                Ok(put())
-            };
-            if let Ok((installed, held)) = put {
-                reading.ended(installed.map_err(Arc::new), held);
+            let places = Arc::new(Semaphore::new(COMMAND_READS));
+            let failed = Arc::new(AtomicBool::new(false));
+            for (held, tell) in asked {
+                let Ok(permit) = places.clone().acquire_owned().await else {
+                    return;
+                };
+                // One that failed is the command's answer, and comes before
+                // these in what it waits for.
+                if failed.load(Ordering::Relaxed) {
+                    return;
+                }
+                let place = Place {
+                    _permit: permit,
+                    failed: Arc::clone(&failed),
+                };
+                // Those of a connection that was closed are not begun.
+                if !tell.is_closed() {
+                    begin_one(&store, held, tell, Some(place));
+                }
             }
         });
     }
@@ -722,6 +754,59 @@ pub fn begin(store: &Store) -> Reads {
         takes: false,
         room: None,
     }
+}
+
+/// One of the reads a command may have under way at once.
+struct Place {
+    _permit: OwnedSemaphorePermit,
+    /// Whether one of the command's reads failed.
+    failed: Arc<AtomicBool>,
+}
+
+/// Begin to read back the value of `held`, and tell `tell` when it is there. Each
+/// read is a task of its own, whoever asked first: a connection may be held up by
+/// its client, or end, and others wait for the same value. `place` is let go of
+/// once it is over.
+fn begin_one(store: &Store, held: EntryRef, tell: oneshot::Sender<Outcome>, place: Option<Place>) {
+    let at = held.id();
+    match READING.lock().entry(at) {
+        std::collections::btree_map::Entry::Occupied(mut others) => {
+            others.get_mut().push(tell);
+            return;
+        }
+        std::collections::btree_map::Entry::Vacant(free) => {
+            free.insert(vec![tell]);
+        }
+    }
+    let reading = Reading::new(at);
+    let read = match Read::begin(store, held) {
+        Ok(read) => read,
+        Err(held) => {
+            reading.ended(Ok(None), held);
+            return;
+        }
+    };
+    let store = store.clone();
+    let long = read.held.disk().is_some_and(|at| at.len > LONG);
+    tokio::spawn(async move {
+        let Read { held, db, payload } = read;
+        let payload = payload.await;
+        let put = move || install(&store, held, db, payload);
+        // A large value takes a while to build: not on a thread that serves
+        // connections. `reading` stays here, and tells those that wait
+        // however this ends.
+        let put = if long {
+            crate::cpus::spawn_blocking(put).await
+        } else {
+            Ok(put())
+        };
+        if let Ok((installed, held)) = put {
+            if let (Err(_), Some(place)) = (&installed, &place) {
+                place.failed.store(true, Ordering::Relaxed);
+            }
+            reading.ended(installed.map_err(Arc::new), held);
+        }
+    });
 }
 
 /// Nothing to read, and nothing to wait for yet ([`Reads::and_room`]).
@@ -786,8 +871,8 @@ impl Reads {
     /// Every value is back, or its key has another. An error if one could not
     /// be read: the command is not to run. What it is to hold while it runs.
     pub async fn done(self) -> std::io::Result<Pins> {
-        // All are on their way already. The first error is the command's,
-        // once the others are back.
+        // The first error is the command's, which is not to run: those not begun
+        // by then are not read, and the others come whether this waits or not.
         let mut outcome = Ok(self.pins);
         let some = !self.waits.is_empty();
         for told in self.waits {
@@ -799,6 +884,9 @@ impl Reads {
                 pins.hold(ended?);
                 Ok(pins)
             });
+            if outcome.is_err() {
+                break;
+            }
         }
         if let Some((wanted, until)) = self.room {
             super::demote::room(wanted, until).await;

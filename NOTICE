@@ -104,6 +104,17 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+src/commands/hll_sparse.rs follows the sparse HyperLogLog update in
+src/hyperloglog.c of Valkey 9.2.1, https://github.com/valkey-io/valkey. That
+file carries the two notices below, under the same BSD 3-Clause licences as the
+Valkey contributors' and Redis Ltd.'s notices above.
+
+Copyright (c) 2014, Redis Ltd.
+All rights reserved.
+
+Copyright (c) Valkey Contributors
+All rights reserved.
+
 The binaries include Zstandard (libzstd 1.5.x), https://github.com/facebook/zstd,
 built from source by the zstd-sys crate, to compress snapshots
 (src/snapshot/blocks.rs). It is dual-licensed (BSD or GPLv2); it is used here
