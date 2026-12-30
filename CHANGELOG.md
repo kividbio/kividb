@@ -154,6 +154,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   case.
 - **`SLOWLOG GET` entries have eight elements**, as in Redis 8.10. The eighth, the CPU
   time, is 0: not measured.
+- **`VADD` of an element the set holds keeps its attributes**, as in Redis, unless
+  `SETATTR` gives others; `SETATTR ""` takes them away.
+- **`GEOPOS` answers a null array for a member that is not there** over RESP2 (`*-1`),
+  as Redis does.
+- **`INFO all` and `INFO everything` count `keysizes` each time** where the keyspace is
+  small (up to 32,768 buckets, about as many keys). A larger one gives a count up to 10
+  seconds old.
 - **32-bit builds** (i386 and other 32-bit targets) compile (#1280). CI builds one.
 
 - **A replica waits for a full sync that takes long to make.** The master sends it

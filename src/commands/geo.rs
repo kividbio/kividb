@@ -278,7 +278,7 @@ fn cmd_geopos(ctx: &mut Ctx) -> Vec<u8> {
     if is_expired(ctx.store, *ctx.selected_db, key) {
         expire_on_read(ctx.store, *ctx.selected_db, key);
         crate::stats::record_miss();
-        let nils = vec![resp_null_for(resp); cmd.len() - 2];
+        let nils = vec![resp_null_array_for(resp); cmd.len() - 2];
         return resp_array(nils);
     }
 
@@ -291,7 +291,7 @@ fn cmd_geopos(ctx: &mut Ctx) -> Vec<u8> {
     let zs = match found {
         Some(ValueRef::SortedSet(z)) => z.clone(),
         None => {
-            let nils = vec![resp_null_for(resp); cmd.len() - 2];
+            let nils = vec![resp_null_array_for(resp); cmd.len() - 2];
             return resp_array(nils);
         }
         _ => {
@@ -305,7 +305,7 @@ fn cmd_geopos(ctx: &mut Ctx) -> Vec<u8> {
 
     for member_bytes in &cmd[2..] {
         match inner.score(member_bytes) {
-            None => results.push(resp_null_for(resp)),
+            None => results.push(resp_null_array_for(resp)),
             Some(score) => {
                 let (lon, lat) = decode_geohash(score);
                 results.push(coord_pair(resp, lon, lat));

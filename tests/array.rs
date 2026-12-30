@@ -905,11 +905,11 @@ fn array_commands_are_registered() {
 
     // Writes land in @write, reads in @read, via is_write_command.
     let writes: Vec<String> = c.cmds(&["ACL", "CAT", "write"]).strs();
-    assert!(writes.iter().any(|n| n == "ARSET"));
-    assert!(writes.iter().any(|n| n == "ARSEEK"));
+    assert!(writes.iter().any(|n| n == "arset"));
+    assert!(writes.iter().any(|n| n == "arseek"));
     let reads: Vec<String> = c.cmds(&["ACL", "CAT", "read"]).strs();
-    assert!(reads.iter().any(|n| n == "ARGET"));
-    assert!(!reads.iter().any(|n| n == "ARSET"));
+    assert!(reads.iter().any(|n| n == "arget"));
+    assert!(!reads.iter().any(|n| n == "arset"));
 }
 
 impl RespValue {

@@ -3711,3 +3711,25 @@ fn pfcount_caches_the_count_in_the_value_and_pfadd_marks_it_stale() {
     c.cmd(&[b"SETRANGE", b"old", b"8", &[0u8; 8]]);
     assert_eq!(c.cmds(&["PFCOUNT", "old"]).as_int(), 4);
 }
+
+/// Over RESP2 the null in the place of a position is an array's, for a
+/// missing member and for a missing key: `GEOHASH`'s is a string's.
+#[test]
+fn geopos_answers_a_null_array_for_a_missing_member() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    c.cmds(&["GEOADD", "cities", "13.361389", "38.115556", "Palermo"]);
+    let mut raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    for (line, reply) in [
+        ("GEOPOS cities none", "*1\r\n*-1\r\n"),
+        ("GEOPOS nokey a b", "*2\r\n*-1\r\n*-1\r\n"),
+        ("GEOHASH nokey a", "*1\r\n$-1\r\n"),
+    ] {
+        raw.write_all(format!("{line}\r\n").as_bytes()).unwrap();
+        let mut got = vec![0; reply.len()];
+        raw.read_exact(&mut got).unwrap();
+        assert_eq!(String::from_utf8_lossy(&got), reply, "{line}");
+    }
+}
