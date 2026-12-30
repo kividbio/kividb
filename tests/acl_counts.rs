@@ -6,20 +6,20 @@
 // there, and commands ask the ACL more while anyone is counted. However the
 // connection ends, it is counted no more: here it is reset, which a read
 // answers with an error and not with an end. A file of its own: the counts
-// are the process's.
+// are the process's. The server runs in the test's process, for the counts to
+// be read, and so on tokio.
 
 mod common;
 
 use common::free_port;
 use kividb::acl::{RESTRICTED_CMD_CLIENTS, RESTRICTED_KEY_CLIENTS};
-use kividb::config::IoModel;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn start_server(port: u16, io_model: IoModel, dir: &std::path::Path) {
+fn start_server(port: u16, dir: &std::path::Path) {
     let config = kividb::config::Config {
         port,
         bind: "127.0.0.1".to_string(),
@@ -27,7 +27,6 @@ fn start_server(port: u16, io_model: IoModel, dir: &std::path::Path) {
         aof: false,
         databases: 16,
         loglevel: "error".to_string(),
-        io_model,
         dir: dir.to_string_lossy().into_owned(),
         ..Default::default()
     };
@@ -64,35 +63,27 @@ fn counts() -> (usize, usize) {
 
 #[test]
 fn a_restricted_client_that_is_reset_is_counted_no_more() {
-    let models = if cfg!(target_os = "linux") {
-        vec![IoModel::Tokio, IoModel::Uring]
-    } else {
-        vec![IoModel::Tokio]
-    };
-    for io_model in models {
-        let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
-        let named = format!("{io_model:?}");
-        start_server(port, io_model, dir.path());
-        let mut admin = connect(port);
-        ok(&mut admin, "ACL SETUSER few on >pw ~app:* +@read +auth");
-        let before = counts();
-        let mut client = connect(port);
-        ok(&mut client, "AUTH few pw");
-        assert_eq!(counts(), (before.0 + 1, before.1 + 1), "{named}");
-        // Closed with a reset.
-        socket2::SockRef::from(&client)
-            .set_linger(Some(Duration::ZERO))
-            .unwrap();
-        drop(client);
-        let until = Instant::now() + Duration::from_secs(10);
-        while counts() != before {
-            assert!(
-                Instant::now() < until,
-                "{named}: still counted: {:?}, {before:?} before",
-                counts()
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    start_server(port, dir.path());
+    let mut admin = connect(port);
+    ok(&mut admin, "ACL SETUSER few on >pw ~app:* +@read +auth");
+    let before = counts();
+    let mut client = connect(port);
+    ok(&mut client, "AUTH few pw");
+    assert_eq!(counts(), (before.0 + 1, before.1 + 1));
+    // Closed with a reset.
+    socket2::SockRef::from(&client)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(client);
+    let until = Instant::now() + Duration::from_secs(10);
+    while counts() != before {
+        assert!(
+            Instant::now() < until,
+            "still counted: {:?}, {before:?} before",
+            counts()
+        );
+        thread::sleep(Duration::from_millis(5));
     }
 }
