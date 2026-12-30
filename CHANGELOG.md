@@ -148,9 +148,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`CLUSTER FORGET` is not undone by a heartbeat taken in at the same moment.**
   The node's own heartbeat, or another node's gossip about it, could put it back
   in the table just after it was removed, and it stayed there.
-- **Time series are found by their labels after a restart, whenever they were made.**
-  `TS.QUERYINDEX`, `TS.MGET`, `TS.MRANGE`, `TS.MREVRANGE` and `TS.QUERYLABELS` find
-  the series of the snapshot beside those made since.
 - **`SHUTDOWN NOW` ends a busy server with the Tokio I/O model** as soon as it has
   saved, with every worker thread serving clients.
 - **A search index holds the last value of a field that one command names more
@@ -223,6 +220,29 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   enough, or once a millisecond. On 48 cores of a c7i.metal-24xl, 100-byte values at pipeline 16
   with ten reads for each write: 39.4M operations a second against 35.1M in 1.3.1, and 25.5M
   against 21.9M on 24 cores. 1.3.1 without a limit serves 39.3M and 25.5M there.
+
+## [1.3.2] - 2026-12-30
+
+See [docs/releases/v1.3.2.md](docs/releases/v1.3.2.md) for what to do when upgrading.
+
+### Fixed
+
+- **A server that starts again after a crash has everything its append-only file
+  holds.** A `FLUSHDB` in the log empties its own database only: data that
+  `SWAPDB`, `MOVE`, `COPY ... DB`, a script or a transaction took to another database
+  before it is replayed there, and function libraries are replayed whatever is flushed
+  after them. The replay goes past what a flush deletes only where nothing before that
+  flush can have left its database.
+- **A replica goes on from the point its master saved only with the very dataset it was
+  saved for.** Writing a new `dump.kdb`, as a rewrite of the append-only file does,
+  removes the point beside the one before it, and a start compares every byte of the
+  dump. A point saved by an earlier release is read as before.
+- **With the Tokio I/O model, a master that starts deletes keys, hash fields and set
+  members whose time ran out while it was down once its replicas are told of it**, as
+  with io_uring.
+- **Time series are found by their labels after a restart, whenever they were made.**
+  `TS.QUERYINDEX`, `TS.MGET`, `TS.MRANGE`, `TS.MREVRANGE` and `TS.QUERYLABELS` find
+  the series of the snapshot beside those made since.
 
 ## [1.3.1] - 2026-12-27
 
