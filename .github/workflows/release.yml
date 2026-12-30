@@ -89,13 +89,21 @@ jobs:
             echo "::notice::${RELEASE_TAG} predates the regression gate"
           fi
 
+      # From this workflow's own commit: an older tag released again by hand is
+      # from before the script.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: this-workflow
+          persist-credentials: false
+
       # GitHub calls the release published last the latest one, unless told
       # otherwise, whatever its version.
       - name: Is this the newest release
         id: newest
         run: |
           set -euo pipefail
-          bash scripts/release/newest.sh "${RELEASE_TAG}" | tee -a "$GITHUB_OUTPUT"
+          bash this-workflow/scripts/release/newest.sh "${RELEASE_TAG}" | tee -a "$GITHUB_OUTPUT"
 
   # ── Linux x86_64 ─────────────────────────────────────────────────────────
   # Built INSIDE an amazonlinux:2023 container, not natively on the runner:

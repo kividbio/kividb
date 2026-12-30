@@ -111,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="$(mktemp -d)" && script="$PWD/scripts/release/newest.sh" && cd "$repo"
-          git init -q . && mkdir .github && echo v1.1.1 > .github/withdrawn-releases
+          git init -q .
           git -c user.name=t -c user.email=t@t commit -q --allow-empty -m t
           for tag in v1.1.0 v1.1.1 v1.2.2 v1.3.2 v1.4.0-rc1; do git tag "$tag"; done
           is() { [ "$(bash "$script" "$1" | tr '\n' ' ')" = "newest=$2 newest_of_minor=$3 " ] || { echo "::error::$1"; exit 1; }; }

@@ -3,11 +3,12 @@
 # its minor, as `newest=true|false` and `newest_of_minor=true|false`. For
 # release.yml: a patch of an older minor does not become GitHub's latest
 # release, `latest` on Docker, or what Homebrew installs. TAG counts whether or
-# not it is in this clone; release candidates do not, and neither do withdrawn
-# releases (.github/withdrawn-releases).
+# not it is in the clone this is run in; release candidates do not, and neither do
+# withdrawn releases (.github/withdrawn-releases, beside this script).
 set -euo pipefail
 tag="${1:?usage: newest.sh TAG}"
-withdrawn="$(grep -v -e '^#' -e '^[[:space:]]*$' .github/withdrawn-releases 2>/dev/null || true)"
+here="$(dirname "${BASH_SOURCE[0]}")"
+withdrawn="$(grep -v -e '^#' -e '^[[:space:]]*$' "$here/../../.github/withdrawn-releases" 2>/dev/null || true)"
 releases="$({ git tag --list 'v*'; echo "$tag"; } |
     grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' |
     grep -vxF -f <(printf '%s\n' "${withdrawn:-//none//}") | sort -uV)"
