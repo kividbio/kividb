@@ -227,12 +227,13 @@ class TestSlowlogThresholdZero:
         # 5 SETs were issued; RESET itself is also an entry, so >= 5
         assert length >= 5
 
-    def test_get_entry_structure_seven_fields(self, zero_threshold_server):
+    def test_get_entry_structure_eight_fields(self, zero_threshold_server):
         """
-        Each entry must be a 7-element list matching Redis wire format:
+        Each entry must be an 8-element list matching Redis wire format:
           [id, unix_timestamp, duration_us, [cmd_args], client_addr, client_name,
-           total_arg_count]
-        The last was added in Redis 8.10: the number of arguments the command
+           total_arg_count, cpu_time_us]
+        The last two were added in Redis 8.10: the CPU time, 0 where it is
+        not measured, and before it the number of arguments the command
         had, which the (possibly truncated) cmd_args no longer tells.
         """
         r = zero_threshold_server
@@ -241,8 +242,9 @@ class TestSlowlogThresholdZero:
         entries = r.execute_command("SLOWLOG", "GET")
         assert len(entries) >= 1
         entry = entries[0]
-        assert len(entry) == 7, f"Expected 7 fields, got {len(entry)}: {entry}"
+        assert len(entry) == 8, f"Expected 8 fields, got {len(entry)}: {entry}"
         assert entry[6] == 3, f"SET key value has 3 arguments: {entry}"
+        assert entry[7] == 0, f"the CPU time is not measured: {entry}"
 
     def test_entry_id_is_integer(self, zero_threshold_server):
         r = zero_threshold_server
@@ -507,9 +509,9 @@ class TestSlowlogConcurrent:
         assert isinstance(entries, list)
         assert isinstance(length, int)
         assert length >= 0
-        # Every returned entry must have exactly 7 fields
+        # Every returned entry must have exactly 8 fields
         for entry in entries:
-            assert len(entry) == 7, f"Corrupted entry: {entry}"
+            assert len(entry) == 8, f"Corrupted entry: {entry}"
 
 
 # ══════════════════════════════════════════════════════════════════════════════

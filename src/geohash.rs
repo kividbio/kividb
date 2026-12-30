@@ -207,20 +207,116 @@ pub(crate) fn format_dist(meters: f64, unit: &str) -> String {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Shape {
+pub(crate) enum Shape<'a> {
     Circle { radius_m: f64 },
     Box { width_m: f64, height_m: f64 },
+    Polygon(&'a Polygon),
+}
+
+/// A polygon on the map of longitudes and latitudes (Valkey's `BYPOLYGON`):
+/// its sides are straight lines there, and none crosses the 180th meridian.
+pub(crate) struct Polygon {
+    vertices: Vec<(f64, f64)>,
+    /// `(lon_min, lat_min, lon_max, lat_max)`.
+    bounds: (f64, f64, f64, f64),
+}
+
+impl Polygon {
+    /// Of three `(lon, lat)` vertices or more.
+    pub(crate) fn new(vertices: Vec<(f64, f64)>) -> Self {
+        let far = f64::INFINITY;
+        let bounds = vertices
+            .iter()
+            .fold((far, far, -far, -far), |b, &(lon, lat)| {
+                (b.0.min(lon), b.1.min(lat), b.2.max(lon), b.3.max(lat))
+            });
+        Self { vertices, bounds }
+    }
+
+    /// The point distances are measured from: the middle of the vertices on
+    /// the sphere, the direction of their sum as vectors. Where that is
+    /// nearer a pole than a position can be, the middle of the rectangle
+    /// around them.
+    pub(crate) fn centre(&self) -> (f64, f64) {
+        let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
+        for &(lon, lat) in &self.vertices {
+            let (lon, lat) = (lon.to_radians(), lat.to_radians());
+            x += lat.cos() * lon.cos();
+            y += lat.cos() * lon.sin();
+            z += lat.sin();
+        }
+        let n = self.vertices.len() as f64;
+        let (x, y, z) = (x / n, y / n, z / n);
+        let lat = z.atan2((x * x + y * y).sqrt()).to_degrees();
+        if !(GEO_LAT_MIN..=GEO_LAT_MAX).contains(&lat) {
+            let (lon_min, lat_min, lon_max, lat_max) = self.bounds;
+            return ((lon_min + lon_max) / 2.0, (lat_min + lat_max) / 2.0);
+        }
+        (y.atan2(x).to_degrees(), lat)
+    }
+
+    /// Whether a point is inside: a line from it to the east crosses the
+    /// sides an odd number of times.
+    fn holds(&self, lon: f64, lat: f64) -> bool {
+        let (lon_min, lat_min, lon_max, lat_max) = self.bounds;
+        if !(lon_min..=lon_max).contains(&lon) || !(lat_min..=lat_max).contains(&lat) {
+            return false;
+        }
+        let mut inside = false;
+        let mut from = self.vertices[self.vertices.len() - 1];
+        for &to in &self.vertices {
+            if (to.1 > lat) != (from.1 > lat)
+                && lon < (from.0 - to.0) * (lat - to.1) / (from.1 - to.1) + to.0
+            {
+                inside = !inside;
+            }
+            from = to;
+        }
+        inside
+    }
+
+    /// The cells that cover it, at most four: of the smallest size that is
+    /// no narrower and no lower than the polygon is.
+    fn cells(&self) -> [Cell; 9] {
+        let (lon_min, lat_min, lon_max, lat_max) = self.bounds;
+        let (lon_span, lat_span) = (GEO_LON_MAX - GEO_LON_MIN, GEO_LAT_MAX - GEO_LAT_MIN);
+        let mut step = STEP_MAX;
+        while step > 1 {
+            let scale = (1u64 << step) as f64;
+            if lon_max - lon_min <= lon_span / scale && lat_max - lat_min <= lat_span / scale {
+                break;
+            }
+            step -= 1;
+        }
+        let last = (1u64 << step) - 1;
+        let scale = (1u64 << step) as f64;
+        // The eastern and northern edges of the map are in its last cells.
+        let column = |lon: f64| (((lon - GEO_LON_MIN) / lon_span * scale) as u64).min(last);
+        let row = |lat: f64| (((lat - GEO_LAT_MIN) / lat_span * scale) as u64).min(last);
+        let mut cells = [Cell::default(); 9];
+        let mut at = 0;
+        for y in row(lat_min)..=row(lat_max) {
+            for x in column(lon_min)..=column(lon_max) {
+                cells[at] = Cell {
+                    bits: spread_bits(y as u32) | (spread_bits(x as u32) << 1),
+                    step,
+                };
+                at += 1;
+            }
+        }
+        cells
+    }
 }
 
 /// An area to search: its centre and its shape.
 #[derive(Clone, Copy)]
-pub(crate) struct Area {
+pub(crate) struct Area<'a> {
     pub(crate) lon: f64,
     pub(crate) lat: f64,
-    pub(crate) shape: Shape,
+    pub(crate) shape: Shape<'a>,
 }
 
-impl Area {
+impl Area<'_> {
     /// The distance from the centre to a position, if the position is inside.
     pub(crate) fn contains(&self, lon: f64, lat: f64) -> Option<f64> {
         match self.shape {
@@ -241,6 +337,9 @@ impl Area {
                 }
                 Some(haversine_m(self.lon, self.lat, lon, lat))
             }
+            Shape::Polygon(polygon) => polygon
+                .holds(lon, lat)
+                .then(|| haversine_m(self.lon, self.lat, lon, lat)),
         }
     }
 
@@ -252,6 +351,7 @@ impl Area {
         let (width_m, height_m) = match self.shape {
             Shape::Circle { radius_m } => (radius_m, radius_m),
             Shape::Box { width_m, height_m } => (width_m / 2.0, height_m / 2.0),
+            Shape::Polygon(polygon) => return polygon.bounds,
         };
         let lat_delta = (height_m / EARTH_RADIUS_M).to_degrees();
         let lon_delta = |lat: f64| (width_m / EARTH_RADIUS_M / lat.to_radians().cos()).to_degrees();
@@ -279,6 +379,7 @@ impl Area {
             Shape::Box { width_m, height_m } => {
                 ((width_m / 2.0).powi(2) + (height_m / 2.0).powi(2)).sqrt()
             }
+            Shape::Polygon(polygon) => return polygon.cells(),
         };
         let around = |cell: Cell| {
             [

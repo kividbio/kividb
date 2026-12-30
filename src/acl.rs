@@ -1010,7 +1010,8 @@ fn apply_permission_rule(
     from: RuleFrom,
 ) -> Result<bool, String> {
     let add_key = |keys: &mut Vec<KeyPattern>, pattern: KeyPattern| -> Result<(), String> {
-        if pattern.pattern.is_empty() || has_spaces(&pattern.pattern, from) {
+        // An empty pattern is one, as in Redis: it matches the empty key.
+        if has_spaces(&pattern.pattern, from) {
             return Err(SYNTAX_ERROR.to_string());
         }
         if pattern.is_all() && !pattern.made_of_two {
@@ -1084,7 +1085,7 @@ fn apply_permission_rule(
             )?;
         }
         [b'&', pattern @ ..] => {
-            if pattern.is_empty() || has_spaces(pattern, from) {
+            if has_spaces(pattern, from) {
                 return Err(SYNTAX_ERROR.to_string());
             }
             if all_channels(channels) {
@@ -2029,8 +2030,8 @@ mod tests {
             "+get|x",
             "#abc",
             "%X~k",
-            "~",
-            "&",
+            "%~",
+            "%R",
             "(bogus)",
             "<never-set",
         ] {
@@ -2046,6 +2047,10 @@ mod tests {
             "resetkeys",
             "~a",
             "~b",
+            "~",
+            "%R~",
+            "resetchannels",
+            "&",
         ] {
             apply_rule(&mut u, good).unwrap_or_else(|e| panic!("{good}: {e}"));
         }

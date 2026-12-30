@@ -54,7 +54,7 @@ counterpart here and are left out.
 | `FT.ALIASLIST` | |
 | `TS.NRANGE`, `TS.NREVRANGE`, `TS.READ`, `TS.QUERYLABELS`, `TS.MRANGE … EXCLUDEEMPTY` | |
 | JSONPath extensions | The whole list: projections, literal comparison, `!`, `size` / `empty`, `in` / `nin`, arithmetic, `~`, and every function. See "JSON" below. |
-| `SLOWLOG GET` total argument count | A seventh element in each entry. |
+| `SLOWLOG GET` total argument count and CPU time | A seventh and an eighth element in each entry; the CPU time is always 0, Redis's value where it is not measured. |
 | `cluster-bus-port-protected-mode` | `yes` requires `cluster-bus-secret` (KiviDB's own: a shared secret, checked by challenge and HMAC). Since 1.1.0, `tls-cluster` encrypts the bus too. |
 
 Fixes in the 8.10 notes that applied here and were made: `SET` rejecting
@@ -209,7 +209,7 @@ does.
 
 **Server, ACL, replication, cluster**
 
-* `SLOWLOG GET` entries have seven elements.
+* `SLOWLOG GET` entries have eight elements; the eighth, the CPU time, is 0.
 * `CONFIG SET slowlog-log-slower-than -1` turns the slow log off (it was an
   error), and `CONFIG GET` reports `-1`.
 * `XDELEX` and `XACKDEL` follow Redis: the syntax is

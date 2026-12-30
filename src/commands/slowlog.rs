@@ -40,9 +40,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             let mut out = format!("*{}\r\n", entries.len()).into_bytes();
 
             for e in entries {
-                // Each entry is a 7-element array. The seventh — the command's
-                // argument count before truncation — is new in Redis 8.10.
-                out.extend_from_slice(b"*7\r\n");
+                // Each entry is an 8-element array. The last two are new in
+                // Redis 8.10: the command's argument count before
+                // truncation, and an estimate of its CPU time, which is 0
+                // where it is not measured, as here.
+                out.extend_from_slice(b"*8\r\n");
                 out.extend_from_slice(&resp_integer(e.id as i64));
                 out.extend_from_slice(&resp_integer(e.timestamp as i64));
                 out.extend_from_slice(&resp_integer(e.duration_us as i64));
@@ -54,6 +56,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 out.extend_from_slice(&resp_bulk_str(&e.client_addr));
                 out.extend_from_slice(&resp_bulk_str(&e.client_name));
                 out.extend_from_slice(&resp_integer(e.argc as i64));
+                out.extend_from_slice(&resp_integer(0));
             }
 
             Some(out)
@@ -73,7 +76,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 "    Return top <count> entries from the slowlog (default: 10, -1 mean all).",
                 "    Entries are made of:",
                 "    id, timestamp, time in microseconds, arguments array, client IP and port,",
-                "    client name, total argument count",
+                "    client name, total argument count, upper-bound estimate of CPU time in",
+                "    microseconds (0: not measured)",
                 "LEN",
                 "    Return the length of the slowlog.",
                 "RESET",

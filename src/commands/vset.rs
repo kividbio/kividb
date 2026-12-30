@@ -44,6 +44,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 struct Addition {
     element: crate::key_bytes::KeyBytes,
     vector: Vec<f32>,
+    /// `SETATTR`'s value, if it was given: an empty one takes them away.
     attrs: Option<Box<str>>,
     metric: Option<crate::vector::DistanceMetric>,
     quant: Option<Quant>,
@@ -92,7 +93,7 @@ fn add_to_vset(db: &store::Db, key: &[u8], lenient: bool, add: Addition) -> Resu
                     add.element,
                     VSetEntry {
                         vector: Some(stored),
-                        attrs: add.attrs,
+                        attrs: add.attrs.filter(|attrs| !attrs.is_empty()),
                     },
                 );
                 let set = Arc::new(RwLock::new(inner));
@@ -162,9 +163,18 @@ fn insert_into(
         ));
     }
     let stored = quantize(inner.quant, add.vector)?;
+    // An element keeps its attributes through a new vector, as in Redis,
+    // unless `SETATTR` gives others.
+    let attrs = match add.attrs {
+        Some(attrs) => Some(attrs).filter(|attrs| !attrs.is_empty()),
+        None => inner
+            .entries
+            .get_mut(&add.element)
+            .and_then(|held| held.attrs.take()),
+    };
     let entry = VSetEntry {
         vector: Some(stored),
-        attrs: add.attrs,
+        attrs,
     };
     let name = add.element.clone();
     let new = inner.entries.insert(add.element, entry).is_none();
