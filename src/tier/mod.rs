@@ -4,7 +4,7 @@
 //! design has it (`docs/design/TIERED_STORAGE.md`, "The disk module").
 //! Neither side knows more of the other: the module sees records and their
 //! ids, never keys' meaning, commands or locks, and the engine never sees a
-//! file. Nothing uses it yet.
+//! file. [`Store`] is the one in use, of either kind.
 //!
 //! The calls here are those that keep, read and release records. The ones
 //! for captures and restarts come with the snapshots that need them.
@@ -25,16 +25,15 @@ pub mod memory;
 pub mod reads;
 #[cfg(unix)]
 pub mod segment;
+pub mod store;
 mod sync;
 
 pub use completion::{Completer, Completion, completion};
+pub use store::Store;
 
 use std::io;
 use std::sync::OnceLock;
 use std::time::Instant;
-
-/// The store in use. In memory until the disk module is there.
-pub type Store = memory::MemoryStore;
 
 static STORE: OnceLock<Store> = OnceLock::new();
 

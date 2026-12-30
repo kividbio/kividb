@@ -1,0 +1,197 @@
+//! The store the process uses: on disk, or the stand-in in memory. What tests
+//! ask of the disk (that it is slow, fails or refuses) is done here, above both.
+
+#[cfg(unix)]
+use super::disk::{self, DiskStore};
+use super::memory::{self, MemoryStore};
+use super::{Buf, Completion, Expect, ExtentId, Record, SegmentStore, TierStats};
+use std::io;
+use std::time::Instant;
+
+pub struct Store {
+    kept: Kept,
+    #[cfg(any(test, debug_assertions))]
+    pub faults: faults::Faults,
+}
+
+enum Kept {
+    Memory(MemoryStore),
+    #[cfg(unix)]
+    Disk(DiskStore),
+}
+
+/// A record held, in the store that has it.
+#[derive(Clone)]
+pub enum Pinned {
+    Memory(memory::Pinned),
+    #[cfg(unix)]
+    Disk(disk::Pinned),
+}
+
+impl From<MemoryStore> for Store {
+    fn from(store: MemoryStore) -> Self {
+        Store::of(Kept::Memory(store))
+    }
+}
+
+#[cfg(unix)]
+impl From<DiskStore> for Store {
+    fn from(store: DiskStore) -> Self {
+        Store::of(Kept::Disk(store))
+    }
+}
+
+/// The same call to whichever store there is.
+macro_rules! either {
+    ($self:ident, $store:ident => $call:expr) => {
+        match &$self.kept {
+            Kept::Memory($store) => $call,
+            #[cfg(unix)]
+            Kept::Disk($store) => $call,
+        }
+    };
+}
+
+impl Store {
+    fn of(kept: Kept) -> Self {
+        Store {
+            kept,
+            #[cfg(any(test, debug_assertions))]
+            faults: faults::Faults::default(),
+        }
+    }
+
+    fn read_kept(&self, pinned: Pinned, deadline: Instant) -> Completion<Buf> {
+        match (&self.kept, pinned) {
+            (Kept::Memory(store), Pinned::Memory(pinned)) => store.read(pinned, deadline),
+            #[cfg(unix)]
+            (Kept::Disk(store), Pinned::Disk(pinned)) => store.read(pinned, deadline),
+            #[cfg(unix)]
+            _ => unreachable!("a record of another store"),
+        }
+    }
+}
+
+impl SegmentStore for Store {
+    type Pinned = Pinned;
+
+    fn append(&self, record: Record<'_>) -> io::Result<ExtentId> {
+        either!(self, store => store.append(record))
+    }
+
+    fn durable(&self, extents: &[ExtentId]) -> Completion<()> {
+        either!(self, store => store.durable(extents))
+    }
+
+    fn record_hash(&self, key: &[u8]) -> u64 {
+        either!(self, store => store.record_hash(key))
+    }
+
+    fn pin(&self, extent: ExtentId, expect: Expect) -> Pinned {
+        match &self.kept {
+            Kept::Memory(store) => Pinned::Memory(store.pin(extent, expect)),
+            #[cfg(unix)]
+            Kept::Disk(store) => Pinned::Disk(store.pin(extent, expect)),
+        }
+    }
+
+    fn read(&self, pinned: Pinned, deadline: Instant) -> Completion<Buf> {
+        let read = || self.read_kept(pinned, deadline);
+        #[cfg(any(test, debug_assertions))]
+        return self.faults.on(read);
+        #[cfg(not(any(test, debug_assertions)))]
+        read()
+    }
+
+    fn release(&self, extent: ExtentId, len: u32) {
+        either!(self, store => store.release(extent, len))
+    }
+
+    fn stats(&self) -> TierStats {
+        either!(self, store => store.stats())
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+pub mod faults {
+    use super::{Buf, Completion};
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// What tests have the reads do, and what they ask of them.
+    #[derive(Default)]
+    pub struct Faults {
+        slow_ms: AtomicU64,
+        reads: AtomicU64,
+        failing: AtomicU64,
+        refusing: AtomicU64,
+        under_way: Arc<AtomicU64>,
+        most_under_way: AtomicU64,
+    }
+
+    /// Whether this read is one of the `next` to come, which are one fewer then.
+    fn one_of(next: &AtomicU64) -> bool {
+        let mut left = next.load(Relaxed);
+        while left > 0 {
+            match next.compare_exchange_weak(left, left - 1, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
+    }
+
+    impl Faults {
+        /// Have every read from now on take `ms` at least.
+        pub fn read_in(&self, ms: u64) {
+            self.slow_ms.store(ms, Relaxed);
+        }
+
+        /// Have the next `n` reads fail.
+        pub fn fail(&self, n: u64) {
+            self.failing.store(n, Relaxed);
+        }
+
+        /// Have the next `n` reads refused, as when too many wait.
+        pub fn refuse(&self, n: u64) {
+            self.refusing.store(n, Relaxed);
+        }
+
+        /// The most slow reads that were under way at once.
+        pub fn most_under_way(&self) -> u64 {
+            self.most_under_way.load(Relaxed)
+        }
+
+        /// Reads asked for since the start.
+        pub fn reads(&self) -> u64 {
+            self.reads.load(Relaxed)
+        }
+
+        pub(super) fn on(&self, read: impl FnOnce() -> Completion<Buf>) -> Completion<Buf> {
+            self.reads.fetch_add(1, Relaxed);
+            let answer = if one_of(&self.refusing) {
+                Completion::ready(Err(io::ErrorKind::WouldBlock.into()))
+            } else if one_of(&self.failing) {
+                Completion::ready(Err(io::Error::other("the read was to fail")))
+            } else {
+                read()
+            };
+            let ms = self.slow_ms.load(Relaxed);
+            if ms == 0 {
+                return answer;
+            }
+            let (completer, completion) = crate::tier::completion();
+            let under_way = self.under_way.clone();
+            let now = under_way.fetch_add(1, Relaxed) + 1;
+            self.most_under_way.fetch_max(now, Relaxed);
+            crate::cpus::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let answer = answer.wait();
+                under_way.fetch_sub(1, Relaxed);
+                completer.complete(answer);
+            });
+            completion
+        }
+    }
+}

@@ -101,7 +101,7 @@ fn tier(ctx: &mut Ctx) -> Vec<u8> {
         // How long a read takes from now on.
         Some(b"SLOW") if ctx.cmd.len() == 4 => {
             if let Some(store) = crate::tier::store() {
-                store.read_in(atoi(ctx.cmd[3]).max(0) as u64);
+                store.faults.read_in(atoi(ctx.cmd[3]).max(0) as u64);
             }
             resp_simple("OK")
         }
@@ -121,23 +121,23 @@ fn tier(ctx: &mut Ctx) -> Vec<u8> {
         // How many of the reads to come fail.
         Some(b"FAIL") if ctx.cmd.len() == 4 => {
             if let Some(store) = crate::tier::store() {
-                store.fail(atoi(ctx.cmd[3]).max(0) as u64);
+                store.faults.fail(atoi(ctx.cmd[3]).max(0) as u64);
             }
             resp_simple("OK")
         }
         // How many of the reads to come are refused.
         Some(b"REFUSE") if ctx.cmd.len() == 4 => {
             if let Some(store) = crate::tier::store() {
-                store.refuse(atoi(ctx.cmd[3]).max(0) as u64);
+                store.faults.refuse(atoi(ctx.cmd[3]).max(0) as u64);
             }
             resp_simple("OK")
         }
         // The most reads that were under way at once.
-        Some(b"MOST") => {
-            resp_integer(crate::tier::store().map_or(0, |store| store.most_under_way() as i64))
-        }
+        Some(b"MOST") => resp_integer(
+            crate::tier::store().map_or(0, |store| store.faults.most_under_way() as i64),
+        ),
         Some(b"READS") => {
-            resp_integer(crate::tier::store().map_or(0, |store| store.reads() as i64))
+            resp_integer(crate::tier::store().map_or(0, |store| store.faults.reads() as i64))
         }
         Some(b"PROMOTED") => resp_integer(crate::store::promote::promoted() as i64),
         Some(b"RECORDS") => {

@@ -254,6 +254,18 @@ jobs:
           --workspace-remap "$GITHUB_WORKSPACE"
           --partition hash:${{ matrix.shard }}/6
 
+      # Above they run on the stand-in, which keeps its records in memory.
+      - name: The tests of values on disk, on files
+        env:
+          KIVIDB_TEST_TIER: disk
+        run: >-
+          cargo-nextest nextest run --profile ci
+          --archive-file nextest-archive.tar.zst
+          --extract-to "$GITHUB_WORKSPACE" --extract-overwrite
+          --workspace-remap "$GITHUB_WORKSPACE"
+          -E 'binary(/^on_disk_/)'
+          --partition hash:${{ matrix.shard }}/6
+
   # Mixed-version tests need the 1.2.2 release binary, pinned by digest.
   mixed-version:
     needs: build-tests
