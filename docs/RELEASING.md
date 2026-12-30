@@ -216,7 +216,7 @@ Homebrew formulas stay with the highest version. `scripts/release/newest.sh vX.Y
 says which of them a tag would move. GitHub itself would call the release published
 last the latest one. The workflow that runs is the one at the tag, so a branch from
 before this first needs the newest release's `release.yml`, with the workflows it
-calls, and `scripts/release/newest.sh`.
+calls, `scripts/release/newest.sh` and `packaging/repos/build-repos.sh`.
 
 ## After publishing: what follows the same day
 
