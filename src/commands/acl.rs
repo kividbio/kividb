@@ -53,7 +53,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 // Return commands in a specific category — delegate to server.rs helper
                 let cat = String::from_utf8_lossy(cmd[2]).to_ascii_lowercase();
                 match crate::commands::server::acl_cat_commands_opt(&cat) {
-                    Some(cmds) => Some(resp_array(cmds.iter().map(|c| resp_bulk_str(c)).collect())),
+                    // In lower case, as Redis names them.
+                    Some(cmds) => Some(resp_array(
+                        cmds.iter()
+                            .map(|c| resp_bulk_str(&c.to_ascii_lowercase()))
+                            .collect(),
+                    )),
                     None => Some(resp_error(&format!(
                         "ERR Unknown category '{}', try ACL CAT",
                         cat

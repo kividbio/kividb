@@ -1836,6 +1836,113 @@ fn test_geosearch_bybox() {
     assert_eq!(arr.len(), 2, "expected Palermo and Catania inside box");
 }
 
+// GEOSEARCH BYPOLYGON, with the answers Valkey 9.2 gives.
+#[test]
+fn geosearch_by_polygon_answers_as_valkey() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    for (lon, lat, member) in [
+        ("0", "0", "zero"),
+        ("10", "0", "east"),
+        ("0", "10", "north"),
+        ("10", "10", "corner"),
+        ("5", "5", "mid"),
+        ("179", "5", "datel"),
+        ("-179", "5", "dater"),
+    ] {
+        c.cmds(&["GEOADD", "s", lon, lat, member]);
+    }
+    let mut ask = |line: &str| c.cmds(&line.split(' ').collect::<Vec<_>>());
+    let found = |r: RespValue| -> Vec<(String, String)> {
+        r.as_array()
+            .iter()
+            .map(|e| {
+                let e = e.as_array();
+                (e[0].as_str().to_string(), e[1].as_str().to_string())
+            })
+            .collect()
+    };
+    let pairs = |l: &[(&str, &str)]| -> Vec<(String, String)> {
+        l.iter()
+            .map(|(m, d)| (m.to_string(), d.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        found(ask(
+            "GEOSEARCH s BYPOLYGON 4 0 0 10 0 10 10 0 10 ASC WITHDIST"
+        )),
+        pairs(&[("mid", "2113.5207"), ("zero", "787481.6490")])
+    );
+    assert_eq!(
+        found(ask("GEOSEARCH s BYPOLYGON 3 -1 -1 11 -1 5 11 ASC WITHDIST")),
+        pairs(&[
+            ("mid", "221952.3701"),
+            ("zero", "648593.7214"),
+            ("east", "648594.1757")
+        ])
+    );
+    // Its middle is nearer the pole than a position can be: the distances
+    // are from the middle of the rectangle around it, (0, 81.5).
+    c.cmds(&["GEOADD", "p", "0", "80", "top"]);
+    let mut ask = |line: &str| c.cmds(&line.split(' ').collect::<Vec<_>>());
+    let top = found(ask(
+        "GEOSEARCH p BYPOLYGON 4 -180 85 0 78 180 85 0 84.9 WITHDIST",
+    ));
+    assert_eq!(top, pairs(&[("top", "166839.3289")]));
+    // The whole map, and a side that would cross the 180th meridian.
+    let all = ask("GEOSEARCH s BYPOLYGON 4 -180 -85 180 -85 180 85 -180 85");
+    assert_eq!(all.as_array().len(), 7);
+    let none = ask("GEOSEARCH s BYPOLYGON 4 170 1 -170 1 -170 2 170 2");
+    assert!(none.as_array().is_empty());
+    // Stored, with the distances.
+    let r = ask("GEOSEARCHSTORE d s BYPOLYGON 4 -1 -1 11 -1 11 11 -1 11 STOREDIST");
+    assert_eq!(r.as_int(), 5);
+    let mid: f64 = ask("ZSCORE d mid").as_str().parse().unwrap();
+    assert!((mid - 3047.690).abs() < 0.001, "{mid}");
+    // Nothing there: the corners are still read.
+    let r = ask("GEOSEARCH nokey BYPOLYGON 3 0 0 1 1 2 2");
+    assert!(r.as_array().is_empty());
+    for (line, error) in [
+        (
+            "GEOSEARCH s BYPOLYGON 2 0 0 1 1",
+            "GEOSEARCH BYPOLYGON must have at least 3 vertices",
+        ),
+        (
+            "GEOSEARCH nokey BYPOLYGON 3 0 0 1 1 2",
+            "GEOSEARCH BYPOLYGON must have at least 3 vertices",
+        ),
+        (
+            "GEOSEARCH s BYPOLYGON 9223372036854775807 0 0 1 1 2 2",
+            "GEOSEARCH BYPOLYGON must have at least 3 vertices",
+        ),
+        (
+            "GEOSEARCH s BYPOLYGON x 0 0 1 1 2 2",
+            "invalid number of vertices",
+        ),
+        (
+            "GEOSEARCH s BYPOLYGON 3 0 0 1 1 200 2",
+            "invalid longitude,latitude pair 200.000000,2.000000",
+        ),
+        ("GEOSEARCH s BYPOLYGON 3 0 0 1 1 2 2 3 3", "syntax error"),
+        (
+            "GEOSEARCH s FROMLONLAT 0 0 BYPOLYGON 3 0 0 1 1 2 2",
+            "syntax error",
+        ),
+        (
+            "GEOSEARCH s BYPOLYGON 3 0 0 1 1 2 2 FROMLONLAT 0 0",
+            "syntax error",
+        ),
+        (
+            "GEOSEARCH s BYPOLYGON 3 0 0 1 1 2 2 BYRADIUS 1 KM",
+            "syntax error",
+        ),
+    ] {
+        let r = format!("{:?}", ask(line));
+        assert!(r.contains(error), "{line}: {r}");
+    }
+}
+
 // GEOSEARCH WITHDIST — results include distance
 #[test]
 fn test_geosearch_withdist() {
@@ -2298,4 +2405,26 @@ fn pfcount_caches_the_count_in_the_value_and_pfadd_marks_it_stale() {
     c.cmds(&["PFADD", "old", "a", "b", "c", "d"]);
     c.cmd(&[b"SETRANGE", b"old", b"8", &[0u8; 8]]);
     assert_eq!(c.cmds(&["PFCOUNT", "old"]).as_int(), 4);
+}
+
+/// Over RESP2 the null in the place of a position is an array's, for a
+/// missing member and for a missing key: `GEOHASH`'s is a string's.
+#[test]
+fn geopos_answers_a_null_array_for_a_missing_member() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    c.cmds(&["GEOADD", "cities", "13.361389", "38.115556", "Palermo"]);
+    let mut raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    for (line, reply) in [
+        ("GEOPOS cities none", "*1\r\n*-1\r\n"),
+        ("GEOPOS nokey a b", "*2\r\n*-1\r\n*-1\r\n"),
+        ("GEOHASH nokey a", "*1\r\n$-1\r\n"),
+    ] {
+        raw.write_all(format!("{line}\r\n").as_bytes()).unwrap();
+        let mut got = vec![0; reply.len()];
+        raw.read_exact(&mut got).unwrap();
+        assert_eq!(String::from_utf8_lossy(&got), reply, "{line}");
+    }
 }

@@ -471,7 +471,7 @@ Vector Sets are a standalone data structure (Redis 8+) — vectors stored direct
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `VADD` | `VADD key [REDUCE dim] [DISTANCE L2\|COSINE\|INNERPRODUCT] (FP32 \| VALUES num) vector element [SETATTR json] [NOQUANT\|Q8\|BIN] [EF n] [M n]` | Add or update an element with its vector; `FP32` accepts raw little-endian bytes, `VALUES n` accepts space-separated floats; returns 1 if new, 0 if updated; AOF-logged. A component that is NaN or infinite as an `f32` is `ERR invalid vector specification` (Redis takes an infinite one, and keeps NaN). `NOQUANT`, `Q8` (int8 with a norm and range, as Redis) or `BIN` (one bit per component) is chosen when the set is made; a set made without one keeps f32 (Redis's default is `Q8`) and accepts any of them later, as 1.2 did; a set made with one refuses another with Redis's `asked quantization mismatch` error; a `VADD` without one is accepted into any set, in its quantization (Redis accepts it only into a `Q8` set). `M` (4 to 4096, default 16) and `EF` (1 to 1,000,000, default 200) set the graph's links per node and the candidates an insert explores, for the set the `VADD` makes; another `M` than the set's (16 when none is given) is refused with Redis's `asked M value mismatch with existing vector set`. They are not saved: a set loaded from a snapshot, restored or copied has 16 and 200, and takes any `M` (replicated and replayed writes take any too). `CAS` is accepted and changes nothing (see [How VSIM searches](#how-vsim-searches) for how the graph is linked) |
+| `VADD` | `VADD key [REDUCE dim] [DISTANCE L2\|COSINE\|INNERPRODUCT] (FP32 \| VALUES num) vector element [SETATTR json] [NOQUANT\|Q8\|BIN] [EF n] [M n]` | Add or update an element with its vector; `FP32` accepts raw little-endian bytes, `VALUES n` accepts space-separated floats; returns 1 if new, 0 if updated (an updated element keeps its attributes unless `SETATTR` is given); AOF-logged. A component that is NaN or infinite as an `f32` is `ERR invalid vector specification` (Redis takes an infinite one, and keeps NaN). `NOQUANT`, `Q8` (int8 with a norm and range, as Redis) or `BIN` (one bit per component) is chosen when the set is made; a set made without one keeps f32 (Redis's default is `Q8`) and accepts any of them later, as 1.2 did; a set made with one refuses another with Redis's `asked quantization mismatch` error; a `VADD` without one is accepted into any set, in its quantization (Redis accepts it only into a `Q8` set). `M` (4 to 4096, default 16) and `EF` (1 to 1,000,000, default 200) set the graph's links per node and the candidates an insert explores, for the set the `VADD` makes; another `M` than the set's (16 when none is given) is refused with Redis's `asked M value mismatch with existing vector set`. They are not saved: a set loaded from a snapshot, restored or copied has 16 and 200, and takes any `M` (replicated and replayed writes take any too). `CAS` is accepted and changes nothing (see [How VSIM searches](#how-vsim-searches) for how the graph is linked) |
 | `VREM` | `VREM key element [element ...]` | Remove one or more elements; returns count removed; AOF-logged |
 | `VCARD` | `VCARD key` | Return the number of elements in the set; 0 if key does not exist |
 | `VDIM` | `VDIM key` | Return the vector dimension; nil if key does not exist |
@@ -645,8 +645,8 @@ Geospatial commands operate on geographic coordinates. Geo indexes are stored as
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `GEOSEARCH` | `GEOSEARCH key <FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <M \| KM \| FT \| MI> \| BYBOX width height <M \| KM \| FT \| MI>> [ASC \| DESC] [COUNT count [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH]` | Query members inside a circle or axis-aligned box; `FROMMEMBER` uses an existing member as the centre; `FROMLONLAT` uses explicit coordinates; `BYRADIUS` filters by great-circle distance; `BYBOX` filters by an axis-aligned bounding rectangle; results are sorted nearest-first by default; `WITHDIST` appends the distance in the requested unit; `WITHCOORD` appends the decoded `[lon, lat]`; `WITHHASH` appends the raw integer geohash score |
-| `GEOSEARCHSTORE` | `GEOSEARCHSTORE destination source <FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <M \| KM \| FT \| MI> \| BYBOX width height <M \| KM \| FT \| MI>> [ASC \| DESC] [COUNT count [ANY]] [STOREDIST]` | Same search as `GEOSEARCH` but writes the results into `destination` as a sorted set; without `STOREDIST` the score is the geohash (so the destination is itself a valid geo index); with `STOREDIST` the score is the distance in the requested unit; returns the number of members stored; AOF-logged |
+| `GEOSEARCH` | `GEOSEARCH key <<FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <M \| KM \| FT \| MI> \| BYBOX width height <M \| KM \| FT \| MI>> \| BYPOLYGON vertices longitude latitude [longitude latitude ...]> [ASC \| DESC] [COUNT count [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH]` | Query members inside a circle or axis-aligned box; `FROMMEMBER` uses an existing member as the centre; `FROMLONLAT` uses explicit coordinates; `BYRADIUS` filters by great-circle distance; `BYBOX` filters by an axis-aligned bounding rectangle; `BYPOLYGON`, as in Valkey 9, by a polygon of three corners or more, whose sides are straight on the map of longitudes and latitudes and do not cross the 180th meridian: it takes no `FROM…`, and distances are in metres from the middle of its corners; results are sorted nearest-first by default; `WITHDIST` appends the distance in the requested unit; `WITHCOORD` appends the decoded `[lon, lat]`; `WITHHASH` appends the raw integer geohash score |
+| `GEOSEARCHSTORE` | `GEOSEARCHSTORE destination source <<FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <M \| KM \| FT \| MI> \| BYBOX width height <M \| KM \| FT \| MI>> \| BYPOLYGON vertices longitude latitude [longitude latitude ...]> [ASC \| DESC] [COUNT count [ANY]] [STOREDIST]` | Same search as `GEOSEARCH` but writes the results into `destination` as a sorted set; without `STOREDIST` the score is the geohash (so the destination is itself a valid geo index); with `STOREDIST` the score is the distance in the requested unit; returns the number of members stored; AOF-logged |
 
 ### Legacy commands
 
@@ -2016,10 +2016,10 @@ Tracks commands that exceed a configurable execution-time threshold. Stored in a
 | `SLOWLOG LEN` | `SLOWLOG LEN` | Return the current number of entries in the log |
 | `SLOWLOG RESET` | `SLOWLOG RESET` | Clear all entries. Returns `OK` |
 
-**Entry format** — each entry is a 7-element array, as in Redis 8.10:
+**Entry format** — each entry is an 8-element array, as in Redis 8.10:
 
 ```
-*7
+*8
 :<id>                     ← monotonically increasing integer, unique across the server lifetime
 :<unix-timestamp-seconds> ← when the command started (not when it was logged)
 :<duration-microseconds>  ← wall-clock time of execute_command only; excludes network I/O
@@ -2029,6 +2029,7 @@ Tracks commands that exceed a configurable execution-time threshold. Stored in a
 $<len> <client-addr>      ← host:port of the client connection
 $<len> <client-name>      ← CLIENT SETNAME value, or empty string if unnamed
 :<argc>                   ← how many arguments the command had before truncation
+:0                        ← Redis's estimate of the CPU time in microseconds; KiviDB does not measure it
 ```
 
 **Design notes:**

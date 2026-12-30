@@ -2328,3 +2328,25 @@ fn test_vset_expire_and_persist() {
     assert_eq!(c.cmds(&["VDIM", "ttl_vs"]).as_int(), 3);
     assert_eq!(c.cmds(&["VCARD", "ttl_vs"]).as_int(), 1);
 }
+
+/// A new vector for an element leaves its attributes, unless `SETATTR`
+/// gives others or none.
+#[test]
+fn an_element_keeps_its_attributes_through_a_new_vector() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let mut vadd = |vector: [&str; 2], more: &[&str]| {
+        let mut args = vec!["VADD", "vs", "VALUES", "2", vector[0], vector[1], "cat"];
+        args.extend(more);
+        c.cmds(&args).as_int();
+        format!("{:?}", c.cmds(&["VGETATTR", "vs", "cat"]))
+    };
+    let first = vadd(["1", "0"], &["SETATTR", r#"{"price":60}"#]);
+    assert_eq!(vadd(["0", "1"], &[]), first);
+    let other = vadd(["0", "1"], &["SETATTR", r#"{"price":70}"#]);
+    assert_ne!(other, first);
+    assert_eq!(vadd(["1", "1"], &[]), other);
+    let none = vadd(["1", "1"], &["SETATTR", ""]);
+    assert_eq!(none, format!("{:?}", c.cmds(&["VGETATTR", "vs", "no"])));
+}

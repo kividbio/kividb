@@ -369,6 +369,17 @@ pub fn resp_null_for(resp: u8) -> Vec<u8> {
     }
 }
 
+/// Null in the place of an array, shaped for `resp`: RESP3's `_` or RESP2's
+/// `*-1`.
+#[inline]
+pub fn resp_null_array_for(resp: u8) -> Vec<u8> {
+    if resp >= 3 {
+        resp_null_resp3()
+    } else {
+        resp_null_array()
+    }
+}
+
 /// Double shaped for `resp` — RESP3's `,` or RESP2's bulk string.
 ///
 /// RESP2 has no double type, so scores/distances have always gone out as bulk

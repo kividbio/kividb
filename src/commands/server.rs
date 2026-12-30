@@ -2301,8 +2301,29 @@ fn keysizes_text(store: &crate::store::Store) -> String {
 /// A count older than twice that is not given: the keys may have changed
 /// past recognition since (a `FLUSHALL`, a load), and `INFO all` waits for
 /// a new one, as before.
+///
+/// Where the pass is short, it is made every time.
 fn keysizes_section(ctx: &Ctx, fresh: bool) -> String {
-    keysizes_cached(ctx.store, fresh, keysizes_text)
+    keysizes_cached(
+        ctx.store,
+        fresh || keysizes_pass_is_short(ctx.store),
+        keysizes_text,
+    )
+}
+
+/// Whether a count of `store` goes over few enough buckets to be made for
+/// each `INFO all`: about 20 ns a key, under a millisecond in all.
+fn keysizes_pass_is_short(store: &crate::store::Store) -> bool {
+    let mut left = 32 * KEYSIZES_BUCKETS;
+    store.iter().flat_map(|db| db.iter()).all(|shard| {
+        let map = read_lock!(shard);
+        // A large machine has more shards than a small keyspace has keys.
+        let buckets = if map.is_empty() { 0 } else { map.buckets() };
+        drop(map);
+        let fits = buckets <= left;
+        left = left.saturating_sub(buckets);
+        fits
+    })
 }
 
 /// What makes the text of a count: [`keysizes_text`], or a test's.
@@ -4408,6 +4429,10 @@ fn keysizes_of_shard(shard: &crate::store::Shard, between: &mut dyn FnMut()) -> 
         let mut size = None;
         loop {
             let map = read_lock!(shard);
+            // Its table can still be as large as the keys it held.
+            if map.is_empty() {
+                return [[0u64; 65]; 5];
+            }
             let buckets = map.buckets();
             // A growth's steps move keys without a change of size.
             let layout = (buckets, map.layout());
@@ -7600,6 +7625,22 @@ mod keysizes_tests {
             keysizes_cached(&store, false, keysizes_text),
             "db0_distrib_strings_sizes:1=1,2=1\r\n"
         );
+    }
+
+    /// A small keyspace is counted for every `INFO all`; one of more than
+    /// 32,768 buckets is not.
+    #[test]
+    fn a_short_pass_is_made_every_time() {
+        let store = crate::store::new_store(11);
+        assert!(keysizes_pass_is_short(&store));
+        for i in 0..1_000 {
+            set(&store, &format!("k{i}"), "v");
+        }
+        assert!(keysizes_pass_is_short(&store));
+        for i in 0..40_000 {
+            set(&store, &format!("k{i}"), "v");
+        }
+        assert!(!keysizes_pass_is_short(&store));
     }
 
     /// A count by name while one is under way aside leaves it under way.

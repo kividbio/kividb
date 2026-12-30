@@ -382,16 +382,16 @@ fn test_slowlog_entry_produced_with_zero_threshold() {
     assert!(len >= 1, "expected >= 1 slowlog entry after SET, got {len}");
 }
 
-// Each entry is a 7-element array. The seventh — the command's total argument
-// count — was added in Redis 8.10.
+// Each entry is an 8-element array. The command's total argument count and its
+// CPU time were added in Redis 8.10.
 #[test]
-fn test_slowlog_entry_has_seven_fields() {
+fn test_slowlog_entry_has_eight_fields() {
     let port = free_port();
     start_server_log_all(port);
     let mut c = Conn::connect(port);
 
     c.cmd(&["SLOWLOG", "RESET"]);
-    c.cmd(&["SET", "seven_field_key", "v"]);
+    c.cmd(&["SET", "eight_field_key", "v"]);
 
     let entries = c.cmd(&["SLOWLOG", "GET"]);
     let arr = entries.as_array();
@@ -401,8 +401,8 @@ fn test_slowlog_entry_has_seven_fields() {
     assert!(entry.is_array());
     assert_eq!(
         entry.as_array().len(),
-        7,
-        "each slowlog entry must have exactly 7 fields: {:?}",
+        8,
+        "each slowlog entry must have exactly 8 fields: {:?}",
         entry
     );
 }
@@ -433,6 +433,9 @@ fn test_slowlog_entry_reports_untruncated_argument_count() {
     assert_eq!(logged.len(), 32);
     assert_eq!(logged[31].as_str(), "... (2 more arguments)");
     assert_eq!(entry[6].as_int(), 33);
+    // The CPU time, 0 where it is not measured.
+    assert_eq!(entry.len(), 8);
+    assert_eq!(entry[7].as_int(), 0);
 }
 
 // `slowlog-entry-max-argc` and `slowlog-entry-max-string-len` (Redis 8.8) are
