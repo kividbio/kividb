@@ -426,3 +426,43 @@ fn a_copy_that_waits_for_the_disk_is_given_up() {
         assert!(took < Duration::from_secs(10), "{io}: {took:?}");
     }
 }
+
+/// A replica whose copy takes longer to make than its `repl-timeout` hears of its
+/// master meanwhile, and waits for it.
+#[test]
+fn a_replica_waits_for_a_copy_that_takes_long() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 7000"), "OK");
+        let replica = Server::start(io, &["--repl-timeout", "3"]);
+        let mut copy = replica.conn();
+        let line = format!("REPLICAOF 127.0.0.1 {}", server.port);
+        assert_eq!(copy.cmd(&line), "OK");
+        in_step(&mut copy);
+        assert_eq!(info(&mut conn, "sync_full:"), 1, "{io}: it asked again");
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 0"), "OK");
+        assert_eq!(dataset(&mut copy), dataset(&mut conn), "{io}");
+    }
+}
+
+/// Only one that says so is sent empty lines: an earlier release takes the first
+/// for the reply it waits for.
+#[test]
+fn empty_lines_are_for_those_that_take_them() {
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 4000"), "OK");
+        for (capa, first) in [("kdb-blocks", b'+'), ("empty-lines", b'\n')] {
+            let mut link = server.conn();
+            assert_eq!(link.cmd(&format!("REPLCONF capa {capa}")), "OK");
+            link.send("PSYNC ? -1");
+            let mut byte = [0];
+            link.0.read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], first, "{io}, {capa}");
+        }
+    }
+}

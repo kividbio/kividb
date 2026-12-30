@@ -736,6 +736,9 @@ pub struct ClientInfo {
     /// It sent `REPLCONF capa kdb-blocks`: it reads a compressed snapshot
     /// (#879).
     pub replica_kdb_blocks: bool,
+    /// It sent `REPLCONF capa empty-lines`: it passes over those before the reply
+    /// to its `PSYNC`.
+    pub replica_empty_lines: bool,
     /// It has sent a `REPLCONF`: a replica in its handshake, which can be
     /// silent for a while before its `PSYNC` (working out its dataset's
     /// fingerprint after `+DIGEST`). `timeout` leaves it alone.
@@ -793,6 +796,7 @@ impl ClientInfo {
             replica_vset_quant: None,
             replica_slot_imports: false,
             replica_kdb_blocks: false,
+            replica_empty_lines: false,
             replica_handshake: false,
             subscriptions: [0; 3],
         };
@@ -1398,6 +1402,7 @@ impl ClientRegistryInner {
                 replica_vset_quant: c.replica_vset_quant,
                 replica_slot_imports: c.replica_slot_imports,
                 replica_kdb_blocks: c.replica_kdb_blocks,
+                replica_empty_lines: c.replica_empty_lines,
                 replica_handshake: c.replica_handshake,
                 subscriptions: c.subscriptions,
             })
@@ -1447,6 +1452,7 @@ impl ClientRegistryInner {
             replica_vset_quant: c.replica_vset_quant,
             replica_slot_imports: c.replica_slot_imports,
             replica_kdb_blocks: c.replica_kdb_blocks,
+            replica_empty_lines: c.replica_empty_lines,
             replica_handshake: c.replica_handshake,
             subscriptions: c.subscriptions,
         })

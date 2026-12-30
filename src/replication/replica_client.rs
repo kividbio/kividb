@@ -880,6 +880,8 @@ async fn run_replication_session(
     //
     // And that it reads a compressed snapshot (`kdb-blocks`, #879), which a
     // master of 1.2 or earlier does not know, and passes over.
+    //
+    // And that it passes over empty lines while it waits (`empty-lines`).
     let mut capas = vec![
         "REPLCONF",
         "capa",
@@ -890,6 +892,8 @@ async fn run_replication_session(
         "vset-quant",
         "capa",
         crate::replication::KDB_BLOCKS_CAPA,
+        "capa",
+        crate::replication::EMPTY_LINES_CAPA,
     ];
     if !crate::replication::hides_slot_imports_capability() {
         capas.extend(["capa", crate::replication::SLOT_IMPORTS_CAPA]);
@@ -3220,6 +3224,8 @@ pub async fn handle_replica_connection<R, W>(
     slot_imports_announced: bool,
     // It sent `REPLCONF capa kdb-blocks` (#879).
     kdb_blocks_announced: bool,
+    // It sent `REPLCONF capa empty-lines`.
+    empty_lines_announced: bool,
     // The connection's `CLIENT KILL` signal: it ends the link (#595).
     mut kill_rx: crate::client_registry::KillRx,
 ) -> Result<(), Box<dyn std::error::Error>>
@@ -3407,15 +3413,25 @@ where
                 }
             });
             let mut making = std::pin::pin!(making);
-            let made = tokio::select! {
-                made = &mut making => made,
-                _ = &mut ack_reader_task.0 => {
-                    // Let go of once it has ended: it may be yet to register
-                    // the replica.
-                    queue.note_replica_left();
-                    let _ = making.await;
-                    rollback_hub(&hub_tx, replica_id);
-                    return Ok(());
+            let mut alive = tokio::time::interval(crate::replication::SIGN_OF_LIFE);
+            alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first is over at once.
+            alive.tick().await;
+            let made = loop {
+                tokio::select! {
+                    made = &mut making => break made,
+                    _ = &mut ack_reader_task.0 => {
+                        // Let go of once it has ended: it may be yet to register
+                        // the replica.
+                        queue.note_replica_left();
+                        let _ = making.await;
+                        rollback_hub(&hub_tx, replica_id);
+                        return Ok(());
+                    }
+                    // One that cannot be sent is the reader's to notice.
+                    _ = alive.tick(), if empty_lines_announced && !legacy_sync => {
+                        let _ = crate::server::write_whole(&mut *writer.lock().await, b"\n").await;
+                    }
                 }
             };
             match made {

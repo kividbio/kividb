@@ -4195,6 +4195,15 @@ pub fn psync_reply_keeps_vset_quant(reply: &str) -> bool {
 /// Redis) is sent the plain image, as before.
 pub const KDB_BLOCKS_CAPA: &str = "kdb-blocks";
 
+/// The capability by which a replica says it passes over empty lines before the
+/// reply to its `PSYNC`: it is sent one every [`SIGN_OF_LIFE`] while its full
+/// sync is made, however long that takes, and does not run into its
+/// `repl-timeout`. KiviDB before 1.3.1 would take one for the reply.
+pub const EMPTY_LINES_CAPA: &str = "empty-lines";
+
+/// As often as Redis sends them.
+pub const SIGN_OF_LIFE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The capability by which a replica asks to be told of its master's atomic
 /// slot imports, and a master's `PSYNC` reply says it tells (#741).
 pub const SLOT_IMPORTS_CAPA: &str = "slot-imports";

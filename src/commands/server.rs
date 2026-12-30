@@ -6693,6 +6693,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     });
                 }
                 if cmd[i].eq_ignore_ascii_case(b"capa")
+                    && cmd[i + 1]
+                        .eq_ignore_ascii_case(crate::replication::EMPTY_LINES_CAPA.as_bytes())
+                {
+                    ctx.client_registry.update(ctx.client_id, |info| {
+                        info.replica_empty_lines = true;
+                    });
+                }
+                if cmd[i].eq_ignore_ascii_case(b"capa")
                     && cmd[i + 1].eq_ignore_ascii_case(b"vset-quant")
                 {
                     ctx.client_registry.update(ctx.client_id, |info| {
