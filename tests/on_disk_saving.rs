@@ -400,3 +400,29 @@ fn a_copy_for_a_replica_that_left_is_given_up() {
         assert_eq!(dataset(&mut copy), dataset(&mut conn), "{io}");
     }
 }
+
+/// So is one whose record the disk has not read yet: it does not wait for it.
+#[test]
+fn a_copy_that_waits_for_the_disk_is_given_up() {
+    for io in io_models() {
+        let server = Server::start(io, &["--logfile", "log"]);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 20000"), "OK");
+        let replica = Server::start(io, &[]);
+        let mut copy = replica.conn();
+        let line = format!("REPLICAOF 127.0.0.1 {}", server.port);
+        assert_eq!(copy.cmd(&line), "OK");
+        wait_until("the full sync", || info(&mut conn, "sync_full:") == 1);
+        // Its reads are begun.
+        wait_until("the reads", || number(&mut conn, "DEBUG TIER READS") > 0);
+        let left = Instant::now();
+        assert_eq!(copy.cmd("REPLICAOF NO ONE"), "OK");
+        wait_until("it to be given up", || {
+            std::fs::read_to_string(server.dir.path().join("log"))
+                .is_ok_and(|log| log.contains("its full sync is given up"))
+        });
+        let took = left.elapsed();
+        assert!(took < Duration::from_secs(10), "{io}: {took:?}");
+    }
+}

@@ -59,6 +59,9 @@ impl<T> Drop for Completer<T> {
     }
 }
 
+/// How often [`Completion::wait_while`] asks whether to wait on.
+const ASKED_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl<T> Completion<T> {
     /// Work already done.
     pub fn ready(answer: io::Result<T>) -> Self {
@@ -69,7 +72,14 @@ impl<T> Completion<T> {
     }
 
     /// Waits on this thread.
-    pub fn wait(mut self) -> io::Result<T> {
+    pub fn wait(self) -> io::Result<T> {
+        self.wait_while(|| Ok(()))
+    }
+
+    /// Waits on this thread for as long as `wanted` is no error, asked now and
+    /// then: that error is the answer otherwise, and the work ends without
+    /// anyone to take its own.
+    pub fn wait_while(mut self, wanted: impl Fn() -> io::Result<()>) -> io::Result<T> {
         struct Unpark(std::thread::Thread);
         impl Wake for Unpark {
             fn wake(self: Arc<Self>) {
@@ -82,7 +92,8 @@ impl<T> Completion<T> {
             if let Poll::Ready(answer) = Pin::new(&mut self).poll(&mut context) {
                 return answer;
             }
-            std::thread::park();
+            wanted()?;
+            std::thread::park_timeout(ASKED_EVERY);
         }
     }
 }
@@ -121,6 +132,22 @@ mod tests {
         assert_eq!(completion.wait().unwrap(), 7);
         worker.join().unwrap();
         assert_eq!(Completion::ready(Ok(8)).wait().unwrap(), 8);
+    }
+
+    #[test]
+    fn a_wait_ends_once_its_answer_is_not_wanted() {
+        let (completer, completion) = completion::<()>();
+        let asked = std::cell::Cell::new(0);
+        let ended = completion.wait_while(|| {
+            asked.set(asked.get() + 1);
+            match asked.get() {
+                1..3 => Ok(()),
+                _ => Err(io::ErrorKind::Interrupted.into()),
+            }
+        });
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        // Nobody is there to take it.
+        completer.complete(Ok(()));
     }
 
     #[test]

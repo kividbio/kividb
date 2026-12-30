@@ -6481,6 +6481,14 @@ pub struct FrozenDataset {
     wanted: Option<Wanted>,
 }
 
+/// After how many times to live an image is asked for again (see
+/// [`still_wanted`]).
+const ASKED_EVERY_TIMES: usize = 1 << 16;
+
+/// And after how many bytes of strings, each counted as [`ENTRY_COST`] more.
+const ASKED_EVERY_BYTES: usize = 16 << 20;
+const ENTRY_COST: usize = 64;
+
 /// Says whether an image is still wanted.
 type Wanted = Box<dyn Fn() -> bool + Send>;
 
@@ -7937,7 +7945,14 @@ impl FrozenDataset {
             for part in std::mem::take(&mut db.strings) {
                 still_wanted(self.wanted.as_ref())?;
                 let held = part.capacity() * std::mem::size_of::<store::EntryRef>();
+                let mut since_asked = 0;
                 for entry in part {
+                    // A part may be every string there is.
+                    since_asked += ENTRY_COST + frozen_string(&entry).len();
+                    if since_asked >= ASKED_EVERY_BYTES {
+                        since_asked = 0;
+                        still_wanted(self.wanted.as_ref())?;
+                    }
                     write_key(out, entry.key())?;
                     if entry.blessed() {
                         out.write_all(&[TAG_BLESSED])?;
@@ -7978,6 +7993,7 @@ impl FrozenDataset {
             // Each copy goes as soon as it is written, as each string's
             // hold does.
             for part in std::mem::take(&mut db.sketches) {
+                still_wanted(self.wanted.as_ref())?;
                 let copies = part.capacity() * std::mem::size_of::<(Key, crate::sketch::Sketch)>();
                 for (key, sketch) in part {
                     write_key(out, key.as_bytes())?;
@@ -7994,6 +8010,7 @@ impl FrozenDataset {
         // any order (`read_image` finds each section by its magic), as 1.2.0
         // reads them too.
         self.write_expiries(out, &timed_strings)?;
+        still_wanted(self.wanted.as_ref())?;
         write_kdb_functions_section(out, self.functions.as_deref())?;
         out.write_all(&self.index_section)?;
         out.write_all(&self.alias_section)?;
@@ -8030,7 +8047,10 @@ impl FrozenDataset {
         out.write_all(&(self.dbs.len() as u32).to_le_bytes())?;
         for ((db, strings), count) in self.dbs.iter().zip(strings).zip(counts) {
             out.write_all(&(count as u32).to_le_bytes())?;
-            for (key, at) in strings.iter().chain(db.timed.iter().flatten()) {
+            for (n, (key, at)) in strings.iter().chain(db.timed.iter().flatten()).enumerate() {
+                if n % ASKED_EVERY_TIMES == 0 {
+                    still_wanted(self.wanted.as_ref())?;
+                }
                 write_bytes(out, key.as_bytes())?;
                 out.write_all(&at.to_le_bytes())?;
             }

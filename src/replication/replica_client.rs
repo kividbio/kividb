@@ -3322,102 +3322,12 @@ where
         }
     });
 
-    // ── 2. A replica that only lost its connection is sent what it missed.
-    // Failing that, take the cut: register with the hub and serialise the
-    // dataset at one instant, so every write is in exactly one of {payload,
-    // stream}.
-    let (peer_ip, peer_port) = replica_endpoint(&peer_addr, ip_address, listening_port);
-    let endpoint = format!("{peer_ip}:{peer_port}");
-    let registration = crate::replication::ReplicaRegistration {
-        replica_id,
-        addr: peer_addr.clone(),
-        peer_ip,
-        peer_port,
-        tx: replica_tx,
-        pending_bytes,
-        slot_imports: !legacy_sync && repl_state.sends_slot_imports_to(slot_imports_announced),
-        kdb_blocks: !legacy_sync && kdb_blocks_announced,
-    };
-    let full_sync = match crate::replication::request_continuation(
-        &hub_tx,
-        &repl_state,
-        psync.as_ref(),
-        registration,
-    )
-    .await
-    {
-        Ok(()) => None,
-        Err(registration) => {
-            match crate::cpus::spawn_blocking({
-                let store = Arc::clone(&store);
-                let index_store = Arc::clone(&index_store);
-                let repl_state = Arc::clone(&repl_state);
-                let hub_tx = hub_tx.clone();
-                move || {
-                    crate::replication::begin_full_sync(
-                        &store,
-                        &index_store,
-                        &repl_state,
-                        &hub_tx,
-                        registration,
-                    )
-                }
-            })
-            .await
-            {
-                Ok(Ok(v)) => Some(v),
-                Ok(Err(e)) => {
-                    rollback_hub(&hub_tx, replica_id);
-                    return Err(e.into());
-                }
-                Err(e) => {
-                    rollback_hub(&hub_tx, replica_id);
-                    return Err(e.into());
-                }
-            }
-        }
-    };
-
-    // ── 3. `+CONTINUE`; or `+FULLRESYNC` (omitted for legacy pre-PSYNC
-    // `SYNC\r\n`) and then the payload.
-    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(3);
-    // The payload is not counted against `maxmemory` until it is written
-    // (#284).
-    let mut payload_not_counted = None;
-    // Outside the stream: offsets do not count it.
-    let word = repl_state.psync_words(vset_quant_announced, slot_imports_announced);
-    match full_sync {
-        None => frames.push(format!("+CONTINUE {}{word}\r\n", repl_state.repl_id()).into_bytes()),
-        Some(sync) => {
-            if !legacy_sync {
-                frames.push(sync.announcement(&repl_state.repl_id(), &word).into_bytes());
-            }
-            frames.push(format!("${}\r\n", sync.payload.len()).into_bytes());
-            frames.push(sync.payload);
-            payload_not_counted = Some(sync.not_counted);
-            if let Some(replica) = repl_state.replica(replica_id) {
-                replica.set_state(crate::replication::ReplicaState::SendBulk);
-            }
-        }
-    }
-    let full = frames.len() > 1;
-    // A full sync's payload is ready: from here the replica is timed out on
-    // its taking it (`ReplState::replica_timed_out`).
-    let sync_progress = if full {
-        repl_state.replica(replica_id)
-    } else {
-        None
-    };
-    if let Some(progress) = &sync_progress {
-        progress.note_sync_progress();
-    }
-
-    // ── 4. The ACK reader, started before the payload is written, so that a
-    // replica that closes its side during its full sync is let go of at once.
+    // ── 2. The ACK reader, started before a full sync is made, so that a
+    // replica that closes its side meanwhile is let go of at once.
     // The replica sends REPLCONF ACK <offset> every second once it streams.
     // We must drain the socket or the kernel buffer fills and TCP stalls.
     let hub_tx_ack = hub_tx.clone();
-    let mut ack_reader_task = tokio::spawn(async move {
+    let mut ack_reader_task = EndsWithUs(tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut reader = reader;
         let mut buf = Vec::with_capacity(128);
@@ -3452,7 +3362,109 @@ where
                 }
             }
         }
-    });
+    }));
+
+    // ── 3. A replica that only lost its connection is sent what it missed.
+    // Failing that, take the cut: register with the hub and serialise the
+    // dataset at one instant, so every write is in exactly one of {payload,
+    // stream}.
+    let (peer_ip, peer_port) = replica_endpoint(&peer_addr, ip_address, listening_port);
+    let endpoint = format!("{peer_ip}:{peer_port}");
+    let queue = Arc::clone(&pending_bytes);
+    let registration = crate::replication::ReplicaRegistration {
+        replica_id,
+        addr: peer_addr.clone(),
+        peer_ip,
+        peer_port,
+        tx: replica_tx,
+        pending_bytes,
+        slot_imports: !legacy_sync && repl_state.sends_slot_imports_to(slot_imports_announced),
+        kdb_blocks: !legacy_sync && kdb_blocks_announced,
+    };
+    let full_sync = match crate::replication::request_continuation(
+        &hub_tx,
+        &repl_state,
+        psync.as_ref(),
+        registration,
+    )
+    .await
+    {
+        Ok(()) => None,
+        Err(registration) => {
+            let making = crate::cpus::spawn_blocking({
+                let store = Arc::clone(&store);
+                let index_store = Arc::clone(&index_store);
+                let repl_state = Arc::clone(&repl_state);
+                let hub_tx = hub_tx.clone();
+                move || {
+                    crate::replication::begin_full_sync(
+                        &store,
+                        &index_store,
+                        &repl_state,
+                        &hub_tx,
+                        registration,
+                    )
+                }
+            });
+            let mut making = std::pin::pin!(making);
+            let made = tokio::select! {
+                made = &mut making => made,
+                _ = &mut ack_reader_task.0 => {
+                    // Let go of once it has ended: it may be yet to register
+                    // the replica.
+                    queue.note_replica_left();
+                    let _ = making.await;
+                    rollback_hub(&hub_tx, replica_id);
+                    return Ok(());
+                }
+            };
+            match made {
+                Ok(Ok(v)) => Some(v),
+                Ok(Err(e)) => {
+                    rollback_hub(&hub_tx, replica_id);
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    rollback_hub(&hub_tx, replica_id);
+                    return Err(e.into());
+                }
+            }
+        }
+    };
+
+    // ── 4. `+CONTINUE`; or `+FULLRESYNC` (omitted for legacy pre-PSYNC
+    // `SYNC\r\n`) and then the payload.
+    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(3);
+    // The payload is not counted against `maxmemory` until it is written
+    // (#284).
+    let mut payload_not_counted = None;
+    // Outside the stream: offsets do not count it.
+    let word = repl_state.psync_words(vset_quant_announced, slot_imports_announced);
+    match full_sync {
+        None => frames.push(format!("+CONTINUE {}{word}\r\n", repl_state.repl_id()).into_bytes()),
+        Some(sync) => {
+            if !legacy_sync {
+                frames.push(sync.announcement(&repl_state.repl_id(), &word).into_bytes());
+            }
+            frames.push(format!("${}\r\n", sync.payload.len()).into_bytes());
+            frames.push(sync.payload);
+            payload_not_counted = Some(sync.not_counted);
+            if let Some(replica) = repl_state.replica(replica_id) {
+                replica.set_state(crate::replication::ReplicaState::SendBulk);
+            }
+        }
+    }
+    let full = frames.len() > 1;
+    // A full sync's payload is ready: from here the replica is timed out on
+    // its taking it (`ReplState::replica_timed_out`).
+    let sync_progress = if full {
+        repl_state.replica(replica_id)
+    } else {
+        None
+    };
+    if let Some(progress) = &sync_progress {
+        progress.note_sync_progress();
+    }
 
     // Written here, as the io_uring loop writes them, not queued for the
     // writer task: the forwarder starts once the payload is written, so the
@@ -3504,7 +3516,7 @@ where
                 }
                 false
             }
-            _ = &mut ack_reader_task => {
+            _ = &mut ack_reader_task.0 => {
                 log_warn!("Replication: replica {endpoint} closed its connection before its sync was sent");
                 false
             }
@@ -3517,7 +3529,7 @@ where
         rollback_hub(&hub_tx, replica_id);
         drop(rdb_enqueued_tx);
         forward_task.abort();
-        ack_reader_task.abort();
+        ack_reader_task.0.abort();
         return Ok(());
     }
     drop(payload_not_counted);
@@ -3551,7 +3563,7 @@ where
         // The replica closed its side, or sent what is not an ACK: the
         // link ends now, as on the io_uring loop, not at the next write
         // that fails or at `repl-timeout`.
-        _ = &mut ack_reader_task => {
+        _ = &mut ack_reader_task.0 => {
             forward_task.abort();
             write_task.abort();
         }
@@ -3571,12 +3583,21 @@ where
     // However the connection ended, its forwarder ends with it: left
     // running, it held the replica's queue after the hub had forgotten it.
     forward_task.abort();
-    ack_reader_task.abort();
+    ack_reader_task.0.abort();
 
     // Hub drops channel list + ACK + connected_slaves (paired with hub RegisterChannel fetch_add).
     let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
     log_info!("Replication: Replica disconnected");
     Ok(())
+}
+
+/// A task that is ended when this is dropped.
+struct EndsWithUs(tokio::task::JoinHandle<()>);
+
+impl Drop for EndsWithUs {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[cfg(test)]
