@@ -6485,6 +6485,10 @@ pub struct FrozenDataset {
 /// [`still_wanted`]).
 const ASKED_EVERY_TIMES: usize = 1 << 16;
 
+/// And after how many bytes of strings, each counted as [`ENTRY_COST`] more.
+const ASKED_EVERY_BYTES: usize = 16 << 20;
+const ENTRY_COST: usize = 64;
+
 /// Says whether an image is still wanted.
 type Wanted = Box<dyn Fn() -> bool + Send>;
 
@@ -7941,7 +7945,14 @@ impl FrozenDataset {
             for part in std::mem::take(&mut db.strings) {
                 still_wanted(self.wanted.as_ref())?;
                 let held = part.capacity() * std::mem::size_of::<store::EntryRef>();
+                let mut since_asked = 0;
                 for entry in part {
+                    // A part may be every string there is.
+                    since_asked += ENTRY_COST + frozen_string(&entry).len();
+                    if since_asked >= ASKED_EVERY_BYTES {
+                        since_asked = 0;
+                        still_wanted(self.wanted.as_ref())?;
+                    }
                     write_key(out, entry.key())?;
                     if entry.blessed() {
                         out.write_all(&[TAG_BLESSED])?;

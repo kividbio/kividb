@@ -6252,6 +6252,14 @@ pub fn begin_full_sync(
     let announced = registration.kdb_blocks;
     let queue = Arc::clone(&registration.pending_bytes);
     let compressed = announced && crate::snapshot::blocks::enabled();
+    let given_up = || {
+        log_info!("Replication: Replica {replica_id} has left: its full sync is given up");
+    };
+    // Writes are not held for one that is gone already.
+    if queue.replica_left() {
+        given_up();
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     let started = std::time::Instant::now();
     let cut = crate::write_gate::cut();
 
@@ -6310,7 +6318,7 @@ pub fn begin_full_sync(
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let (mut payload, not_counted) = frozen.into_image_as(compressed).inspect_err(|e| {
         if e.kind() == std::io::ErrorKind::Interrupted {
-            log_info!("Replication: Replica {replica_id} has left: its full sync is given up");
+            given_up();
         }
     })?;
     #[cfg(debug_assertions)]

@@ -786,7 +786,7 @@ fn a_shared_read_that_fails_is_the_last_of_each_command() {
             assert_eq!(conn.cmd(&format!("SET {key} {key}")), "OK");
         }
         assert_eq!(conn.cmd(&format!("DEBUG TIER DEMOTE {keys}")), "1000");
-        conn.cmd("DEBUG TIER SLOW 1000");
+        conn.cmd("DEBUG TIER SLOW 3000");
         assert_eq!(conn.cmd("DEBUG TIER FAIL 100000"), "OK");
         let mut clients = [server.conn(), server.conn()];
         for client in &mut clients {
