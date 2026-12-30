@@ -15,7 +15,7 @@ fn start(dir: &std::path::Path) -> (Child, u16) {
     common::start_verified(|port| {
         Command::new(env!("CARGO_BIN_EXE_kividb"))
             .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
-            .args(["--appendonly", "yes", "--appendfsync", "always"])
+            .args(["--aof", "--appendfsync", "always"])
             .current_dir(dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null())

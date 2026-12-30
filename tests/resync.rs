@@ -2837,7 +2837,7 @@ fn a_role_change_and_back_loses_no_element() {
 /// Keys, fields and members whose time ran out while a master was down go once its stream is live, not before: a replica that stayed up and is
 /// continued is told of each, and has what is written to them after.
 fn what_expired_while_a_master_was_down_goes_on_its_replicas_too(io_model: &str) {
-    let mut master = Server::start(&["--io-model", io_model, "--appendonly", "yes"]);
+    let mut master = Server::start(&["--io-model", io_model, "--aof"]);
     let port = master.port.to_string();
     let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port, "--io-model", io_model]);
     let mut m = master.conn();
@@ -2893,7 +2893,7 @@ fn what_expired_while_a_master_was_down_goes_on_its_replicas_too_on_io_uring() {
 /// another in its place, a start does not go on from it, however alike the two are.
 #[test]
 fn a_rewrite_takes_the_point_of_the_dump_it_replaces() {
-    let mut master = Server::start(&["--appendonly", "yes"]);
+    let mut master = Server::start(&["--aof"]);
     let port = master.port.to_string();
     let mut replica = Server::start(&["--replicaof", "127.0.0.1", &port]);
     let mut m = master.conn();
@@ -2906,9 +2906,6 @@ fn a_rewrite_takes_the_point_of_the_dump_it_replaces() {
     master.shutdown();
     let point = master.dir.join("dump.kdb.repl");
     assert!(point.exists());
-    master
-        .args
-        .extend(["--appendonly", "yes"].map(String::from));
     master.restart_master(&mut [&mut replica]);
     let mut m = master.conn();
     // The same length, and the same beginning and end.
