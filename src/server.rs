@@ -1671,8 +1671,7 @@ where
     // fast-exit on the common path. Kept in sync via acl::track_restriction_counters.
     // Declared before authenticated_user below because the implicit-default-user
     // path also needs to seed these from the "default" user's actual ACL rules.
-    let mut key_restricted = false;
-    let mut cmd_restricted = false;
+    let mut restricted = crate::acl::Restricted::default();
     // The ACL as of when those flags were worked out; see `acl::ACL_EPOCH`.
     // Read first, so a change racing with the lookup below is noticed.
     let mut acl_epoch_seen = crate::acl::ACL_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
@@ -1688,7 +1687,7 @@ where
         // default user's rules are silently never enforced for connections that
         // never explicitly call AUTH.
         if let Some(user) = acl_store.read().get("default") {
-            crate::acl::track_restriction_counters(user, &mut key_restricted, &mut cmd_restricted);
+            crate::acl::track_restriction_counters(user, &mut restricted.key, &mut restricted.cmd);
         }
         Some("default".to_string())
     } else {
@@ -2266,8 +2265,8 @@ where
                     &acl_store,
                     authenticated_user.as_deref(),
                     &mut acl_epoch_seen,
-                    &mut key_restricted,
-                    &mut cmd_restricted,
+                    &mut restricted.key,
+                    &mut restricted.cmd,
                 )
             {
                 // The user this connection authenticated as has been deleted.
@@ -3160,15 +3159,15 @@ where
                         if let Some(user) = acl_store.read().get("default") {
                             crate::acl::track_restriction_counters(
                                 user,
-                                &mut key_restricted,
-                                &mut cmd_restricted,
+                                &mut restricted.key,
+                                &mut restricted.cmd,
                             );
                         }
                         Some("default".to_string())
                     } else {
                         crate::acl::clear_restriction_counters(
-                            &mut key_restricted,
-                            &mut cmd_restricted,
+                            &mut restricted.key,
+                            &mut restricted.cmd,
                         );
                         None
                     };
@@ -3559,7 +3558,7 @@ where
                                 // queued command is checked against the rules in
                                 // force now — not the ones in force when it was
                                 // queued.
-                                .filter(|_| !key_restricted && !cmd_restricted)
+                                .filter(|_| !restricted.key && !restricted.cmd)
                         {
                             // ── Lock-held fast-apply path ────────────────────────────────────
                             // The generic path checks `dirty_flag` unlocked, then dispatches the
@@ -3793,8 +3792,8 @@ where
                                             client_id,
                                             peer_addr: &peer_addr,
                                             user: &mut authenticated_user,
-                                            key_restricted: &mut key_restricted,
-                                            cmd_restricted: &mut cmd_restricted,
+                                            key_restricted: &mut restricted.key,
+                                            cmd_restricted: &mut restricted.cmd,
                                         }
                                         .auth(&args)
                                     } else if queued_name == "HELLO" {
@@ -3805,8 +3804,8 @@ where
                                             client_id,
                                             peer_addr: &peer_addr,
                                             user: &mut authenticated_user,
-                                            key_restricted: &mut key_restricted,
-                                            cmd_restricted: &mut cmd_restricted,
+                                            key_restricted: &mut restricted.key,
+                                            cmd_restricted: &mut restricted.cmd,
                                         }
                                         .hello(
                                             &args,
@@ -3984,8 +3983,8 @@ where
                     client_id,
                     peer_addr: &peer_addr,
                     user: &mut authenticated_user,
-                    key_restricted: &mut key_restricted,
-                    cmd_restricted: &mut cmd_restricted,
+                    key_restricted: &mut restricted.key,
+                    cmd_restricted: &mut restricted.cmd,
                 }
                 .auth(&cmd),
 
@@ -3997,8 +3996,8 @@ where
                         client_id,
                         peer_addr: &peer_addr,
                         user: &mut authenticated_user,
-                        key_restricted: &mut key_restricted,
-                        cmd_restricted: &mut cmd_restricted,
+                        key_restricted: &mut restricted.key,
+                        cmd_restricted: &mut restricted.cmd,
                     }
                     .hello(
                         &cmd,
@@ -4888,14 +4887,6 @@ where
                 return Ok(());
             }
         }
-    }
-
-    // If this connection held a key-restriction slot, release it.
-    if key_restricted {
-        crate::acl::RESTRICTED_KEY_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    if cmd_restricted {
-        crate::acl::count_cmd_restricted(false);
     }
 
     push_forwarder.abort();

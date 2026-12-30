@@ -1764,6 +1764,22 @@ pub fn track_restriction_counters(
     *cmd_restricted = new_cmd_restricted;
 }
 
+/// Whether a connection's user is held to some keys, and to some commands or
+/// channels, each counted in `RESTRICTED_KEY_CLIENTS` or
+/// [`RESTRICTED_CMD_CLIENTS`] while it is. However the connection ends, it is
+/// counted no more once this is dropped.
+#[derive(Default)]
+pub struct Restricted {
+    pub key: bool,
+    pub cmd: bool,
+}
+
+impl Drop for Restricted {
+    fn drop(&mut self) {
+        clear_restriction_counters(&mut self.key, &mut self.cmd);
+    }
+}
+
 /// A connection stops being any user at all (`RESET` on a server whose
 /// default user needs a password): give back whatever it held in the
 /// restricted-client counters.
