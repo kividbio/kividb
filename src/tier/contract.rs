@@ -251,6 +251,7 @@ of_captures! {
     only_a_checkpoint_is_published
     a_start_finds_what_the_snapshot_names
     a_snapshot_goes_once_a_later_one_is_installed
+    a_load_may_go_past_the_bound
 }
 
 fn a_capture_has_what_was_named_when_it_took_its_turn(store: impl Captures) {
@@ -375,6 +376,29 @@ fn a_start_finds_what_the_snapshot_names(store: MemoryStore) {
     // A record appended now is where none of the snapshot's is.
     let (_, new) = publish(&store, &given[2..]);
     assert!(new.iter().all(|new| !at.contains(new)));
+}
+
+fn a_load_may_go_past_the_bound(store: MemoryStore) {
+    let full = |store: &MemoryStore| loop {
+        if let Err(e) = append(store, 0, &[0; 500]) {
+            assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+            break;
+        }
+    };
+    full(&store);
+    let (snapshot, _) = publish(&store, &[]);
+    store.loading();
+    append(&store, 1, &[0; 500]).unwrap();
+    store.started();
+    full(&store);
+    // A start is one too.
+    let store = MemoryStore::recover(store, snapshot).unwrap();
+    store.bound();
+    for key in 0..20 {
+        append(&store, key, &[0; 500]).unwrap();
+    }
+    store.started();
+    full(&store);
 }
 
 fn a_snapshot_goes_once_a_later_one_is_installed(store: MemoryStore) {

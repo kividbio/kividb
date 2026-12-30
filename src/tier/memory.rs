@@ -34,6 +34,16 @@ struct Table {
     last_published: u64,
     /// Of a start: ids are being bound.
     binding: Option<Held>,
+    /// A start or the load of a full sync, which may go past the bound.
+    loading: bool,
+}
+
+impl Table {
+    /// Released while a capture has the turn: its record is there still.
+    fn is_released(&self, extent: ExtentId) -> bool {
+        let released = self.released.as_ref();
+        released.is_some_and(|ids| ids.contains(&extent.0))
+    }
 }
 
 /// The records a capture or a snapshot holds.
@@ -80,7 +90,7 @@ impl SegmentStore for MemoryStore {
         let mut table = self.shared.table.lock();
         assert!(table.binding.is_none(), "an append before bound()");
         let bytes = table.live_bytes + record.payload.len() as u64;
-        if bytes > self.most_bytes {
+        if bytes > self.most_bytes && !table.loading {
             return Err(io::ErrorKind::StorageFull.into());
         }
         // A few to a segment.
@@ -117,7 +127,8 @@ impl SegmentStore for MemoryStore {
         let table = self.shared.table.lock();
         for extent in extents {
             let record = table.slots.get(extent.0 as usize).and_then(Option::as_ref);
-            assert!(record.is_some(), "a sync awaited for a record released");
+            let there = record.is_some() && !table.is_released(*extent);
+            assert!(there, "a sync awaited for a record released");
         }
         Completion::ready(Ok(()))
     }
@@ -128,9 +139,8 @@ impl SegmentStore for MemoryStore {
 
     fn pin(&self, extent: ExtentId, expect: Expect) -> Pinned {
         let table = self.shared.table.lock();
-        let gone = |ids: &HashSet<u32>| ids.contains(&extent.0);
         assert!(
-            !table.released.as_ref().is_some_and(gone),
+            !table.is_released(extent),
             "an entry names a record that was released"
         );
         let record = table.slots.get(extent.0 as usize).cloned().flatten();
@@ -323,6 +333,7 @@ impl Restart for MemoryStore {
         let held = published.get(&snapshot.0).ok_or(io::ErrorKind::NotFound)?;
         let table = Table {
             binding: Some(held.clone()),
+            loading: true,
             published,
             last_published,
             appended,
@@ -363,9 +374,13 @@ impl Restart for MemoryStore {
         table.free = free.collect();
     }
 
-    fn loading(&self) {}
+    fn loading(&self) {
+        self.shared.table.lock().loading = true;
+    }
 
-    fn started(&self) {}
+    fn started(&self) {
+        self.shared.table.lock().loading = false;
+    }
 }
 
 #[cfg(test)]
