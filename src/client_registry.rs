@@ -1,7 +1,7 @@
 use ahash::AHashMap;
 use parking_lot::RwLock;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -649,6 +649,8 @@ pub struct ClientInfo {
     // Sending to this closes the connection. Wrapped in Option so we can
     // take() it exactly once inside kill(). None after the first kill call.
     kill_tx: Option<oneshot::Sender<()>>,
+    /// Its socket's descriptor while [`ListedSocket`] vouches for it, or -1.
+    socket: AtomicI32,
     /// While the client is blocked in a command: how `CLIENT UNBLOCK` ends
     /// its wait.
     unblock_tx: Option<oneshot::Sender<crate::commands::blocking::Unblock>>,
@@ -743,6 +745,7 @@ impl ClientInfo {
             tracking_redirect: None,
             tracking_redirect_broken: false,
             kill_tx: Some(kill_tx),
+            socket: AtomicI32::new(-1),
             unblock_tx: None,
             blocked_with_timeout: false,
             push_tx: None,
@@ -1057,6 +1060,55 @@ impl Drop for MasterLink {
     }
 }
 
+/// A connection's socket, where `CLIENT KILL` finds it: shut before the kill
+/// is answered, so that whoever reads the answer finds the connection ended,
+/// as with Redis. Declared after the socket, so that it is dropped before
+/// the descriptor is closed and can be another connection's.
+pub struct ListedSocket {
+    registry: ClientRegistry,
+    id: u64,
+}
+
+impl ListedSocket {
+    /// Lists `fd`, open until this is dropped, as client `id`'s.
+    pub fn new(registry: &ClientRegistry, id: u64, fd: i32) -> Self {
+        if let Some(info) = registry.clients.read().get(&id) {
+            info.socket.store(fd, Ordering::Relaxed);
+        }
+        Self {
+            registry: Arc::clone(registry),
+            id,
+        }
+    }
+}
+
+impl Drop for ListedSocket {
+    fn drop(&mut self) {
+        // A kill holds the clients' write lock from finding a descriptor to
+        // shutting it: once this read lock is had, none is about to.
+        if let Some(info) = self.registry.clients.read().get(&self.id) {
+            info.socket.store(-1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Ends the connection of `client` both ways, if its socket is listed. Under
+/// the clients' write lock: see [`ListedSocket`].
+#[cfg(target_os = "linux")]
+fn shut_socket(client: &ClientInfo) {
+    let fd = client.socket.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: `ListedSocket` keeps the descriptor listed only while it
+        // is open, and cannot take it off while the write lock is held.
+        unsafe {
+            libc::shutdown(fd, libc::SHUT_RDWR);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn shut_socket(_: &ClientInfo) {}
+
 /// A connection's place under `maxclients`, given back when dropped.
 pub struct Slot(ClientRegistry);
 
@@ -1348,6 +1400,7 @@ impl ClientRegistryInner {
                 tracking_redirect_broken: c.tracking_redirect_broken,
                 push_tx: c.push_tx.clone(),
                 kill_tx: None,
+                socket: AtomicI32::new(-1),
                 unblock_tx: None,
                 blocked_with_timeout: false,
                 tracking_optin: c.tracking_optin,
@@ -1391,6 +1444,7 @@ impl ClientRegistryInner {
             asking: c.asking,
             readonly: c.readonly,
             kill_tx: None,
+            socket: AtomicI32::new(-1),
             unblock_tx: None,
             blocked_with_timeout: false,
             tracking: c.tracking,
@@ -1576,6 +1630,8 @@ impl ClientRegistryInner {
                         .activity
                         .closing_after_reply
                         .store(true, Ordering::Relaxed);
+                } else {
+                    shut_socket(client);
                 }
                 let _ = tx.send(());
                 killed += 1;

@@ -1561,8 +1561,7 @@ pub struct Moving {
 struct Session {
     selected_db: usize,
     authenticated_user: Option<String>,
-    key_restricted: bool,
-    cmd_restricted: bool,
+    restricted: crate::acl::Restricted,
     acl_epoch_seen: u64,
     resp_version: u8,
     #[cfg(feature = "lua")]
@@ -1746,6 +1745,13 @@ pub async fn handle_client(
     // the descriptor it watches is still open when it is taken out of the
     // reactor.
     let peer_watch = PeerWatch::new(std::os::fd::AsRawFd::as_raw_fd(&*stream));
+    // After `stream` too: `CLIENT KILL` shuts this descriptor while listed. A
+    // connection that has moved here has another than it had.
+    let listed_socket = crate::client_registry::ListedSocket::new(
+        &client_registry,
+        client_id,
+        std::os::fd::AsRawFd::as_raw_fd(&*stream),
+    );
     // Both this task's queue and the next one's receiver are lent to them, to
     // be taken back should the connection move to another worker. Neither
     // holds anything of theirs but while it runs: a push taken out of the
@@ -1844,17 +1850,15 @@ pub async fn handle_client(
     // fast-exit on the common path. Kept in sync via acl::track_restriction_counters.
     // Declared before authenticated_user below because the implicit-default-user
     // path also needs to seed these from the "default" user's actual ACL rules.
-    let mut key_restricted = false;
-    let mut cmd_restricted = false;
+    let mut restricted = crate::acl::Restricted::default();
     // The ACL as of when those flags were worked out; see `acl::ACL_EPOCH`.
     // Read first, so a change racing with the lookup below is noticed.
     let mut acl_epoch_seen = crate::acl::ACL_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
     // None = not authenticated, Some(name) = authenticated as this user
-    let mut authenticated_user: Option<String> = if let Some(session) = &session {
+    let mut authenticated_user: Option<String> = if let Some(session) = &mut session {
         // It moved here, its counts and all.
         selected_db = session.selected_db;
-        key_restricted = session.key_restricted;
-        cmd_restricted = session.cmd_restricted;
+        restricted = std::mem::take(&mut session.restricted);
         acl_epoch_seen = session.acl_epoch_seen;
         session.authenticated_user.clone()
     } else if crate::acl::default_user_is_open(&acl_store) {
@@ -1868,7 +1872,7 @@ pub async fn handle_client(
         // default user's rules are silently never enforced for connections that
         // never explicitly call AUTH.
         if let Some(user) = acl_store.read().get("default") {
-            crate::acl::track_restriction_counters(user, &mut key_restricted, &mut cmd_restricted);
+            crate::acl::track_restriction_counters(user, &mut restricted.key, &mut restricted.cmd);
         }
         Some("default".to_string())
     } else {
@@ -2399,8 +2403,8 @@ pub async fn handle_client(
                     &acl_store,
                     authenticated_user.as_deref(),
                     &mut acl_epoch_seen,
-                    &mut key_restricted,
-                    &mut cmd_restricted,
+                    &mut restricted.key,
+                    &mut restricted.cmd,
                 )
             {
                 // The user this connection authenticated as has been deleted.
@@ -3255,15 +3259,15 @@ pub async fn handle_client(
                         if let Some(user) = acl_store.read().get("default") {
                             crate::acl::track_restriction_counters(
                                 user,
-                                &mut key_restricted,
-                                &mut cmd_restricted,
+                                &mut restricted.key,
+                                &mut restricted.cmd,
                             );
                         }
                         Some("default".to_string())
                     } else {
                         crate::acl::clear_restriction_counters(
-                            &mut key_restricted,
-                            &mut cmd_restricted,
+                            &mut restricted.key,
+                            &mut restricted.cmd,
                         );
                         None
                     };
@@ -3567,7 +3571,7 @@ pub async fn handle_client(
                                 // queued command is checked against the rules in
                                 // force now — not the ones in force when it was
                                 // queued.
-                                .filter(|_| !key_restricted && !cmd_restricted)
+                                .filter(|_| !restricted.key && !restricted.cmd)
                         {
                             // ── Lock-held fast-apply path ────────────────────────────────────
                             // The generic path checks `dirty_flag` unlocked, then dispatches the
@@ -3801,8 +3805,8 @@ pub async fn handle_client(
                                             client_id,
                                             peer_addr: &peer_addr,
                                             user: &mut authenticated_user,
-                                            key_restricted: &mut key_restricted,
-                                            cmd_restricted: &mut cmd_restricted,
+                                            key_restricted: &mut restricted.key,
+                                            cmd_restricted: &mut restricted.cmd,
                                         }
                                         .auth(&args)
                                     } else if queued_name == "HELLO" {
@@ -3813,8 +3817,8 @@ pub async fn handle_client(
                                             client_id,
                                             peer_addr: &peer_addr,
                                             user: &mut authenticated_user,
-                                            key_restricted: &mut key_restricted,
-                                            cmd_restricted: &mut cmd_restricted,
+                                            key_restricted: &mut restricted.key,
+                                            cmd_restricted: &mut restricted.cmd,
                                         }
                                         .hello(
                                             &args,
@@ -3991,8 +3995,8 @@ pub async fn handle_client(
                     client_id,
                     peer_addr: &peer_addr,
                     user: &mut authenticated_user,
-                    key_restricted: &mut key_restricted,
-                    cmd_restricted: &mut cmd_restricted,
+                    key_restricted: &mut restricted.key,
+                    cmd_restricted: &mut restricted.cmd,
                 }
                 .auth(&cmd),
 
@@ -4004,8 +4008,8 @@ pub async fn handle_client(
                         client_id,
                         peer_addr: &peer_addr,
                         user: &mut authenticated_user,
-                        key_restricted: &mut key_restricted,
-                        cmd_restricted: &mut cmd_restricted,
+                        key_restricted: &mut restricted.key,
+                        cmd_restricted: &mut restricted.cmd,
                     }
                     .hello(
                         &cmd,
@@ -4968,8 +4972,7 @@ pub async fn handle_client(
                     session: Session {
                         selected_db,
                         authenticated_user,
-                        key_restricted,
-                        cmd_restricted,
+                        restricted,
                         acl_epoch_seen,
                         resp_version,
                         scripts,
@@ -5034,6 +5037,7 @@ pub async fn handle_client(
                 client_registry.update(client_id, |info| info.flags = "S".to_string());
                 // Out of the reactor while the descriptor is surely open.
                 drop(peer_watch);
+                drop(listed_socket);
                 handle_replica_connection_uring(
                     stream,
                     Arc::clone(&store),
@@ -5056,13 +5060,6 @@ pub async fn handle_client(
                 return Ok(None);
             }
         }
-    }
-    // Release key-restriction slot if this connection held one.
-    if key_restricted {
-        crate::acl::RESTRICTED_KEY_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    if cmd_restricted {
-        crate::acl::count_cmd_restricted(false);
     }
     // What was kept for tracking goes with `_guard`.
     Ok(None)
