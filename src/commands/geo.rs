@@ -571,6 +571,7 @@ fn geo_search(ctx: &mut Ctx, form: Form, read_only: bool) -> Vec<u8> {
     let mut count: Option<usize> = None;
     let (mut from_member, mut from_lonlat, mut by_radius, mut by_box) =
         (false, false, false, false);
+    let mut polygon: Option<Polygon> = None;
     let args = &cmd[options_at.min(cmd.len())..];
     let mut i = 0;
     while i < args.len() {
@@ -600,7 +601,7 @@ fn geo_search(ctx: &mut Ctx, form: Form, read_only: bool) -> Vec<u8> {
                 i += 1;
             }
             b"STOREDIST" if form == Form::SearchStore => store_dist = true,
-            b"FROMMEMBER" if searching && left >= 1 && !from_lonlat => {
+            b"FROMMEMBER" if searching && left >= 1 && !from_lonlat && polygon.is_none() => {
                 if zset.is_some() {
                     centre = match position_of(args[i + 1]) {
                         Ok(position) => Some(position),
@@ -610,7 +611,7 @@ fn geo_search(ctx: &mut Ctx, form: Form, read_only: bool) -> Vec<u8> {
                 from_member = true;
                 i += 1;
             }
-            b"FROMLONLAT" if searching && left >= 2 && !from_member => {
+            b"FROMLONLAT" if searching && left >= 2 && !from_member && polygon.is_none() => {
                 centre = match lon_lat(args[i + 1], args[i + 2]) {
                     Ok(position) => Some(position),
                     Err(e) => return e,
@@ -618,7 +619,7 @@ fn geo_search(ctx: &mut Ctx, form: Form, read_only: bool) -> Vec<u8> {
                 from_lonlat = true;
                 i += 2;
             }
-            b"BYRADIUS" if searching && left >= 2 && !by_box => {
+            b"BYRADIUS" if searching && left >= 2 && !by_box && polygon.is_none() => {
                 let (radius, unit_m) = match distance_arg(args[i + 1], args[i + 2], "radius") {
                     Ok(distance) => distance,
                     Err(e) => return e,
@@ -635,7 +636,7 @@ fn geo_search(ctx: &mut Ctx, form: Form, read_only: bool) -> Vec<u8> {
                 by_radius = true;
                 i += 2;
             }
-            b"BYBOX" if searching && left >= 3 && !by_radius => {
+            b"BYBOX" if searching && left >= 3 && !by_radius && polygon.is_none() => {
                 let (width, unit_m) = match distance_arg(args[i + 1], args[i + 3], "width") {
                     Ok(distance) => distance,
                     Err(e) => return e,
@@ -657,6 +658,39 @@ fn geo_search(ctx: &mut Ctx, form: Form, read_only: bool) -> Vec<u8> {
                 by_box = true;
                 i += 3;
             }
+            // Valkey's: `BYPOLYGON vertices lon lat [lon lat ...]`. It has a
+            // centre of its own, so it takes no `FROMMEMBER` or `FROMLONLAT`.
+            b"BYPOLYGON"
+                if searching
+                    && left >= 1
+                    && !(from_member || from_lonlat || by_radius || by_box) =>
+            {
+                let Some(vertices) = crate::commands::helpers::integer_arg(
+                    args[i + 1],
+                    crate::commands::helpers::applying_stream(ctx),
+                ) else {
+                    return resp_error("ERR invalid number of vertices");
+                };
+                let given = (left - 1) / 2;
+                let Some(vertices) = usize::try_from(vertices)
+                    .ok()
+                    .filter(|n| (3..=given).contains(n))
+                else {
+                    return resp_error(&format!(
+                        "ERR {name} BYPOLYGON must have at least 3 vertices"
+                    ));
+                };
+                let mut corners = Vec::with_capacity(vertices);
+                let (pairs, _) = args[i + 2..i + 2 + vertices * 2].as_chunks::<2>();
+                for [lon, lat] in pairs {
+                    match lon_lat(lon, lat) {
+                        Ok(corner) => corners.push(corner),
+                        Err(e) => return e,
+                    }
+                }
+                polygon = Some(Polygon::new(corners));
+                i += 1 + vertices * 2;
+            }
             _ => return syntax(),
         }
         i += 1;
@@ -667,12 +701,16 @@ fn geo_search(ctx: &mut Ctx, form: Form, read_only: bool) -> Vec<u8> {
             "ERR {name} is not compatible with WITHDIST, WITHHASH and WITHCOORD options"
         ));
     }
-    if searching && !(from_member || from_lonlat) {
+    if let Some(polygon) = &polygon {
+        centre = Some(polygon.centre());
+        shape = Some((Shape::Polygon(polygon), 1.0));
+    }
+    if searching && polygon.is_none() && !(from_member || from_lonlat) {
         return resp_error(&format!(
             "ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for {name}"
         ));
     }
-    if searching && !(by_radius || by_box) {
+    if searching && polygon.is_none() && !(by_radius || by_box) {
         return resp_error(&format!(
             "ERR exactly one of BYRADIUS and BYBOX can be specified for {name}"
         ));

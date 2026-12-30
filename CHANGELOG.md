@@ -9,6 +9,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`GEOSEARCH` and `GEOSEARCHSTORE` take `BYPOLYGON`**, as Valkey 9 does:
+  the members inside a polygon of three corners or more, with distances in
+  metres from the middle of its corners.
 - **`hll-write-format redis-sparse` keeps small HyperLogLogs sparse, as
   Redis does.** A new value, or a Redis sparse one, stays in Redis's sparse
   encoding until a write would take it past `hll-sparse-max-bytes` (default
@@ -146,6 +149,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`CLIENT TRACKING ... REDIRECT` takes the client's own id**, as in Redis: a RESP2
   connection tracks, redirects to itself and subscribes to `__redis__:invalidate`,
   as the client-side cache of cashews does.
+- **ACL: a key or channel pattern may be empty.** `~`, `%R~`, `%W~` and `&` match
+  the empty name only, as in Redis, and `ACL CAT <category>` names commands in lower
+  case.
+- **`SLOWLOG GET` entries have eight elements**, as in Redis 8.10. The eighth, the CPU
+  time, is 0: not measured.
 - **32-bit builds** (i386 and other 32-bit targets) compile (#1280). CI builds one.
 
 - **A replica waits for a full sync that takes long to make.** The master sends it

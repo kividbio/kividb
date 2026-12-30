@@ -2792,3 +2792,59 @@ fn acl_files_keep_patterns_as_their_bytes() {
     assert_eq!(admin.cmds(&["ACL", "LIST"]), before);
     let _ = std::fs::remove_file(&path);
 }
+
+/// `~`, `%R~`, `%W~` and `&` with nothing after them are patterns, as in
+/// Redis: they match the empty key or channel and nothing else.
+#[test]
+fn an_empty_pattern_matches_the_empty_name_only() {
+    let port = free_port();
+    start_server(port);
+    let mut admin = Conn::connect(port);
+    for rules in [["~", "&"], ["%R~", "&"], ["%W~", "&"], ["%RW~", "&"]] {
+        let r = admin.cmds(&[
+            "ACL", "SETUSER", "narrow", "reset", "on", ">pw", "+@all", rules[0], rules[1],
+        ]);
+        assert!(r.is_ok(), "{rules:?}: {r:?}");
+        let (reads, writes) = (rules[0] != "%W~", rules[0] != "%R~");
+        let mut c = Conn::connect(port);
+        assert!(c.cmds(&["AUTH", "narrow", "pw"]).is_ok());
+        assert_eq!(!c.cmds(&["GET", ""]).is_error(), reads, "{rules:?}");
+        assert_eq!(!c.cmds(&["SET", "", "v"]).is_error(), writes, "{rules:?}");
+        assert!(!c.cmds(&["PUBLISH", "", "m"]).is_error(), "{rules:?}");
+        for refused in [
+            &["GET", "k"][..],
+            &["SET", "k", "v"],
+            &["PUBLISH", "news", "m"],
+        ] {
+            let r = c.cmds(refused);
+            assert!(r.is_error(), "{rules:?} {refused:?}: {r:?}");
+        }
+    }
+    // Beside another pattern, and in a selector.
+    let r = admin.cmds(&["ACL", "SETUSER", "two", "on", ">pw", "~pre*", "~", "+@all"]);
+    assert!(r.is_ok(), "{r:?}");
+    let r = admin.cmds(&["ACL", "SETUSER", "two", "(~ +get)"]);
+    assert!(r.is_ok(), "{r:?}");
+    let listed = admin.cmds(&["ACL", "LIST"]);
+    let line = listed
+        .as_array()
+        .iter()
+        .map(|l| l.as_str())
+        .find(|l| l.starts_with("user two "))
+        .expect("the user is listed");
+    assert!(line.contains(" ~pre* ~ "), "{line}");
+}
+
+/// `ACL CAT <category>` names commands in lower case, as Redis does.
+#[test]
+fn acl_cat_names_commands_in_lower_case() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    for cat in c.cmds(&["ACL", "CAT"]).as_array() {
+        for name in c.cmds(&["ACL", "CAT", cat.as_str()]).as_array() {
+            let name = name.as_str();
+            assert_eq!(name, name.to_ascii_lowercase(), "in {}", cat.as_str());
+        }
+    }
+}

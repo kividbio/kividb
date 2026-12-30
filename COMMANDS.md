@@ -665,8 +665,8 @@ Geospatial commands operate on geographic coordinates. Geo indexes are stored as
 
 | Command | Syntax | Description |
 |---------|--------|-------------|
-| `GEOSEARCH` | `GEOSEARCH key <FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <M \| KM \| FT \| MI> \| BYBOX width height <M \| KM \| FT \| MI>> [ASC \| DESC] [COUNT count [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH]` | Query members inside a circle or axis-aligned box; `FROMMEMBER` uses an existing member as the centre; `FROMLONLAT` uses explicit coordinates; `BYRADIUS` filters by great-circle distance; `BYBOX` filters by an axis-aligned bounding rectangle; results are sorted nearest-first by default; `WITHDIST` appends the distance in the requested unit; `WITHCOORD` appends the decoded `[lon, lat]`; `WITHHASH` appends the raw integer geohash score |
-| `GEOSEARCHSTORE` | `GEOSEARCHSTORE destination source <FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <M \| KM \| FT \| MI> \| BYBOX width height <M \| KM \| FT \| MI>> [ASC \| DESC] [COUNT count [ANY]] [STOREDIST]` | Same search as `GEOSEARCH` but writes the results into `destination` as a sorted set; without `STOREDIST` the score is the geohash (so the destination is itself a valid geo index); with `STOREDIST` the score is the distance in the requested unit; returns the number of members stored; AOF-logged |
+| `GEOSEARCH` | `GEOSEARCH key <<FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <M \| KM \| FT \| MI> \| BYBOX width height <M \| KM \| FT \| MI>> \| BYPOLYGON vertices longitude latitude [longitude latitude ...]> [ASC \| DESC] [COUNT count [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH]` | Query members inside a circle or axis-aligned box; `FROMMEMBER` uses an existing member as the centre; `FROMLONLAT` uses explicit coordinates; `BYRADIUS` filters by great-circle distance; `BYBOX` filters by an axis-aligned bounding rectangle; `BYPOLYGON`, as in Valkey 9, by a polygon of three corners or more, whose sides are straight on the map of longitudes and latitudes and do not cross the 180th meridian: it takes no `FROM…`, and distances are in metres from the middle of its corners; results are sorted nearest-first by default; `WITHDIST` appends the distance in the requested unit; `WITHCOORD` appends the decoded `[lon, lat]`; `WITHHASH` appends the raw integer geohash score |
+| `GEOSEARCHSTORE` | `GEOSEARCHSTORE destination source <<FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <M \| KM \| FT \| MI> \| BYBOX width height <M \| KM \| FT \| MI>> \| BYPOLYGON vertices longitude latitude [longitude latitude ...]> [ASC \| DESC] [COUNT count [ANY]] [STOREDIST]` | Same search as `GEOSEARCH` but writes the results into `destination` as a sorted set; without `STOREDIST` the score is the geohash (so the destination is itself a valid geo index); with `STOREDIST` the score is the distance in the requested unit; returns the number of members stored; AOF-logged |
 
 ### Legacy commands
 
@@ -2036,10 +2036,10 @@ Tracks commands that exceed a configurable execution-time threshold. Stored in a
 | `SLOWLOG LEN` | `SLOWLOG LEN` | Return the current number of entries in the log |
 | `SLOWLOG RESET` | `SLOWLOG RESET` | Clear all entries. Returns `OK` |
 
-**Entry format** — each entry is a 7-element array, as in Redis 8.10:
+**Entry format** — each entry is an 8-element array, as in Redis 8.10:
 
 ```
-*7
+*8
 :<id>                     ← monotonically increasing integer, unique across the server lifetime
 :<unix-timestamp-seconds> ← when the command started (not when it was logged)
 :<duration-microseconds>  ← wall-clock time of execute_command only; excludes network I/O
@@ -2049,6 +2049,7 @@ Tracks commands that exceed a configurable execution-time threshold. Stored in a
 $<len> <client-addr>      ← host:port of the client connection
 $<len> <client-name>      ← CLIENT SETNAME value, or empty string if unnamed
 :<argc>                   ← how many arguments the command had before truncation
+:0                        ← Redis's estimate of the CPU time in microseconds; KiviDB does not measure it
 ```
 
 **Design notes:**
