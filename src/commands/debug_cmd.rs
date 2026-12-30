@@ -105,6 +105,13 @@ fn tier(ctx: &mut Ctx) -> Vec<u8> {
             }
             resp_simple("OK")
         }
+        // How much longer a sync takes from now on.
+        Some(b"SYNC") if ctx.cmd.len() == 4 => {
+            if let Some(store) = crate::tier::store() {
+                store.faults.sync_in(atoi(ctx.cmd[3]).max(0) as u64);
+            }
+            resp_simple("OK")
+        }
         // Have values go to disk by themselves while memory use is above so
         // many bytes: `0` for all of them, `-1` for none.
         Some(b"KEEP") if ctx.cmd.len() == 4 => {

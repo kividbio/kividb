@@ -996,7 +996,10 @@ fn demote_once(store: &Store, db: usize, key: &[u8]) -> std::io::Result<Option<b
         payload: &payload,
     })?;
     let len = payload.len() as u32;
-    tier.durable(&[extent]).wait()?;
+    if let Err(e) = tier.durable(&[extent]).wait() {
+        tier.release(extent, len);
+        return Err(e);
+    }
     let at = OnDisk {
         extent,
         kind,

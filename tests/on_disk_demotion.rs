@@ -548,9 +548,46 @@ fn room_is_made_on_disk_for_whatever_needs_it() {
                 number(&mut conn, "DEBUG TIER DEMOTED") >= 9000
             });
             assert_eq!(conn.cmd("BF.RESERVE sketch 0.001 3000000"), "OK", "{io}");
-            assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}, {policy}");
-            assert_eq!(number(&mut conn, "DBSIZE"), 20_001, "{io}, {policy}");
+            // A disk that stops for two seconds has keys evicted, where they may be.
+            let may_stop = std::env::var("KIVIDB_TEST_TIER").is_ok_and(|tier| tier == "disk");
+            if policy == "noeviction" || !may_stop {
+                assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}, {policy}");
+                assert_eq!(number(&mut conn, "DBSIZE"), 20_001, "{io}, {policy}");
+            }
         }
+    }
+}
+
+/// A sync that takes seconds has a write wait where no key may be evicted, and is
+/// no reason to refuse it.
+#[test]
+fn a_disk_that_stops_for_seconds_refuses_no_write() {
+    for io in io_models() {
+        let (server, mut conn) = at_the_limit(io, "noeviction", 20_000, -(2 << 20));
+        assert_eq!(conn.cmd("DEBUG TIER SYNC 3000"), "OK");
+        let began = Instant::now();
+        let mut other = server.conn();
+        conn.send("BF.RESERVE sketch 0.001 3000000");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(other.cmd("DEBUG TIER SYNC 0"), "OK");
+        assert_eq!(other.cmd("ECHO here"), "here", "{io}: others are served");
+        assert_eq!(conn.read(), "OK", "{io}");
+        assert!(began.elapsed() > Duration::from_secs(2), "{io}: no wait");
+        assert_eq!(number(&mut conn, "DBSIZE"), 20_001, "{io}");
+    }
+}
+
+/// On a disk that syncs slowly, as many values share a sync as it takes to make
+/// room in time.
+#[test]
+fn a_slow_sync_makes_room_in_time() {
+    for io in io_models() {
+        let (_server, mut conn) = at_the_limit(io, "noeviction", 20_000, -(2 << 20));
+        assert_eq!(conn.cmd("DEBUG TIER SYNC 60"), "OK");
+        assert_eq!(conn.cmd("BF.RESERVE sketch 0.001 3000000"), "OK", "{io}");
+        assert_eq!(number(&mut conn, "DBSIZE"), 20_001, "{io}");
+        // And back to few where it is quick.
+        assert_eq!(conn.cmd("DEBUG TIER SYNC 0"), "OK");
     }
 }
 

@@ -80,7 +80,10 @@ impl SegmentStore for Store {
     }
 
     fn durable(&self, extents: &[ExtentId]) -> Completion<()> {
-        either!(self, store => store.durable(extents))
+        let synced = either!(self, store => store.durable(extents));
+        #[cfg(any(test, debug_assertions))]
+        let synced = self.faults.after_sync(synced);
+        synced
     }
 
     fn record_hash(&self, key: &[u8]) -> u64 {
@@ -123,6 +126,7 @@ pub mod faults {
     #[derive(Default)]
     pub struct Faults {
         slow_ms: AtomicU64,
+        sync_ms: AtomicU64,
         reads: AtomicU64,
         failing: AtomicU64,
         refusing: AtomicU64,
@@ -146,6 +150,25 @@ pub mod faults {
         /// Have every read from now on take `ms` at least.
         pub fn read_in(&self, ms: u64) {
             self.slow_ms.store(ms, Relaxed);
+        }
+
+        /// Have every sync from now on take `ms` more.
+        pub fn sync_in(&self, ms: u64) {
+            self.sync_ms.store(ms, Relaxed);
+        }
+
+        pub(super) fn after_sync(&self, synced: Completion<()>) -> Completion<()> {
+            let ms = self.sync_ms.load(Relaxed);
+            if ms == 0 {
+                return synced;
+            }
+            let (completer, completion) = crate::tier::completion();
+            crate::cpus::spawn(move || {
+                let answer = synced.wait();
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                completer.complete(answer);
+            });
+            completion
         }
 
         /// Have the next `n` reads fail.
