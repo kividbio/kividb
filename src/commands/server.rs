@@ -4516,6 +4516,10 @@ fn keysizes_of_shard(shard: &crate::store::Shard, between: &mut dyn FnMut()) -> 
         let mut size = None;
         loop {
             let map = read_lock!(shard);
+            // Its table can still be as large as the keys it held.
+            if map.is_empty() {
+                return [[0u64; 65]; 5];
+            }
             let buckets = map.buckets();
             // A growth's steps move keys without a change of size.
             let layout = (buckets, map.layout());
