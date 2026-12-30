@@ -918,12 +918,18 @@ fn goes_to_disk(value: super::ValueRef<'_>) -> bool {
     }
 }
 
-/// The stand-in store, and all that follows from there being one.
+/// The store tests run on, and all that follows from there being one: the
+/// stand-in, or with `KIVIDB_TEST_TIER=disk` in the environment one on disk, in
+/// a new directory of the data directory.
 #[cfg(any(test, debug_assertions))]
 pub fn open_for_test() -> &'static crate::tier::Store {
     static OPENED: std::sync::Once = std::sync::Once::new();
     let tier = crate::tier::open(|| {
-        crate::tier::memory::MemoryStore::new(rand::random::<u64>(), u64::MAX)
+        #[cfg(unix)]
+        if std::env::var_os("KIVIDB_TEST_TIER").is_some_and(|tier| tier == "disk") {
+            return disk_for_test().expect("a store on disk").into();
+        }
+        crate::tier::memory::MemoryStore::new(rand::random::<u64>(), u64::MAX).into()
     });
     // Done before it returns to anyone.
     OPENED.call_once(|| {
@@ -932,6 +938,16 @@ pub fn open_for_test() -> &'static crate::tier::Store {
         crate::eviction::set_policy(crate::eviction::policy());
     });
     tier
+}
+
+#[cfg(all(unix, any(test, debug_assertions)))]
+fn disk_for_test() -> std::io::Result<crate::tier::disk::DiskStore> {
+    use crate::tier::{disk, identity::TierDir};
+    let dir = std::path::PathBuf::from(format!("tier-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    disk::DiskStore::new(TierDir::create(&dir)?, disk::Options::new(4 << 30), |_| {
+        true
+    })
 }
 
 /// Put `key`'s value on disk: whether it went. For tests: nothing else
@@ -955,7 +971,12 @@ pub fn demote_for_test(store: &Store, db: usize, key: &[u8]) -> std::io::Result<
 #[cfg(any(test, debug_assertions))]
 fn demote_once(store: &Store, db: usize, key: &[u8]) -> std::io::Result<Option<bool>> {
     let tier = open_for_test();
-    let Some(held) = crate::read_lock!(get_shard(&store[db], key)).get_ref(key) else {
+    // With the shard locked, the identity is that of the entry's database.
+    let (held, identity) = {
+        let map = crate::read_lock!(get_shard(&store[db], key));
+        (map.get_ref(key), identity_of(db))
+    };
+    let Some(held) = held else {
         return Ok(Some(false));
     };
     let kind = Kind::of(held.value());
@@ -970,12 +991,15 @@ fn demote_once(store: &Store, db: usize, key: &[u8]) -> std::io::Result<Option<b
     drop(value);
     let extent = tier.append(Record {
         key_hash: tier.record_hash(key),
-        db: identity_of(db),
+        db: identity,
         kind: kind as u8,
         payload: &payload,
     })?;
     let len = payload.len() as u32;
-    tier.durable(&[extent]).wait()?;
+    if let Err(e) = tier.durable(&[extent]).wait() {
+        tier.release(extent, len);
+        return Err(e);
+    }
     let at = OnDisk {
         extent,
         kind,
@@ -984,9 +1008,14 @@ fn demote_once(store: &Store, db: usize, key: &[u8]) -> std::io::Result<Option<b
         due: crate::field_expiry::earliest_of(held.value()),
         in_memory,
     };
-    let done = crate::write_lock!(get_shard(&store[db], key)).demote(held, at);
-    if done.is_err() {
+    let done = {
+        let mut map = crate::write_lock!(get_shard(&store[db], key));
+        // Nor has `SWAPDB` put it in another database since.
+        (identity_of(db) == identity).then(|| map.demote(held, at))
+    };
+    let went = matches!(done, Some(Ok(_)));
+    if !went {
         tier.release(extent, len);
     }
-    Ok(done.is_ok().then_some(true))
+    Ok(went.then_some(true))
 }

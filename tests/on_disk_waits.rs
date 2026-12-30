@@ -723,13 +723,15 @@ fn a_command_of_many_keys_reads_a_part_at_a_time() {
 
         let went = conn.cmd(&format!("DEBUG TIER DEMOTE {keys}"));
         assert_eq!(went, KEYS.to_string(), "{io}");
-        assert_eq!(conn.cmd("DEBUG TIER SLOW 100"), "OK");
+        assert_eq!(conn.cmd("DEBUG TIER SLOW 300"), "OK");
         conn.send(&format!("MGET {keys}"));
         std::thread::sleep(Duration::from_millis(50));
         // Another's, beside them.
         let began = Instant::now();
         assert_eq!(other.cmd("GET key:1499"), "value:1499", "{io}");
-        assert!(began.elapsed() < SOON, "{io}: {:?}", began.elapsed());
+        // The six parts take 1.8 s.
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(1200), "{io}: {took:?}");
         assert_eq!(conn.read(), values, "{io}");
         let most: usize = conn.cmd("DEBUG TIER MOST").parse().unwrap();
         assert!((250..=257).contains(&most), "{io}: {most}");
@@ -799,6 +801,11 @@ fn a_shared_read_that_fails_is_the_last_of_each_command() {
         assert_eq!(conn.cmd("DEBUG TIER READS"), "256", "{io}");
         assert_eq!(conn.cmd("DEBUG TIER FAIL 0"), "OK");
         conn.cmd("DEBUG TIER SLOW 0");
-        assert_eq!(conn.cmd("GET k999"), "k999", "{io}");
+        // Its failed read may be on its way still.
+        let until = Instant::now() + Duration::from_secs(10);
+        while conn.cmd("GET k999") != "k999" {
+            assert!(Instant::now() < until, "{io}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

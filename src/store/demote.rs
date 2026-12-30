@@ -28,11 +28,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// How many values go in one round: they share a sync.
+/// How many values go in one round, which share a sync: this many, and up to
+/// [`MOST_AT_ONCE`] where a sync takes long ([`Passed::at_once`]).
 const BATCH: usize = 64;
+const MOST_AT_ONCE: usize = 4096;
+/// So many times as many as in the last round, at most.
+const GROWTH: u128 = 16;
 /// The bytes of records one round writes, about: a few large values are a
-/// round.
+/// round. No more than are to go, but for [`LEAST_BYTES`].
 const BATCH_BYTES: usize = 4 << 20;
+const LEAST_BYTES: usize = 256 << 10;
 /// A value smaller than this stays: its entry on disk would take as much.
 const MIN_SIZE: usize = 64;
 /// The longest text that goes: shorter than a segment of the store. (A longer one
@@ -60,11 +65,17 @@ const OVER: usize = 64;
 /// its dispatches. Long, as what comes after is to evict or to refuse: when
 /// memory use does not come down, it is told so much sooner ([`FALLING`]).
 const ROOM_WAIT: Duration = Duration::from_secs(2);
+/// The same where no key may be evicted: a disk can take seconds over one sync,
+/// and all that is left then is to refuse a write there is about to be room for.
+const ROOM_WAIT_OR_REFUSE: Duration = Duration::from_secs(10);
 /// How long a command whose values were read back waits for room before it runs.
 const READ_WAIT: Duration = Duration::from_millis(100);
 /// For how long memory use may stay over the limit without coming down before
 /// values going to disk are taken to make no room.
 const FALLING: Duration = Duration::from_millis(50);
+/// And for how many rounds: on a slow disk one alone takes longer than that, and
+/// may give back less than the store takes for its buffers.
+const FALLING_ROUNDS: u32 = 5;
 /// For how long that holds, before they are waited for again: twice as long
 /// each time in a row, up to the second. Not long: what is written meanwhile may
 /// well go, and keys are evicted for it.
@@ -185,8 +196,12 @@ pub fn deadline(
     wanted: usize,
 ) -> Option<tokio::time::Instant> {
     let now = tokio::time::Instant::now();
-    let until = activity.room_until(|| now + ROOM_WAIT);
-    let waited = now + ROOM_WAIT - until;
+    let longest = match crate::eviction::policy() {
+        crate::eviction::Policy::NoEviction => ROOM_WAIT_OR_REFUSE,
+        _ => ROOM_WAIT,
+    };
+    let since = activity.room_since(now);
+    let (until, waited) = (since + longest, now - since);
     let goes_on = wanted == 0 && close() && waited >= FALLING;
     (now < until && !goes_on).then_some(until)
 }
@@ -235,6 +250,8 @@ struct Falling {
     /// The least it was since it was last under the limit, and when that was.
     least: usize,
     at: Instant,
+    /// Rounds since then.
+    rounds: u32,
     /// What was wanted then: of another size, it is another wait.
     wanted: usize,
     /// Not waited for until then.
@@ -249,6 +266,7 @@ impl Falling {
         Falling {
             least: usize::MAX,
             at: Instant::now(),
+            rounds: 0,
             wanted: 0,
             stuck_until: None,
             stuck_for: STUCK_FIRST,
@@ -277,13 +295,16 @@ impl Falling {
         if self.stuck_until.take().is_some() {
             (self.least, self.at) = (usize::MAX, now);
         }
+        self.rounds += 1;
         let wanted = most_wanted();
         if used < self.least || used <= limit().saturating_sub(wanted) || wanted != self.wanted {
             (self.least, self.at, self.wanted) = (used, now, wanted);
+            self.rounds = 0;
         }
         // Close to the limit, those that waited so long go on (`room`): there it
         // is no sign of anything that it stays where it is.
-        let stuck = went.tried == 0 || (now.duration_since(self.at) >= FALLING && !close());
+        let long = now.duration_since(self.at) >= FALLING && self.rounds >= FALLING_ROUNDS;
+        let stuck = went.tried == 0 || (long && !close());
         if stuck {
             self.stuck_until = Some(now + self.stuck_for);
             self.stuck_for = (self.stuck_for * 2).min(STUCK_LONGEST);
@@ -470,10 +491,16 @@ struct Round {
     passed: bool,
 }
 
+/// What the thread keeps from round to round.
+///
 /// Values that were picked and cannot go: too small, or too long for the store.
 /// Only their serialization tells, for a collection. Being the least used, they
 /// would be picked each time, before those that can.
 struct Passed {
+    /// How many values the next round picks: more than the last if that waited
+    /// longer for its sync than all the rest of it took, by as much, so that a disk
+    /// that syncs slowly takes as many bytes a second as one that does not.
+    at_once: usize,
     /// Each until when, if that is before all of them are looked at again.
     ids: std::collections::HashMap<usize, Option<Instant>>,
     /// How many were noted.
@@ -492,6 +519,7 @@ const PICKS: usize = 64;
 impl Passed {
     fn new() -> Self {
         Passed {
+            at_once: BATCH,
             ids: Default::default(),
             noted: 0,
             since: Instant::now(),
@@ -517,7 +545,10 @@ impl Passed {
 /// One batch to disk.
 fn round(store: &Store, passed: &mut Passed) -> Round {
     if passed.since.elapsed() > PASSED {
-        *passed = Passed::new();
+        *passed = Passed {
+            at_once: passed.at_once,
+            ..Passed::new()
+        };
     }
     for _ in 0..PICKS {
         let before = passed.noted;
@@ -537,12 +568,16 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
     let Some(tier) = crate::tier::store() else {
         return Round::default();
     };
+    let began = Instant::now();
+    let over = crate::memory_use::counted().saturating_sub(mark());
+    let enough = over.clamp(LEAST_BYTES, BATCH_BYTES);
+    let at_once = passed.at_once;
     let fits = |entry: &EntryView<'_>| can_go(entry) && !passed.over(entry.id());
     let mut written: Vec<(usize, EntryRef, Written)> = Vec::new();
     let mut bytes = 0;
     let (mut tried, mut went) = (0, 0);
     let mut watched = std::collections::HashSet::new();
-    for (db, held) in crate::eviction::coldest(store, BATCH, fits) {
+    for (db, held) in crate::eviction::coldest(store, at_once, fits) {
         if let Some(clean) = clean::take(held.id()) {
             tried += 1;
             went += back(store, db, held, clean) as usize;
@@ -631,7 +666,7 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
             in_memory,
         };
         written.push((db, held, at));
-        if bytes >= BATCH_BYTES {
+        if bytes >= enough {
             break;
         }
     }
@@ -648,7 +683,11 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
         return done(tried, went);
     }
     let extents: Vec<ExtentId> = written.iter().map(|(_, _, at)| at.extent).collect();
-    if let Err(e) = tier.durable(&extents).wait() {
+    let synced = tier.durable(&extents);
+    let asked = Instant::now();
+    let synced = synced.wait();
+    let waited = asked.elapsed();
+    if let Err(e) = synced {
         log_throttled!(
             60,
             crate::loglevel::WARN,
@@ -661,6 +700,14 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
         if swap(store, db, held, at) {
             went += 1;
         }
+    }
+    let rest = began.elapsed().saturating_sub(waited);
+    if waited > rest {
+        let longer = waited.as_micros() / rest.as_micros().max(1);
+        let more = longer.clamp(2, GROWTH) as usize;
+        passed.at_once = (at_once * more).min(MOST_AT_ONCE);
+    } else if waited * 4 < rest {
+        passed.at_once = (at_once / 2).max(BATCH);
     }
     done(tried, went)
 }
