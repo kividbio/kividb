@@ -3,10 +3,18 @@
 #[cfg(not(all(test, kividb_loom)))]
 pub use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 #[cfg(not(all(test, kividb_loom)))]
-pub use std::sync::{Arc, atomic::AtomicU64, mpsc};
+pub use std::{
+    sync::atomic::{AtomicBool, AtomicU64},
+    sync::{Arc, mpsc},
+    thread::{Thread, park, park_timeout},
+};
 
 #[cfg(all(test, kividb_loom))]
-pub use loom::sync::{Arc, Condvar, MutexGuard, atomic::AtomicU64, mpsc};
+pub use loom::{
+    sync::atomic::{AtomicBool, AtomicU64},
+    sync::{Arc, Condvar, MutexGuard, mpsc},
+    thread::{Thread, park},
+};
 #[cfg(all(test, kividb_loom))]
 pub use model::{Mutex, RwLock};
 
@@ -48,6 +56,12 @@ mod model {
             self.0.write().unwrap()
         }
     }
+}
+
+/// As [`wait_until`]: in Loom's models only `unpark` ends the wait.
+#[cfg(all(test, kividb_loom))]
+pub fn park_timeout(_: std::time::Duration) {
+    park();
 }
 
 /// Waits to be notified, and no longer than `until`. Loom knows no time: in
