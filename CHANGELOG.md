@@ -7,6 +7,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.2.3] - unreleased
+
+See [docs/releases/v1.2.3.md](docs/releases/v1.2.3.md) for what to do when upgrading.
+KiviDB 1.3.2 has the same fixes.
+
+### Fixed
+
+- **A server that starts again after a crash has everything its append-only file
+  holds.** A `FLUSHDB` in the log empties its own database only: data that
+  `SWAPDB`, `MOVE`, `COPY ... DB`, a script or a transaction took to another database
+  before it is replayed there, and function libraries are replayed whatever is flushed
+  after them (GHSA-9jv2-m64j-247f).
+- **A replica goes on from the point its master saved only with the very dataset it was
+  saved for.** Writing a new `dump.kdb`, as a rewrite of the append-only file does,
+  removes the point beside the one before it, and a start compares every byte of the
+  dump. A point saved by an earlier release is read as before. With the Tokio I/O
+  model, a master that starts deletes what expired while it was down once its replicas
+  are told of it, as with io_uring (GHSA-hp8p-3mr8-7rhw).
+
 ## [1.2.2] - 2026-11-13
 
 See [docs/releases/v1.2.2.md](docs/releases/v1.2.2.md).
