@@ -215,7 +215,8 @@ takes `latest` from nobody: GitHub's latest release, `latest` on Docker and the
 Homebrew formulas stay with the highest version. `scripts/release/newest.sh vX.Y.Z`
 says which of them a tag would move. GitHub itself would call the release published
 last the latest one. The workflow that runs is the one at the tag, so a branch from
-before this needs the workflow of the newest release first.
+before this first needs the newest release's `release.yml`, with the workflows it
+calls, and `scripts/release/newest.sh`.
 
 ## After publishing: what follows the same day
 
