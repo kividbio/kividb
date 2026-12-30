@@ -83,6 +83,8 @@ pub async fn handle_replica_connection_uring(
     slot_imports_announced: bool,
     // It sent `REPLCONF capa kdb-blocks` (#879).
     kdb_blocks_announced: bool,
+    // It sent `REPLCONF capa empty-lines`.
+    empty_lines_announced: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::sync::mpsc;
 
@@ -202,15 +204,25 @@ pub async fn handle_replica_connection_uring(
                 }
             });
             let mut making = std::pin::pin!(making);
-            let made = tokio::select! {
-                made = &mut making => made,
-                _ = &mut ack_reader => {
-                    // Let go of once it has ended: it may be yet to register
-                    // the replica.
-                    pending_bytes.note_replica_left();
-                    let _ = making.await;
-                    let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
-                    return Ok(());
+            let mut alive = tokio::time::interval(crate::replication::SIGN_OF_LIFE);
+            alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first is over at once.
+            alive.tick().await;
+            let made = loop {
+                tokio::select! {
+                    made = &mut making => break made,
+                    _ = &mut ack_reader => {
+                        // Let go of once it has ended: it may be yet to register
+                        // the replica.
+                        pending_bytes.note_replica_left();
+                        let _ = making.await;
+                        let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
+                        return Ok(());
+                    }
+                    // One that cannot be sent is the reader's to notice.
+                    _ = alive.tick(), if empty_lines_announced && !legacy_sync => {
+                        let _ = stream.write_all(b"\n".to_vec()).await;
+                    }
                 }
             };
             match made {
@@ -5202,6 +5214,9 @@ pub async fn handle_client(
                 let kdb_blocks_announced = client_registry
                     .get(client_id)
                     .is_some_and(|info| info.replica_kdb_blocks);
+                let empty_lines_announced = client_registry
+                    .get(client_id)
+                    .is_some_and(|info| info.replica_empty_lines);
                 // A replica's link from here: `flags=S`, `TYPE replica`, as
                 // Redis lists it (#595). `CLIENT KILL` shuts its socket, as
                 // any client's, which ends the link.
@@ -5224,6 +5239,7 @@ pub async fn handle_client(
                     vset_quant_announced,
                     slot_imports_announced,
                     kdb_blocks_announced,
+                    empty_lines_announced,
                 )
                 .await?;
 

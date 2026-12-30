@@ -145,6 +145,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **32-bit builds** (i386 and other 32-bit targets) compile (#1280). CI builds one.
 
+- **A replica waits for a full sync that takes long to make.** The master sends it
+  an empty line every second until the copy is ready, as Redis does, so
+  `repl-timeout` need not cover the making of it. A replica says that it takes
+  them (`REPLCONF capa empty-lines`); others are sent none.
 - **A full sync ends as soon as its replica has left.** A replica that closes its
   connection while its copy of the dataset is being made is let go of then, and
   the copy with it, rather than once it is complete.
