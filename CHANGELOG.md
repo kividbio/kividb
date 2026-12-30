@@ -26,6 +26,11 @@ KiviDB 1.3.2 has the same fixes.
   model, a master that starts deletes what expired while it was down once its replicas
   are told of it, as with io_uring (GHSA-hp8p-3mr8-7rhw).
 
+### Changed
+
+- The Docker images are built on distroless Debian 13 (glibc 2.41), as those of 1.3
+  are, in place of Debian 12. User, paths and arguments are the same.
+
 ## [1.2.2] - 2026-11-13
 
 See [docs/releases/v1.2.2.md](docs/releases/v1.2.2.md).
