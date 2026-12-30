@@ -614,9 +614,9 @@ and the 99th percentile until a record is synced was 0.13 to 0.90 ms, against
 Everything below this line is one module (`src/tier/`), with no knowledge
 of keys' meaning, commands or locks above it. The engine calls it; it
 calls back only where said.
-The calls that keep, read and release records are in the code as a trait
-(`src/tier/mod.rs`), which has the exact signatures; those for captures and
-restarts follow with step 4.
+The calls are in the code as traits, which have the exact signatures: those
+that keep, read and release records in `src/tier/mod.rs`, and those for
+captures and restarts in `src/tier/capture.rs`.
 
 ```rust
 pub struct ExtentId(u32);
@@ -671,36 +671,39 @@ pub trait SegmentStore: Send + Sync {
     /// Takes the capture turn once the previous capture's sweep is done.
     /// Releases mark their slots from here until `resolved`. The engine
     /// takes the write gate's cut and freezes the dataset next.
-    fn capture(&self, kind: CaptureKind) -> io::Result<Capture>;
+    /// `try_capture` does not wait.
+    fn capture(&self, kind: CaptureKind) -> io::Result<Resolving>;
 
     /// Where a frozen id's record is: the slot read under its lock, the
     /// segment pinned, linked into the capture's directory, then unpinned.
-    fn resolve(&self, capture: &mut Capture, extent: ExtentId) -> io::Result<Location>;
+    /// Called from several threads.
+    fn resolve(&self, capture: &Resolving, extent: ExtentId) -> io::Result<Location>;
 
     /// Ends resolution. Marked slots are freed chunk by chunk, each under
     /// its own lock, and then the turn passes to the next capture.
-    fn resolved(&self, capture: &mut Capture);
+    fn resolved(&self, capture: Resolving) -> Resolved;
 
     /// Reads a captured record through the capture's own link.
-    fn read_captured(&self, capture: &Capture, at: Location, expect: Expect, deadline: Instant) -> Completion<io::Result<Buf>>;
+    fn read_captured(&self, capture: &Resolved, at: Location, expect: Expect, deadline: Instant) -> Completion<Buf>;
 
-    /// A checkpoint's capture published (in the five steps of
-    /// Captures), failed or of unknown outcome; or a full sync, backup or
-    /// cancelled capture ended, its directory removed.
-    /// Publishing removes no other snapshot: `installed` does.
-    fn finish(&self, capture: Capture, outcome: Outcome);
+    /// Publishes a checkpoint's capture, in the five steps of Captures,
+    /// with its manifest. Removes no other snapshot: `installed` does. An
+    /// error is a failure or an unknown outcome. A capture of any other
+    /// kind, and one that failed or was cancelled, ends when it is dropped,
+    /// and its directory with it.
+    fn publish(&self, capture: Resolved) -> io::Result<SnapshotId>;
 
     /// The dump that names this published snapshot is renamed into place
     /// and its directory synced, without an error: every snapshot directory
     /// before it goes.
     fn installed(&self, snapshot: SnapshotId);
 
-    /// Opens a directory after a restart, given the manifest of the
-    /// snapshot being loaded. Every segment the manifest lists must be
-    /// linked in that snapshot's own directory, with the tier's id and its
-    /// number in its header; a link anywhere else does not count. The
-    /// record-hash seed comes from the tier's identity file.
-    fn recover(dir: &Path, manifest: &Manifest) -> io::Result<Self> where Self: Sized;
+    /// Opens a directory after a restart, from the snapshot that the loaded
+    /// dump names, by the manifest in that snapshot's directory. Every
+    /// segment the manifest lists must be linked there, with the tier's id
+    /// and its number in its header; a link anywhere else does not count.
+    /// The record-hash seed comes from the tier's identity file.
+    fn recover(place: Self::Place, snapshot: SnapshotId) -> io::Result<Self> where Self: Sized;
 
     /// Binds an id the loaded snapshot names to the location it names,
     /// without reading the record. Fails if that segment is not in the
@@ -863,7 +866,7 @@ What it needs from the engine: a directory, the configuration values named
 above, and calls in the order `append` → `durable` → (install locator),
 (drop locator) → `release` (once per record), `pin` at the lookup before
 a `read`, `capture` → (cut, freeze) → `resolve` for each id on disk →
-`resolved` → `read_captured` → `finish` → (install the dump) →
+`resolved` → `read_captured` → `publish` → (install the dump) →
 `installed` for a checkpoint, and after a restart `recover` →
 `bind` → `bound` → (AOF replay) → `started`.
 
@@ -877,7 +880,7 @@ Linux NVMe; the hot-path check runs on every one.
 | 1 | `ON_DISK` form, `ValueRef::OnDisk`, the re-run in the runner, with a module stub that keeps records in memory. The every-command equivalence test. | Segment files, extent table, checksums, `append`/`read_now`/`release`, model and fault tests. |
 | 2 | Parked promotion for single commands on both I/O models; `MULTI`, scripts, blocking commands, replica apply. | Async `read` with the bounded queue and deadlines; `durable` batching. |
 | 3 | Demotion from the eviction sampler, `maxmemory`/`maxdisk`, slabs handed to active defrag; reads served from the record. | Segment compaction with stable extent ids; pacing. |
-| 4 | Captures in two phases (checkpoint, full sync, backup), snapshot with a manifest, restart, bounded-memory loading, AOF rewrite, `MIGRATE`, slot migration. | `capture`, `resolve`, `resolved`, `finish` and publication, `recover`, crash tests with power-cut injection. |
+| 4 | Captures in two phases (checkpoint, full sync, backup), snapshot with a manifest, restart, bounded-memory loading, AOF rewrite, `MIGRATE`, slot migration. | `capture`, `resolve`, `resolved`, `publish`, `recover`, crash tests with power-cut injection. |
 | 5 | Configuration, `INFO` section, metrics, documentation, the benchmark suite that records every target above. | Tuning against the targets. |
 
 ## Open points

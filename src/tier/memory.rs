@@ -5,8 +5,10 @@
 //! again at once, the last one released first, so that an id kept too long
 //! names another record.
 
+use super::capture::{CaptureKind, Captures, Location, Restart, SnapshotId};
 use super::{Buf, Completion, Expect, ExtentId, Record, SegmentStore, TierStats};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,6 +17,7 @@ struct Kept {
     key_hash: u64,
     db: u16,
     payload: Vec<u8>,
+    at: Location,
 }
 
 #[derive(Default)]
@@ -22,13 +25,32 @@ struct Table {
     slots: Vec<Option<Arc<Kept>>>,
     free: Vec<u32>,
     live_bytes: u64,
+    /// Records appended since the first start: where the next one is.
+    appended: u64,
+    /// While a capture has the turn, the ids released meanwhile, whose records
+    /// stay.
+    released: Option<HashSet<u32>>,
+    published: BTreeMap<u64, Held>,
+    last_published: u64,
+    /// Of a start: ids are being bound.
+    binding: Option<Held>,
+}
+
+/// The records a capture or a snapshot holds.
+type Held = HashMap<Location, Arc<Kept>>;
+
+#[derive(Default)]
+struct Shared {
+    table: Mutex<Table>,
+    /// The turn has been let go of.
+    turn: Condvar,
 }
 
 pub struct MemoryStore {
     seed: u64,
     /// The bytes of payloads it takes: past them, an append finds it full.
     most_bytes: u64,
-    table: Mutex<Table>,
+    shared: Arc<Shared>,
 }
 
 /// A record held: it can be read after its release.
@@ -43,7 +65,7 @@ impl MemoryStore {
         MemoryStore {
             seed,
             most_bytes,
-            table: Mutex::default(),
+            shared: Arc::default(),
         }
     }
 }
@@ -55,12 +77,20 @@ impl SegmentStore for MemoryStore {
         if u32::try_from(record.payload.len()).is_err() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut table = self.table.lock();
+        let mut table = self.shared.table.lock();
+        assert!(table.binding.is_none(), "an append before bound()");
         let bytes = table.live_bytes + record.payload.len() as u64;
         if bytes > self.most_bytes {
             return Err(io::ErrorKind::StorageFull.into());
         }
+        // A few to a segment.
+        let at = Location {
+            segment: table.appended / 4,
+            offset: (table.appended % 4) as u32,
+        };
+        table.appended += 1;
         let kept = Arc::new(Kept {
+            at,
             key_hash: record.key_hash,
             db: record.db,
             payload: record.payload.to_vec(),
@@ -84,7 +114,7 @@ impl SegmentStore for MemoryStore {
     }
 
     fn durable(&self, extents: &[ExtentId]) -> Completion<()> {
-        let table = self.table.lock();
+        let table = self.shared.table.lock();
         for extent in extents {
             let record = table.slots.get(extent.0 as usize).and_then(Option::as_ref);
             assert!(record.is_some(), "a sync awaited for a record released");
@@ -97,7 +127,12 @@ impl SegmentStore for MemoryStore {
     }
 
     fn pin(&self, extent: ExtentId, expect: Expect) -> Pinned {
-        let table = self.table.lock();
+        let table = self.shared.table.lock();
+        let gone = |ids: &HashSet<u32>| ids.contains(&extent.0);
+        assert!(
+            !table.released.as_ref().is_some_and(gone),
+            "an entry names a record that was released"
+        );
         let record = table.slots.get(extent.0 as usize).cloned().flatten();
         Pinned {
             record: record.expect("an entry names a record that was released"),
@@ -106,26 +141,21 @@ impl SegmentStore for MemoryStore {
     }
 
     fn read(&self, pinned: Pinned, _deadline: Instant) -> Completion<Buf> {
-        let Pinned { record, expect } = pinned;
-        let found = (record.key_hash, record.db, record.payload.len());
-        Completion::ready(
-            if found == (expect.key_hash, expect.db, expect.len as usize) {
-                Ok(Buf::new(record.payload.clone()))
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the record is not the one its entry names",
-                ))
-            },
-        )
+        Completion::ready(as_expected(&pinned.record, pinned.expect))
     }
 
     fn release(&self, extent: ExtentId, len: u32) {
-        let mut table = self.table.lock();
-        let record = table
-            .slots
-            .get_mut(extent.0 as usize)
-            .and_then(Option::take);
+        let mut table = self.shared.table.lock();
+        let table = &mut *table;
+        let slot = table.slots.get_mut(extent.0 as usize);
+        let record = match &mut table.released {
+            // The capture may be yet to resolve it.
+            Some(released) => match released.insert(extent.0) {
+                true => slot.and_then(|slot| slot.clone()),
+                false => None,
+            },
+            None => slot.and_then(Option::take),
+        };
         let record = record.expect("a record was released twice");
         assert_eq!(
             record.payload.len(),
@@ -134,18 +164,208 @@ impl SegmentStore for MemoryStore {
         );
         table.live_bytes -= record.payload.len() as u64;
         crate::memory_use::counted_again(record.payload.len());
-        table.free.push(extent.0);
+        if table.released.is_none() {
+            table.free.push(extent.0);
+        }
     }
 
     fn stats(&self) -> TierStats {
-        let table = self.table.lock();
+        let table = self.shared.table.lock();
         TierStats {
-            records: (table.slots.len() - table.free.len()) as u64,
+            records: (table.slots.len()
+                - table.free.len()
+                - table.released.as_ref().map_or(0, HashSet::len)) as u64,
             live_bytes: table.live_bytes,
             table_bytes: (table.slots.capacity() * size_of::<Option<Arc<Kept>>>()) as u64,
             ..TierStats::default()
         }
     }
+}
+
+fn as_expected(record: &Kept, expect: Expect) -> io::Result<Buf> {
+    let found = (record.key_hash, record.db, record.payload.len());
+    if found == (expect.key_hash, expect.db, expect.len as usize) {
+        Ok(Buf::new(record.payload.clone()))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the record is not the one its entry names",
+        ))
+    }
+}
+
+/// The turn of a capture. Dropped, it is another's, and what was released
+/// meanwhile is free.
+struct Turn(Arc<Shared>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut table = self.0.table.lock();
+        for id in table.released.take().into_iter().flatten() {
+            table.slots[id as usize] = None;
+            table.free.push(id);
+        }
+        drop(table);
+        self.0.turn.notify_one();
+    }
+}
+
+pub struct Resolving {
+    kind: CaptureKind,
+    turn: Turn,
+    held: Mutex<Held>,
+}
+
+pub struct Resolved {
+    kind: CaptureKind,
+    held: Held,
+}
+
+impl MemoryStore {
+    fn take_turn(&self, table: &mut Table, kind: CaptureKind) -> Resolving {
+        table.released = Some(HashSet::new());
+        Resolving {
+            kind,
+            turn: Turn(Arc::clone(&self.shared)),
+            held: Mutex::default(),
+        }
+    }
+}
+
+impl Captures for MemoryStore {
+    type Resolving = Resolving;
+    type Resolved = Resolved;
+
+    fn capture(&self, kind: CaptureKind) -> io::Result<Resolving> {
+        let mut table = self.shared.table.lock();
+        while table.released.is_some() {
+            self.shared.turn.wait(&mut table);
+        }
+        Ok(self.take_turn(&mut table, kind))
+    }
+
+    fn try_capture(&self, kind: CaptureKind) -> io::Result<Option<Resolving>> {
+        let mut table = self.shared.table.lock();
+        Ok(match table.released {
+            Some(_) => None,
+            None => Some(self.take_turn(&mut table, kind)),
+        })
+    }
+
+    fn resolve(&self, capture: &Resolving, extent: ExtentId) -> io::Result<Location> {
+        let table = self.shared.table.lock();
+        let record = table.slots.get(extent.0 as usize).cloned().flatten();
+        let record = record.expect("a capture resolves an id that names no record");
+        drop(table);
+        let at = record.at;
+        capture.held.lock().insert(at, record);
+        Ok(at)
+    }
+
+    fn resolved(&self, capture: Resolving) -> Resolved {
+        let Resolving { kind, turn, held } = capture;
+        drop(turn);
+        Resolved {
+            kind,
+            held: held.into_inner(),
+        }
+    }
+
+    fn read_captured(
+        &self,
+        capture: &Resolved,
+        at: Location,
+        expect: Expect,
+        _deadline: Instant,
+    ) -> Completion<Buf> {
+        let record = capture
+            .held
+            .get(&at)
+            .expect("a location of another capture");
+        Completion::ready(as_expected(record, expect))
+    }
+
+    fn publish(&self, capture: Resolved) -> io::Result<SnapshotId> {
+        if capture.kind != CaptureKind::Checkpoint {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut table = self.shared.table.lock();
+        table.last_published += 1;
+        let id = table.last_published;
+        table.published.insert(id, capture.held);
+        Ok(SnapshotId(id))
+    }
+
+    fn installed(&self, snapshot: SnapshotId) {
+        let mut table = self.shared.table.lock();
+        let SnapshotId(id) = snapshot;
+        assert!(table.published.contains_key(&id), "no such snapshot");
+        // Let go of with the table free.
+        let kept = table.published.split_off(&id);
+        let gone = std::mem::replace(&mut table.published, kept);
+        drop(table);
+        drop(gone);
+    }
+}
+
+impl Restart for MemoryStore {
+    /// The store as the process left it: what it did not publish is lost.
+    type Place = MemoryStore;
+
+    fn recover(place: MemoryStore, snapshot: SnapshotId) -> io::Result<Self> {
+        let (published, last_published, appended) = {
+            let mut table = place.shared.table.lock();
+            crate::memory_use::counted_again(table.live_bytes as usize);
+            table.live_bytes = 0;
+            let published = std::mem::take(&mut table.published);
+            (published, table.last_published, table.appended)
+        };
+        let held = published.get(&snapshot.0).ok_or(io::ErrorKind::NotFound)?;
+        let table = Table {
+            binding: Some(held.clone()),
+            published,
+            last_published,
+            appended,
+            ..Table::default()
+        };
+        Ok(MemoryStore {
+            shared: Arc::new(Shared {
+                table: Mutex::new(table),
+                turn: Condvar::new(),
+            }),
+            ..MemoryStore::new(place.seed, place.most_bytes)
+        })
+    }
+
+    fn bind(&self, extent: ExtentId, at: Location, len: u32) -> io::Result<()> {
+        let mut table = self.shared.table.lock();
+        let table = &mut *table;
+        let binding = table.binding.as_mut().expect("bind() after bound()");
+        let of_len = |record: &Arc<Kept>| record.payload.len() == len as usize;
+        if !binding.get(&at).is_some_and(of_len) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let id = extent.0 as usize;
+        if table.slots.len() <= id {
+            table.slots.resize(id + 1, None);
+        }
+        assert!(table.slots[id].is_none(), "an id is bound twice");
+        table.slots[id] = binding.remove(&at);
+        table.live_bytes += len as u64;
+        crate::memory_use::not_counted_add(len as usize);
+        Ok(())
+    }
+
+    fn bound(&self) {
+        let mut table = self.shared.table.lock();
+        assert!(table.binding.take().is_some(), "bound() twice");
+        let free = (0..table.slots.len() as u32).filter(|id| table.slots[*id as usize].is_none());
+        table.free = free.collect();
+    }
+
+    fn loading(&self) {}
+
+    fn started(&self) {}
 }
 
 #[cfg(test)]

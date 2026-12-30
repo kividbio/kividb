@@ -6,12 +6,13 @@
 //! ids, never keys' meaning, commands or locks, and the engine never sees a
 //! file. [`Store`] is the one in use, of either kind.
 //!
-//! The calls here are those that keep, read and release records. The ones
-//! for captures and restarts come with the snapshots that need them.
+//! The calls here are those that keep, read and release records. Those for
+//! captures and restarts are in [`capture`].
 //!
 //! [`memory::MemoryStore`] keeps its records in memory, for the engine's
 //! tests.
 
+pub mod capture;
 pub mod completion;
 #[cfg(all(test, not(kividb_loom)))]
 mod contract;
