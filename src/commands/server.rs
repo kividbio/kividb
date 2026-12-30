@@ -2337,7 +2337,10 @@ fn keysizes_section(ctx: &Ctx, fresh: bool) -> String {
 fn keysizes_pass_is_short(store: &crate::store::Store) -> bool {
     let mut left = 32 * KEYSIZES_BUCKETS;
     store.iter().flat_map(|db| db.iter()).all(|shard| {
-        let buckets = read_lock!(shard).buckets();
+        let map = read_lock!(shard);
+        // A large machine has more shards than a small keyspace has keys.
+        let buckets = if map.is_empty() { 0 } else { map.buckets() };
+        drop(map);
         let fits = buckets <= left;
         left = left.saturating_sub(buckets);
         fits
