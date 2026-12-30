@@ -200,9 +200,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `dm:fr`, `dm:pt` and `dm:es` only. One name for two distances of
   `$YIELD_DISTANCE_AS` is refused, and `FT.SEARCH` writes a distance with 12
   significant digits, as `FT.AGGREGATE` does. Part of #1139.
-- **`CLIENT KILL` of a client answers once its connection has ended.** Whoever reads the
-  answer finds it closed at once, as with Redis: clients that look at their socket
-  before they use it, as phpredis does, connect again or report it there.
+- **`CLIENT KILL` of a client answers once its connection has ended**, on Linux. Whoever
+  reads the answer finds it closed at once, as with Redis: clients that look at their
+  socket before they use it, as phpredis does, connect again or report it there. A
+  replica's link, and the client's own connection, end after the answer.
 - **A connection of a restricted ACL user that ends with a reset is counted no more.**
   While such users are connected, every command asks the ACL more.
 - **ACL: `ACL DRYRUN` answers the number of arguments first.**
