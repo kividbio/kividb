@@ -89,14 +89,28 @@ fn tier(ctx: &mut Ctx) -> Vec<u8> {
         .as_deref()
     {
         Some(b"DEMOTE") => {
-            let mut went = 0;
-            for key in &ctx.cmd[3..] {
-                match crate::store::promote::demote_for_test(ctx.store, *ctx.selected_db, key) {
-                    Ok(gone) => went += gone as i64,
-                    Err(e) => return resp_error(&format!("ERR {e}")),
+            use crate::cpus::ScopeExt as _;
+            // Side by side: on files each waits for a sync, which they share then.
+            const AT_ONCE: usize = 32;
+            let (store, db, keys) = (ctx.store, *ctx.selected_db, &ctx.cmd[3..]);
+            let some = |keys: &[&[u8]]| -> std::io::Result<i64> {
+                let mut went = 0;
+                for key in keys {
+                    went += crate::store::promote::demote_for_test(store, db, key)? as i64;
                 }
+                Ok(went)
+            };
+            let went: std::io::Result<i64> = std::thread::scope(|scope| {
+                let parts = keys.chunks(keys.len().div_ceil(AT_ONCE).max(1));
+                let parts: Vec<_> = parts
+                    .map(|part| scope.spawn_released(move || some(part)))
+                    .collect();
+                parts.into_iter().map(|part| part.join().unwrap()).sum()
+            });
+            match went {
+                Ok(went) => resp_integer(went),
+                Err(e) => resp_error(&format!("ERR {e}")),
             }
-            resp_integer(went)
         }
         // How long a read takes from now on.
         Some(b"SLOW") if ctx.cmd.len() == 4 => {

@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 /// [`MOST_AT_ONCE`] where a sync takes long ([`Passed::at_once`]).
 const BATCH: usize = 64;
 const MOST_AT_ONCE: usize = 4096;
+/// So many times as many as in the last round, at most.
+const GROWTH: u128 = 16;
 /// The bytes of records one round writes, about: a few large values are a
 /// round. No more than are to go, but for [`LEAST_BYTES`].
 const BATCH_BYTES: usize = 4 << 20;
@@ -198,8 +200,8 @@ pub fn deadline(
         crate::eviction::Policy::NoEviction => ROOM_WAIT_OR_REFUSE,
         _ => ROOM_WAIT,
     };
-    let until = activity.room_until(|| now + longest);
-    let waited = now + longest - until;
+    let since = activity.room_since(now);
+    let (until, waited) = (since + longest, now - since);
     let goes_on = wanted == 0 && close() && waited >= FALLING;
     (now < until && !goes_on).then_some(until)
 }
@@ -495,8 +497,8 @@ struct Round {
 /// Only their serialization tells, for a collection. Being the least used, they
 /// would be picked each time, before those that can.
 struct Passed {
-    /// How many values the next round picks: twice as many as the last if that
-    /// waited longer for its sync than all the rest of it took, so that a disk
+    /// How many values the next round picks: more than the last if that waited
+    /// longer for its sync than all the rest of it took, by as much, so that a disk
     /// that syncs slowly takes as many bytes a second as one that does not.
     at_once: usize,
     /// Each until when, if that is before all of them are looked at again.
@@ -701,7 +703,9 @@ fn batch(store: &Store, passed: &mut Passed) -> Round {
     }
     let rest = began.elapsed().saturating_sub(waited);
     if waited > rest {
-        passed.at_once = (at_once * 2).min(MOST_AT_ONCE);
+        let longer = waited.as_micros() / rest.as_micros().max(1);
+        let more = longer.clamp(2, GROWTH) as usize;
+        passed.at_once = (at_once * more).min(MOST_AT_ONCE);
     } else if waited * 4 < rest {
         passed.at_once = (at_once / 2).max(BATCH);
     }

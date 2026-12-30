@@ -70,8 +70,8 @@ pub struct Activity {
     /// longer than `timeout` is not idle, and its client is given the full
     /// `timeout` from the end of it.
     busy_seen: AtomicU64,
-    /// The command that waited for room at `maxmemory`, by its number, and until
-    /// when it may (`store::demote::deadline`).
+    /// The command that waited for room at `maxmemory`, by its number, and since
+    /// when (`store::demote::deadline`).
     room: parking_lot::Mutex<Option<(u64, tokio::time::Instant)>>,
     /// `CLIENT LIST`'s `multi` and `watch` (#158): the commands queued in the
     /// transaction, plus one (0 outside one), in the high half; the keys
@@ -552,17 +552,14 @@ impl Activity {
         self.bump(IO_READS, 1);
     }
 
-    /// Until when the running command may wait for room: `from_now` the first
-    /// time it is asked, and the same however often it is dispatched.
-    pub fn room_until(
-        &self,
-        from_now: impl FnOnce() -> tokio::time::Instant,
-    ) -> tokio::time::Instant {
+    /// Since when the running command waits for room: `now` the first time it is
+    /// asked, and the same however often it is dispatched.
+    pub fn room_since(&self, now: tokio::time::Instant) -> tokio::time::Instant {
         let nth = self.commands_run();
         let mut room = self.room.lock();
         match *room {
-            Some((command, until)) if command == nth => until,
-            _ => room.insert((nth, from_now())).1,
+            Some((command, since)) if command == nth => since,
+            _ => room.insert((nth, now)).1,
         }
     }
 

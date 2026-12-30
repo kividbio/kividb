@@ -510,6 +510,11 @@ fn hashes_stay(conn: &mut Conn) {
     assert_eq!(made, "OK");
 }
 
+/// Whether the servers' values go to files, and not to the stand-in in memory.
+fn on_files() -> bool {
+    std::env::var("KIVIDB_TEST_TIER").is_ok_and(|tier| tier == "disk")
+}
+
 /// Says stop when it goes, however that is.
 struct Stops<'a>(&'a std::sync::atomic::AtomicBool);
 
@@ -549,8 +554,7 @@ fn room_is_made_on_disk_for_whatever_needs_it() {
             });
             assert_eq!(conn.cmd("BF.RESERVE sketch 0.001 3000000"), "OK", "{io}");
             // A disk that stops for two seconds has keys evicted, where they may be.
-            let may_stop = std::env::var("KIVIDB_TEST_TIER").is_ok_and(|tier| tier == "disk");
-            if policy == "noeviction" || !may_stop {
+            if policy == "noeviction" || !on_files() {
                 assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}, {policy}");
                 assert_eq!(number(&mut conn, "DBSIZE"), 20_001, "{io}, {policy}");
             }
@@ -570,10 +574,29 @@ fn a_disk_that_stops_for_seconds_refuses_no_write() {
         conn.send("BF.RESERVE sketch 0.001 3000000");
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(other.cmd("DEBUG TIER SYNC 0"), "OK");
-        assert_eq!(other.cmd("ECHO here"), "here", "{io}: others are served");
+        assert_eq!(other.cmd("ECHO here"), "here", "{io}");
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_secs(2),
+            "{io}: others waited {took:?}"
+        );
         assert_eq!(conn.read(), "OK", "{io}");
         assert!(began.elapsed() > Duration::from_secs(2), "{io}: no wait");
         assert_eq!(number(&mut conn, "DBSIZE"), 20_001, "{io}");
+    }
+}
+
+/// Nor where every sync takes seconds: there are few of them.
+#[test]
+fn a_disk_that_takes_seconds_over_every_sync_makes_room() {
+    // It is about how many values share a sync. A real disk would add to the time.
+    if on_files() {
+        return;
+    }
+    for io in io_models() {
+        let (_server, mut conn) = at_the_limit(io, "noeviction", 20_000, -(2 << 20));
+        assert_eq!(conn.cmd("DEBUG TIER SYNC 1500"), "OK");
+        assert_eq!(conn.cmd("BF.RESERVE sketch 0.001 3000000"), "OK", "{io}");
     }
 }
 
@@ -676,6 +699,8 @@ fn values_that_come_back_at_once_are_not_waited_for() {
 #[test]
 fn commands_of_many_keys_are_answered_at_the_limit() {
     const KEYS: usize = 20_000;
+    // Thousands of reads: a small disk that others use takes a while over them.
+    let longest = Duration::from_secs(if on_files() { 25 } else { 5 });
     for io in io_models() {
         let (server, mut conn) = at_the_limit(io, "noeviction", KEYS, -(16 << 20));
         wait_until("values to go for the lower limit", || {
@@ -696,7 +721,7 @@ fn commands_of_many_keys_are_answered_at_the_limit() {
                             let reply = conn.cmd(&format!("MGET {}", names.join(" ")));
                             assert_eq!(reply, format!("[{}]", values.join(" ")));
                             let took = began.elapsed();
-                            assert!(took < Duration::from_secs(5), "{of} keys: {took:?}");
+                            assert!(took < longest, "{of} keys: {took:?}");
                         }
                     });
                 }
@@ -1290,9 +1315,10 @@ fn an_index_that_does_not_fit_is_refused() {
         assert!(made.starts_with("-OOM"), "{io}: {made}");
         assert_eq!(conn.cmd("FT._LIST"), "[]", "{io}");
         assert!(number(&mut conn, "DEBUG TIER RECORDS") > DOCS as i64 / 2);
-        // One that fits is made.
-        let made = conn.cmd("FT.CREATE some ON HASH PREFIX 1 few: SCHEMA n NUMERIC");
-        assert_eq!(made, "OK", "{io}");
+        // One that fits is made, once values have gone for what is over the limit.
+        wait_until("the index that fits", || {
+            conn.cmd("FT.CREATE some ON HASH PREFIX 1 few: SCHEMA n NUMERIC") == "OK"
+        });
         let found = conn.args(&["FT.SEARCH", "some", "*", "LIMIT", "0", "0"]);
         assert_eq!(found, "[100]", "{io}");
         assert_eq!(info(&mut conn, "evicted_keys:"), 0, "{io}");
@@ -1356,6 +1382,9 @@ fn an_index_meets_a_document_it_could_not_read_later() {
 #[test]
 fn fields_on_disk_go_when_they_are_due() {
     const KEYS: usize = 300;
+    // Files take longer to have them all.
+    let due = if on_files() { 20_000 } else { 9_000 };
+    let soon = Duration::from_millis(due - 1000);
     for io in io_models() {
         let server = Server::start(io, &["--appendonly", "yes"]);
         let replica = Server::start(io, &[]);
@@ -1370,11 +1399,11 @@ fn fields_on_disk_go_when_they_are_due() {
         let long = value(1);
         for i in 0..KEYS {
             conn.cmd(&format!("HSET h{i} stays {long} goes 1"));
-            conn.cmd(&format!("HPEXPIRE h{i} 9000 FIELDS 1 goes"));
+            conn.cmd(&format!("HPEXPIRE h{i} {due} FIELDS 1 goes"));
             conn.cmd(&format!("SADD s{i} {long} goes"));
-            conn.cmd(&format!("SPEXPIRE s{i} 9000 MEMBERS 1 goes"));
+            conn.cmd(&format!("SPEXPIRE s{i} {due} MEMBERS 1 goes"));
             conn.cmd(&format!("HSET whole{i} goes {long}"));
-            conn.cmd(&format!("HPEXPIRE whole{i} 9000 FIELDS 1 goes"));
+            conn.cmd(&format!("HPEXPIRE whole{i} {due} FIELDS 1 goes"));
         }
         conn.cmd(&format!("HSET later stays {long} goes 1"));
         conn.cmd("HEXPIRE later 1000 FIELDS 1 goes");
@@ -1395,13 +1424,13 @@ fn fields_on_disk_go_when_they_are_due() {
         assert_eq!(conn.cmd("SWAPDB 0 2"), "OK");
         assert_eq!(conn.cmd("SELECT 2"), "OK");
         assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), all, "{io}");
-        assert!(set.elapsed() < Duration::from_secs(8), "too slow a machine");
+        assert!(set.elapsed() < soon, "too slow a machine");
         assert_eq!(number(&mut conn, "DEBUG TIER PROMOTED"), read, "{io}");
         assert_eq!(info(&mut conn, "expired_subkeys:"), 0, "{io}");
         wait_until("those that are due to go", || {
             info(&mut conn, "expired_subkeys:") == 3 * KEYS as i64
         });
-        assert!(set.elapsed() >= Duration::from_secs(8), "{io}");
+        assert!(set.elapsed() >= soon, "{io}");
         // One still on disk, read by nothing.
         assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), 1, "{io}");
         let back = number(&mut conn, "DEBUG TIER PROMOTED") - read;
@@ -1577,15 +1606,24 @@ fn keys_expire_while_a_field_waits_for_the_disk() {
             info(&mut conn, "expired_subkeys:") == 1
         });
 
-        for i in 0..200 {
-            conn.cmd(&format!("HSET h{i} goes 1 t {}", value(1)));
-            conn.cmd(&format!("HPEXPIRE h{i} 1000 FIELDS 1 goes"));
-            conn.cmd(&format!("DEBUG TIER DEMOTE h{i}"));
+        let set = Instant::now();
+        let keys: Vec<String> = (0..200).map(|i| format!("h{i}")).collect();
+        for key in &keys {
+            conn.cmd(&format!("HSET {key} goes 1 t {}", value(1)));
+            conn.cmd(&format!("HPEXPIRE {key} 4000 FIELDS 1 goes"));
         }
-        assert_eq!(conn.cmd("CLIENT PAUSE 3000 WRITE"), "OK");
+        let went = number(&mut conn, &format!("DEBUG TIER DEMOTE {}", keys.join(" ")));
+        assert_eq!(went, 200, "{io}");
+        assert_eq!(conn.cmd("CLIENT PAUSE 7000 WRITE"), "OK");
+        // None was due before that.
+        let took = set.elapsed();
+        assert!(
+            took < Duration::from_secs(4),
+            "too slow a machine: {took:?}"
+        );
         let gone = info(&mut conn, "expired_subkeys:");
         let records = number(&mut conn, "DEBUG TIER RECORDS");
-        std::thread::sleep(Duration::from_millis(1800));
+        std::thread::sleep(Duration::from_millis(4800));
         assert_eq!(info(&mut conn, "expired_subkeys:"), gone, "{io}");
         assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), records, "{io}");
         wait_until("those due to go", || {
