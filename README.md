@@ -58,11 +58,11 @@ sudo dnf install -y kividb
 ```bash
 brew install kividbio/tap/kividb                  # macOS (Homebrew)
 cargo install --locked kividb                     # Linux and macOS, from crates.io
-docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb:v1.3.1
+docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb:v1.3.2
 ```
 
 Docker images are on Docker Hub and the GitHub Container Registry (`ghcr.io/kividbio/kividb`),
-tagged `v1.3.1`, `1.3` and `latest`; they are distroless (no shell). The data lives in
+tagged `v1.3.2`, `1.3` and `latest`; they are distroless (no shell). The data lives in
 `/home/kividb`: without a volume there, it is lost when the container is removed or recreated.
 
 **GitHub Actions**, to test against KiviDB in CI (a Linux runner with Docker):
@@ -74,8 +74,8 @@ steps:
       variant: full                # Lua scripting; leave out for the default image
 ```
 
-From the next release on, each release tag carries the action too: `kividbio/kividb@v1.3.1`
-starts 1.3.1. The inputs (`version`, `variant`, `port`, `args`) are in [action.yml](action.yml).
+From 1.4.0 on, each release tag carries the action too: `kividbio/kividb@v1.4.0` starts
+1.4.0. The inputs (`version`, `variant`, `port`, `args`) are in [action.yml](action.yml).
 
 The apt and dnf repositories are signed with the key
 `6492 17DE 0F7F D7DB 3D7B  AC3A E21D 8F6E DDE5 F489`; check it before you install.
