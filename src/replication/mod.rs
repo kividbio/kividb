@@ -3471,9 +3471,22 @@ pub struct ReplicaQueue {
     /// Set once the forwarder's end of the queue has been dropped, and with
     /// it everything still in the queue ([`QueueRx`]).
     receiver_gone: AtomicBool,
+    /// Set once the replica has closed its side
+    /// ([`ReplicaQueue::note_replica_left`]).
+    replica_left: AtomicBool,
 }
 
 impl ReplicaQueue {
+    /// The replica has closed its side: its full sync, if it is still being
+    /// made, is for nobody.
+    pub fn note_replica_left(&self) {
+        self.replica_left.store(true, Ordering::Relaxed);
+    }
+
+    fn replica_left(&self) -> bool {
+        self.replica_left.load(Ordering::Relaxed)
+    }
+
     /// The memory a payload of `len` bytes takes while it is queued: its
     /// allocation, an `Arc<[u8]>` (two counts ahead of the bytes, the whole
     /// rounded up to their alignment), and its slot in the queue. The
@@ -6237,6 +6250,7 @@ pub fn begin_full_sync(
     // A replica of 1.2 or earlier does not read a compressed snapshot: it is
     // sent the plain image (#879).
     let announced = registration.kdb_blocks;
+    let queue = Arc::clone(&registration.pending_bytes);
     let compressed = announced && crate::snapshot::blocks::enabled();
     let started = std::time::Instant::now();
     let cut = crate::write_gate::cut();
@@ -6287,11 +6301,11 @@ pub fn begin_full_sync(
     let held = started.elapsed();
 
     // Laid out, and compressed, with writes going on again. No further once the
-    // replica is let go of, as when it has come back on another link: that one
-    // has an image of its own made.
+    // replica has closed its side, or is let go of, as when it has come back on
+    // another link: that one has an image of its own made.
     let frozen = frozen.while_wanted({
         let repl_state = Arc::clone(repl_state);
-        move || repl_state.replica(replica_id).is_some()
+        move || !queue.replica_left() && repl_state.replica(replica_id).is_some()
     });
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let (mut payload, not_counted) = frozen.into_image_as(compressed).inspect_err(|e| {

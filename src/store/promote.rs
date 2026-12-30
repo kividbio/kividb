@@ -441,7 +441,7 @@ impl Captured {
         let began = Instant::now();
         let mut pause = CAPTURE_PAUSE;
         loop {
-            match read.wait() {
+            match read.wait_while(&wanted) {
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         && began.elapsed() < CAPTURE_REFUSED => {}
@@ -628,7 +628,14 @@ impl Pins {
 
 /// The entries whose values are being read for connections, by where they are
 /// (each is held until its value is installed), and the connections that wait.
-static READING: Mutex<BTreeMap<usize, Vec<oneshot::Sender<Outcome>>>> = Mutex::new(BTreeMap::new());
+static READING: Mutex<BTreeMap<usize, Vec<Waiting>>> = Mutex::new(BTreeMap::new());
+
+/// A command that waits for a read, whoever began it.
+struct Waiting {
+    tell: oneshot::Sender<Outcome>,
+    /// Let go of once the read is over.
+    place: Option<Place>,
+}
 
 /// Takes an entry out of [`READING`] when its read is over, however it ended,
 /// and tells those that wait for it.
@@ -667,8 +674,14 @@ impl Reading {
     }
 
     /// With the table free: telling them may run them.
-    fn tell(&self, waiting: Option<Vec<oneshot::Sender<Outcome>>>) {
-        for tell in waiting.into_iter().flatten() {
+    fn tell(&self, waiting: Option<Vec<Waiting>>) {
+        for Waiting { tell, place } in waiting.into_iter().flatten() {
+            // Before its place is another's: no more are begun for a command
+            // that is not to run.
+            if let (Err(_), Some(place)) = (&self.outcome, &place) {
+                place.failed.store(true, Ordering::Relaxed);
+            }
+            drop(place);
             let _ = tell.send(self.outcome.clone());
         }
     }
@@ -766,16 +779,17 @@ struct Place {
 /// Begin to read back the value of `held`, and tell `tell` when it is there. Each
 /// read is a task of its own, whoever asked first: a connection may be held up by
 /// its client, or end, and others wait for the same value. `place` is let go of
-/// once it is over.
+/// once it is over, also if another command's read is waited for.
 fn begin_one(store: &Store, held: EntryRef, tell: oneshot::Sender<Outcome>, place: Option<Place>) {
     let at = held.id();
+    let waiting = Waiting { tell, place };
     match READING.lock().entry(at) {
         std::collections::btree_map::Entry::Occupied(mut others) => {
-            others.get_mut().push(tell);
+            others.get_mut().push(waiting);
             return;
         }
         std::collections::btree_map::Entry::Vacant(free) => {
-            free.insert(vec![tell]);
+            free.insert(vec![waiting]);
         }
     }
     let reading = Reading::new(at);
@@ -801,9 +815,6 @@ fn begin_one(store: &Store, held: EntryRef, tell: oneshot::Sender<Outcome>, plac
             Ok(put())
         };
         if let Ok((installed, held)) = put {
-            if let (Err(_), Some(place)) = (&installed, &place) {
-                place.failed.store(true, Ordering::Relaxed);
-            }
             reading.ended(installed.map_err(Arc::new), held);
         }
     });

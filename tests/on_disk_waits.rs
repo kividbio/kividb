@@ -772,3 +772,33 @@ fn a_command_of_many_keys_says_that_the_disk_is_busy() {
         assert_eq!(conn.cmd("DEBUG TIER RECORDS"), "0", "{io}");
     }
 }
+
+/// A command that waits for the reads another one began has its own share of
+/// them only, and begins no more once one of them has failed.
+#[test]
+fn a_shared_read_that_fails_is_the_last_of_each_command() {
+    for io in io_models() {
+        let keys: Vec<String> = (0..1000).map(|i| format!("k{i}")).collect();
+        let keys = keys.join(" ");
+        let server = Server::start(io);
+        let mut conn = server.conn();
+        for key in keys.split(' ') {
+            assert_eq!(conn.cmd(&format!("SET {key} {key}")), "OK");
+        }
+        assert_eq!(conn.cmd(&format!("DEBUG TIER DEMOTE {keys}")), "1000");
+        conn.cmd("DEBUG TIER SLOW 1000");
+        assert_eq!(conn.cmd("DEBUG TIER FAIL 100000"), "OK");
+        let mut clients = [server.conn(), server.conn()];
+        for client in &mut clients {
+            client.send(&format!("MGET {keys}"));
+        }
+        for client in &mut clients {
+            let reply = client.read();
+            assert!(reply.contains("ERR"), "{io}: {reply}");
+        }
+        assert_eq!(conn.cmd("DEBUG TIER READS"), "256", "{io}");
+        assert_eq!(conn.cmd("DEBUG TIER FAIL 0"), "OK");
+        conn.cmd("DEBUG TIER SLOW 0");
+        assert_eq!(conn.cmd("GET k999"), "k999", "{io}");
+    }
+}

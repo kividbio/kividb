@@ -108,7 +108,56 @@ pub async fn handle_replica_connection_uring(
     let replica_rx = crate::replication::QueueRx::new(replica_rx, Arc::clone(&pending_bytes))
         .publishing_to(&repl_state);
 
-    // ── 2. A replica that only lost its connection is sent what it missed.
+    // ── 2. Inbound ACK reader, racing the making of a full sync, then the write of
+    // its payload, then the forwarder
+    // Exactly one `read()` in flight at a time, re-issued only after it actually
+    // completes. Whichever side ends first (peer gone, write failure, hub tx dropped)
+    // wins the select and tears the whole connection down; the loser's in-flight op
+    // (at most one, only at teardown) is cancelled once — not thousands of times a
+    // second the way the old timeout-poll loop cancelled its reads. Started
+    // before a full sync is made, so that a replica that closes its side meanwhile
+    // is let go of at once.
+    let ack_reader = async {
+        let mut ack_buf = Vec::with_capacity(128);
+        let mut ack_parse_start = 0usize;
+        let mut read_buf = vec![0u8; 4096];
+        loop {
+            let (res, buf) = stream.read(read_buf).await;
+            read_buf = buf;
+            match res {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    ack_buf.extend_from_slice(&read_buf[..n]);
+                    let mut parse_offset = ack_parse_start;
+                    while let Some((consumed, cmd)) =
+                        crate::resp::parse::parse_resp_command(&ack_buf[parse_offset..])
+                    {
+                        if let Some(offset) = crate::replication::replica_client::ack_offset(&cmd) {
+                            // Out of the writes' order: see `HubTx::send_ack`.
+                            let _ = hub_tx.send_ack(replica_id, offset);
+                        }
+                        parse_offset += consumed;
+                    }
+                    ack_parse_start = parse_offset;
+                    if ack_buf.len() - ack_parse_start
+                        > crate::replication::replica_client::ACK_PENDING_MAX
+                    {
+                        log_warn!(
+                            "Replication: replica {replica_id} sent what is not REPLCONF ACK; disconnecting it"
+                        );
+                        break;
+                    }
+                    if ack_parse_start > 0 && ack_parse_start > ack_buf.len() / 2 {
+                        ack_buf.drain(0..ack_parse_start);
+                        ack_parse_start = 0;
+                    }
+                }
+            }
+        }
+    };
+    let mut ack_reader = std::pin::pin!(ack_reader);
+
+    // ── 3. A replica that only lost its connection is sent what it missed.
     // Failing that, take the cut: register with the hub and serialise the
     // dataset at one instant, so every write is in exactly one of {payload,
     // stream}. See `replication::begin_full_sync`.
@@ -138,7 +187,7 @@ pub async fn handle_replica_connection_uring(
     {
         Ok(()) => None,
         Err(registration) => {
-            match crate::cpus::spawn_blocking({
+            let making = crate::cpus::spawn_blocking({
                 let store = Arc::clone(&store);
                 let repl_state = Arc::clone(&repl_state);
                 let hub_tx = hub_tx.clone();
@@ -151,9 +200,20 @@ pub async fn handle_replica_connection_uring(
                         registration,
                     )
                 }
-            })
-            .await
-            {
+            });
+            let mut making = std::pin::pin!(making);
+            let made = tokio::select! {
+                made = &mut making => made,
+                _ = &mut ack_reader => {
+                    // Let go of once it has ended: it may be yet to register
+                    // the replica.
+                    pending_bytes.note_replica_left();
+                    let _ = making.await;
+                    let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
+                    return Ok(());
+                }
+            };
+            match made {
                 Ok(Ok(v)) => Some(v),
                 Ok(Err(e)) => {
                     let _ = hub_tx.send(crate::replication::HubMsg::Deregister(replica_id));
@@ -176,7 +236,7 @@ pub async fn handle_replica_connection_uring(
         progress.note_sync_progress();
     }
 
-    // ── 3. `+CONTINUE`, or `+FULLRESYNC` (omitted for legacy `SYNC`) ──────
+    // ── 4. `+CONTINUE`, or `+FULLRESYNC` (omitted for legacy `SYNC`) ──────
     let word = repl_state.psync_words(vset_quant_announced, slot_imports_announced);
     let greeting = match &full_sync {
         None => Some(format!("+CONTINUE {}{word}\r\n", repl_state.repl_id())),
@@ -197,7 +257,7 @@ pub async fn handle_replica_connection_uring(
         }
     }
 
-    // ── 4. Spawn the outbound forwarder on its own Rc<TcpStream> handle. Gated on
+    // ── 5. Spawn the outbound forwarder on its own Rc<TcpStream> handle. Gated on
     // `rdb_enqueued_rx` so propagated writes never interleave with the RDB bytes below.
     // Blocks on `recv()` (event-driven) — no polling, no re-issued ops.
     let (rdb_enqueued_tx, rdb_enqueued_rx) = tokio::sync::oneshot::channel::<()>();
@@ -260,54 +320,6 @@ pub async fn handle_replica_connection_uring(
                 .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
         }
     });
-
-    // ── 5. Inbound ACK reader, racing the payload's write, then the forwarder
-    // Exactly one `read()` in flight at a time, re-issued only after it actually
-    // completes. Whichever side ends first (peer gone, write failure, hub tx dropped)
-    // wins the select and tears the whole connection down; the loser's in-flight op
-    // (at most one, only at teardown) is cancelled once — not thousands of times a
-    // second the way the old timeout-poll loop cancelled its reads. Started
-    // before the payload is written, so that a replica that closes its side
-    // during its full sync is let go of at once.
-    let ack_reader = async {
-        let mut ack_buf = Vec::with_capacity(128);
-        let mut ack_parse_start = 0usize;
-        let mut read_buf = vec![0u8; 4096];
-        loop {
-            let (res, buf) = stream.read(read_buf).await;
-            read_buf = buf;
-            match res {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    ack_buf.extend_from_slice(&read_buf[..n]);
-                    let mut parse_offset = ack_parse_start;
-                    while let Some((consumed, cmd)) =
-                        crate::resp::parse::parse_resp_command(&ack_buf[parse_offset..])
-                    {
-                        if let Some(offset) = crate::replication::replica_client::ack_offset(&cmd) {
-                            // Out of the writes' order: see `HubTx::send_ack`.
-                            let _ = hub_tx.send_ack(replica_id, offset);
-                        }
-                        parse_offset += consumed;
-                    }
-                    ack_parse_start = parse_offset;
-                    if ack_buf.len() - ack_parse_start
-                        > crate::replication::replica_client::ACK_PENDING_MAX
-                    {
-                        log_warn!(
-                            "Replication: replica {replica_id} sent what is not REPLCONF ACK; disconnecting it"
-                        );
-                        break;
-                    }
-                    if ack_parse_start > 0 && ack_parse_start > ack_buf.len() / 2 {
-                        ack_buf.drain(0..ack_parse_start);
-                        ack_parse_start = 0;
-                    }
-                }
-            }
-        }
-    };
-    let mut ack_reader = std::pin::pin!(ack_reader);
 
     // ── 6. Send the RDB dump, if there is one, then release the forwarder ─
     if let Some(sync) = full_sync {

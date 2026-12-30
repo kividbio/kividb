@@ -145,6 +145,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **32-bit builds** (i386 and other 32-bit targets) compile (#1280). CI builds one.
 
+- **A full sync ends as soon as its replica has left.** A replica that closes its
+  connection while its copy of the dataset is being made is let go of then, and
+  the copy with it, rather than once it is complete.
 - **`CLUSTER FORGET` is not undone by a heartbeat taken in at the same moment.**
   The node's own heartbeat, or another node's gossip about it, could put it back
   in the table just after it was removed, and it stayed there.
