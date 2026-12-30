@@ -889,6 +889,7 @@ fn run_uring(config: Arc<Config>, started_at: Instant) -> Result<(), Box<dyn std
                 "Replication: Loaded dataset is offset {offset} of this node's stream {repl_id} \
                  — replicas stopped cleanly with it can be continued"
             );
+            crate::aof::failpoint("master-resuming");
             repl_state.resume_as_master(repl_id, offset, &hub_tx);
         } else if config.replicaof_addr().is_none()
             && cluster_state.my_master_id().is_none()
@@ -1624,6 +1625,10 @@ async fn async_main_tokio(
     let hub_tx = start_hub(Arc::clone(&repl_state));
     crate::stats::spawn_instantaneous_ops_sampler();
     let latency = crate::latency::new_latency_tracker();
+    // No key or field is swept until the stream is live, further down, whose
+    // replicas are told of it: one that is continued would keep what was
+    // deleted before (`run_uring` holds it off as well).
+    let starting = crate::expiry::Loading::start();
     crate::commands::helpers::spawn_active_expire_task(
         Arc::clone(&store),
         Arc::clone(&index_store),
@@ -1745,6 +1750,7 @@ async fn async_main_tokio(
                 "Replication: Loaded dataset is offset {offset} of this node's stream {repl_id} \
                  — replicas stopped cleanly with it can be continued"
             );
+            crate::aof::failpoint("master-resuming");
             repl_state.resume_as_master(repl_id, offset, &hub_tx);
         } else if config.replicaof_addr().is_none()
             && cluster_state.my_master_id().is_none()
@@ -1754,6 +1760,7 @@ async fn async_main_tokio(
         {
             repl_state.fingerprint_at_start(&store, &hub_tx);
         }
+        drop(starting);
         if !loaded.index_names.is_empty() {
             vector::SNAPSHOT_INDEX_REBUILD.store(true, std::sync::atomic::Ordering::Release);
             if addr.port() != 0 {

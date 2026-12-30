@@ -2165,6 +2165,12 @@ fn logs_as_saved() -> std::io::Result<LogsAtSave> {
 pub(crate) fn install_dump(tmp: &str, generation: u64, alone: bool) -> std::io::Result<()> {
     let logs = if alone { Some(logs_as_saved()?) } else { None };
     write_saved(generation, file_fingerprint(tmp)?, logs)?;
+    // The replication point beside the dump there now is that dump's: gone, on
+    // disk too, before another takes its name.
+    match std::fs::remove_file(crate::replication::RESYNC_PATH) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     sync_dir()?;
     failpoint("dump-installing");
     std::fs::rename(tmp, "dump.kdb")?;
@@ -2671,30 +2677,23 @@ fn split_aof(buf: &[u8]) -> std::io::Result<(Option<&[u8]>, &[u8])> {
 /// Mark the records a later flush renders pointless.
 ///
 /// An AOF that ends in `FLUSHDB` otherwise rebuilds the whole dataset in order
-/// to throw it away — 1.18M vectors and their index, for nothing. Everything
-/// before the last `FLUSHALL`, and everything before the last `FLUSHDB` *for
-/// the database that flush targeted*, is dead by construction.
+/// to throw it away — 1.18M vectors and their index, for nothing. Dead is what
+/// was written before the last `FLUSHALL`, and what was written to a database
+/// before a `FLUSHDB` of it, if nothing between the two can have taken it to
+/// another database ([`leaves_its_database`]): `SWAPDB` and a `FLUSHDB` of the
+/// old dataset is how one replaces a whole database.
 ///
-/// `SELECT` is always kept: it carries the database cursor that decides which
-/// flush applies to which record, and re-applying it is free. The flush records
-/// themselves are kept too — replaying one against an already-empty database is
-/// a no-op, and keeping them avoids reasoning about whether the cut landed
-/// before or after the boundary.
+/// Only writes of keys are ever dead. Kept is what is no key's ([`is_no_keys`]), in
+/// its order with every flush: an index belongs to the server, by its name, and goes
+/// with the flush of the database it covers, so that one made anew after it needs
+/// that flush replayed. And `SELECT`: it carries the database cursor that decides
+/// which flush applies to which record. All of them are free to apply again.
 fn live_after_flushes(commands: &[Vec<Vec<u8>>]) -> Vec<bool> {
-    let is = |cmd: &[Vec<u8>], name: &[u8]| {
-        cmd.first().map(|c| c.eq_ignore_ascii_case(name)) == Some(true)
-    };
-
-    // Pass 1: the database each record lands in, and where the last flush of
-    // each kind sits.
+    // Pass 1: the database each record lands in.
     let mut db_of = Vec::with_capacity(commands.len());
-    let mut last_flushall: Option<usize> = None;
-    let mut last_flushdb: std::collections::HashMap<usize, usize> =
-        std::collections::HashMap::new();
     let mut db = 0usize;
-
-    for (i, cmd) in commands.iter().enumerate() {
-        if is(cmd, b"SELECT")
+    for cmd in commands {
+        if is_command(cmd, b"SELECT")
             && let Some(n) = cmd
                 .get(1)
                 .and_then(|a| std::str::from_utf8(a).ok())
@@ -2703,28 +2702,59 @@ fn live_after_flushes(commands: &[Vec<Vec<u8>>]) -> Vec<bool> {
             db = n;
         }
         db_of.push(db);
-        if is(cmd, b"FLUSHALL") {
-            last_flushall = Some(i);
-        } else if is(cmd, b"FLUSHDB") {
-            last_flushdb.insert(db, i);
-        }
     }
 
-    // Pass 2: a record survives only if it sits at or after every flush that
-    // could have wiped it.
-    commands
+    // Pass 2, from the end: whether a `FLUSHALL` is still to come, and which
+    // databases are flushed before anything can leave one.
+    let mut live = vec![true; commands.len()];
+    let mut all_flushed = false;
+    let mut flushed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (i, cmd) in commands.iter().enumerate().rev() {
+        if leaves_its_database(cmd) {
+            flushed.clear();
+        }
+        let dead = all_flushed || flushed.contains(&db_of[i]);
+        live[i] = !dead || is_no_keys(cmd);
+        if is_command(cmd, b"FLUSHALL") {
+            all_flushed = true;
+        } else if is_command(cmd, b"FLUSHDB") {
+            flushed.insert(db_of[i]);
+        }
+    }
+    live
+}
+
+fn is_command(cmd: &[Vec<u8>], name: &[u8]) -> bool {
+    cmd.first().is_some_and(|c| c.eq_ignore_ascii_case(name))
+}
+
+/// Whether a record can put what is in one database into another: by its name or
+/// its `DB` option, or as a script, which may do either.
+fn leaves_its_database(cmd: &[Vec<u8>]) -> bool {
+    const ANY: [&[u8]; 8] = [
+        b"SWAPDB",
+        b"MOVE",
+        b"EVAL",
+        b"EVALSHA",
+        b"EVAL_RO",
+        b"EVALSHA_RO",
+        b"FCALL",
+        b"FCALL_RO",
+    ];
+    ANY.iter().any(|name| is_command(cmd, name))
+        || (is_command(cmd, b"COPY") && cmd.iter().skip(3).any(|w| w.eq_ignore_ascii_case(b"DB")))
+}
+
+/// Whether a record is about no key: a flush, the database selected, a function
+/// library, or a search index or dictionary.
+fn is_no_keys(cmd: &[Vec<u8>]) -> bool {
+    ["SELECT", "FLUSHALL", "FLUSHDB", "FUNCTION"]
         .iter()
-        .enumerate()
-        .map(|(i, cmd)| {
-            if is(cmd, b"SELECT") {
-                return true;
-            }
-            if last_flushall.is_some_and(|f| i < f) {
-                return false;
-            }
-            last_flushdb.get(&db_of[i]).is_none_or(|&f| i >= f)
-        })
-        .collect()
+        .any(|name| is_command(cmd, name.as_bytes()))
+        || cmd
+            .first()
+            .and_then(|name| name.get(..3))
+            .is_some_and(|start| start.eq_ignore_ascii_case(b"FT."))
 }
 
 /// Split an AOF buffer into commands.
@@ -3041,22 +3071,8 @@ pub fn replay_aof(
     }
     let live = live_after_flushes(&commands);
 
-    // A `FLUSHALL` in the tail discards the image along with everything else
-    // before it, so loading it would be pure cost. `live_after_flushes` has
-    // already dropped the records on the same side of that line.
-    let image = match image {
-        Some(_)
-            if commands.iter().any(|c| {
-                c.first()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(b"FLUSHALL"))
-            }) =>
-        {
-            log_info!("AOF preamble skipped — a FLUSHALL later in the log discards it anyway");
-            None
-        }
-        other => other,
-    };
-
+    // The image is loaded with a `FLUSHALL` in the tail too: that empties the
+    // databases, and leaves the function libraries it holds.
     if let Some(image) = image {
         let loaded = crate::snapshot::load_snapshot_bytes(image)
             .map_err(|e| crate::snapshot::refusal_of_file(e, "the AOF's preamble"))?;
@@ -4245,10 +4261,75 @@ mod flush_skip_tests {
             &["FLUSHALL"],
             &["SET", "c", "1"],
         ]);
-        assert_eq!(
-            live_after_flushes(&c),
-            vec![false, false, false, true, true]
-        );
+        assert_eq!(live_after_flushes(&c), vec![false, true, false, true, true]);
+    }
+
+    /// What left the database before it was flushed is another's.
+    #[test]
+    fn what_left_a_database_before_its_flush_is_kept() {
+        for leaves in [
+            &["SWAPDB", "0", "1"][..],
+            &["move", "a", "1"],
+            &["COPY", "a", "a", "DB", "1"],
+            &["EVAL", "redis.call('swapdb',0,1)", "0"],
+            &["FCALL", "f", "0"],
+        ] {
+            let c = cmds(&[
+                &["SET", "a", "1"],
+                leaves,
+                &["SET", "b", "1"],
+                &["FLUSHDB"],
+                &["SET", "c", "1"],
+            ]);
+            assert_eq!(
+                live_after_flushes(&c),
+                vec![true, true, false, true, true],
+                "{leaves:?}"
+            );
+        }
+        // In the same database: gone with it.
+        let c = cmds(&[&["SET", "a", "1"], &["COPY", "a", "db"], &["FLUSHDB"]]);
+        assert_eq!(live_after_flushes(&c), vec![false, false, true]);
+        // After the flush: nothing before it can leave.
+        let c = cmds(&[&["SET", "a", "1"], &["FLUSHDB"], &["SWAPDB", "0", "1"]]);
+        assert_eq!(live_after_flushes(&c), vec![false, true, true]);
+    }
+
+    /// It empties the databases that the later `FLUSHDB` does not.
+    #[test]
+    fn a_flushall_is_kept_before_a_flushdb() {
+        let c = cmds(&[&["SET", "a", "1"], &["FLUSHALL"], &["FLUSHDB"]]);
+        assert_eq!(live_after_flushes(&c), vec![false, true, true]);
+    }
+
+    /// An index is made again under its name once a flush has taken the one before:
+    /// without that flush the second is refused, and the last takes the first.
+    #[test]
+    fn every_flush_is_kept_between_the_indexes() {
+        let c = cmds(&[
+            &["FT.CREATE", "i", "SCHEMA", "n", "NUMERIC"],
+            &["HSET", "h", "n", "1"],
+            &["FLUSHDB"],
+            &["SELECT", "1"],
+            &["FT.CREATE", "i", "SCHEMA", "n", "NUMERIC"],
+            &["SELECT", "0"],
+            &["FLUSHDB"],
+        ]);
+        let live = live_after_flushes(&c);
+        assert_eq!(live, vec![true, false, true, true, true, true, true]);
+    }
+
+    #[test]
+    fn functions_outlive_a_flush() {
+        for flush in ["FLUSHALL", "FLUSHDB"] {
+            let c = cmds(&[
+                &["FUNCTION", "LOAD", "#!lua name=l"],
+                &["FT.DICTADD", "d", "word"],
+                &["SET", "a", "1"],
+                &[flush],
+            ]);
+            assert_eq!(live_after_flushes(&c), vec![true, true, false, true]);
+        }
     }
 
     #[test]

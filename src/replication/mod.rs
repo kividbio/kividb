@@ -1544,6 +1544,22 @@ pub fn load_dump(
     Ok((loaded, fingerprint))
 }
 
+/// A hash of the whole of the file at `path`. A dump's fingerprint is the same
+/// for two that differ in the middle only, a value of the same length written over;
+/// a point is gone on from only with every byte of its dump there.
+fn whole_hash(path: &str) -> std::io::Result<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(hasher.digest()),
+            n => hasher.update(&buf[..n]),
+        }
+    }
+}
+
 /// Write the dataset to disk — `dump.kdb`, and with the AOF on, the log reset
 /// to an empty delta on top of it — and beside it, on a replica, the position
 /// in its master's stream that the dataset corresponds to.
@@ -1638,8 +1654,11 @@ fn save_dataset_with(
     };
     if let Some((repl_id, offset, db, role)) = saved
         && let Ok((len, hash)) = dump_fingerprint("dump.kdb")
+        && let Ok(whole) = whole_hash("dump.kdb")
     {
-        let text = format!("{RESYNC_MAGIC}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n");
+        // Older releases read the first seven lines.
+        let text =
+            format!("{RESYNC_MAGIC}\n{repl_id}\n{offset}\n{db}\n{len}\n{hash}\n{role}\n{whole}\n");
         let tmp = format!("{RESYNC_PATH}.tmp");
         if std::fs::write(&tmp, text).is_ok() {
             let _ = std::fs::rename(&tmp, RESYNC_PATH);
@@ -1682,9 +1701,22 @@ fn saved_point(path: &str, loaded: DumpFingerprint, master: bool) -> Option<Resy
     if (lines.next() == Some("master")) != master || repl_id.len() != 40 {
         return None;
     }
+    // Not there in a point an older release saved.
+    let whole: Option<u64> = match lines.next() {
+        Some(line) => Some(line.parse().ok()?),
+        None => None,
+    };
     if loaded != (len, hash) {
         log_info!(
             "Replication: {path} was saved for another dump than the one loaded — \
+             not continuing from it"
+        );
+        return None;
+    }
+    let dump = path.strip_suffix(".repl").unwrap_or(path);
+    if whole.is_some_and(|whole| !whole_hash(dump).is_ok_and(|now| now == whole)) {
+        log_info!(
+            "Replication: {path} was saved for a dump that differs from the one there — \
              not continuing from it"
         );
         return None;
@@ -1772,7 +1804,21 @@ mod dump_fingerprint_tests {
         assert!(saved_point(point, older, true).is_none());
         assert!(saved_point(point, (len, hash), false).is_none());
         let saved = saved_point(point, (len, hash), true).unwrap();
-        assert_eq!((saved.repl_id, saved.offset), (repl_id, 4242));
+        assert_eq!((saved.repl_id, saved.offset), (repl_id.clone(), 4242));
+
+        // With the hash of the whole dump: not one byte of it may differ, in the
+        // middle neither, where the fingerprint does not look.
+        let whole = whole_hash(dump).unwrap();
+        std::fs::write(
+            point,
+            format!("{RESYNC_MAGIC}\n{repl_id}\n4242\n0\n{len}\n{hash}\nmaster\n{whole}\n"),
+        )
+        .unwrap();
+        assert!(saved_point(point, (len, hash), true).is_some());
+        let mut other = vec![2u8; 150_000];
+        other[75_000] = 3;
+        std::fs::write(dump, other).unwrap();
+        assert!(saved_point(point, (len, hash), true).is_none());
     }
 }
 
