@@ -30,7 +30,7 @@ const REPLIES: usize = CONNECTIONS * 100;
 /// own, in rounds of all the connections.
 const ROUNDS: usize = 3;
 
-/// A server with one worker, ended when dropped.
+/// A server, with one worker unless told otherwise, ended when dropped.
 struct Server {
     child: std::process::Child,
     port: u16,
@@ -46,12 +46,17 @@ impl Drop for Server {
 
 impl Server {
     fn start(io_model: &str) -> Self {
+        Self::with_workers(io_model, 1)
+    }
+
+    fn with_workers(io_model: &str, workers: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (child, port) = start_verified(|port| {
             Command::new(env!("CARGO_BIN_EXE_kividb"))
                 .current_dir(dir.path())
                 .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
-                .args(["--threads", "1", "--io-model", io_model, "--save", ""])
+                .args(["--threads", &workers.to_string(), "--io-model", io_model])
+                .args(["--save", ""])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -429,4 +434,100 @@ fn a_client_with_a_large_reply_under_way_is_killed_on_tokio() {
 #[test]
 fn a_client_with_a_large_reply_under_way_is_killed_on_io_uring() {
     a_client_with_a_large_reply_under_way_is_killed("uring");
+}
+
+/// Whoever reads the answer to `CLIENT KILL` finds the killed connection
+/// ended, as with Redis: a client looks at its socket before it uses it.
+#[cfg(target_os = "linux")]
+fn a_kill_is_answered_when_the_connection_has_ended(io_model: &str) {
+    const KILLS: usize = 300;
+    let server = Server::with_workers(io_model, 4);
+    let mut killer = BufReader::new(server.connect());
+    let mut open = 0;
+    for turn in 0..KILLS {
+        let mut victim = BufReader::new(server.connect());
+        victim.get_mut().write_all(b"CLIENT ID\r\n").unwrap();
+        let id = line(&mut victim)[1..].to_string();
+        let (kill, answer) = if turn % 2 == 0 {
+            (format!("CLIENT KILL ID {id}\r\n"), ":1")
+        } else {
+            let address = victim.get_ref().local_addr().unwrap();
+            (format!("CLIENT KILL {address}\r\n"), "+OK")
+        };
+        victim.get_ref().set_nonblocking(true).unwrap();
+        killer.get_mut().write_all(kill.as_bytes()).unwrap();
+        assert_eq!(line(&mut killer), answer);
+        match victim.get_mut().read(&mut [0u8; 16]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => open += 1,
+            other => panic!("read from a killed connection: {other:?}"),
+        }
+    }
+    // The kernel may put off handing the end over, on a busy machine.
+    assert!(open <= KILLS / 50, "{open} of {KILLS} still open");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kill_is_answered_when_the_connection_has_ended_on_tokio() {
+    a_kill_is_answered_when_the_connection_has_ended("tokio");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kill_is_answered_when_the_connection_has_ended_on_io_uring() {
+    a_kill_is_answered_when_the_connection_has_ended("uring");
+}
+
+/// A kill of a client that is leaving does nothing to one that connects
+/// meanwhile, and may be given the descriptor the first had.
+fn a_kill_ends_no_other_connection(io_model: &str) {
+    let server = Arc::new(Server::with_workers(io_model, 4));
+    let stop = Arc::new(AtomicBool::new(false));
+    let bystanders: Vec<_> = (0..3)
+        .map(|_| {
+            let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut served = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let mut client = BufReader::new(server.connect());
+                    for _ in 0..3 {
+                        client.get_mut().write_all(b"PING\r\n").unwrap();
+                        assert_eq!(line(&mut client), "+PONG");
+                    }
+                    served += 1;
+                }
+                served
+            })
+        })
+        .collect();
+    let mut killer = BufReader::new(server.connect());
+    for _ in 0..2_000 {
+        let mut leaving = BufReader::new(server.connect());
+        leaving.get_mut().write_all(b"CLIENT ID\r\n").unwrap();
+        let id = line(&mut leaving)[1..].to_string();
+        drop(leaving);
+        killer
+            .get_mut()
+            .write_all(format!("CLIENT KILL ID {id}\r\n").as_bytes())
+            .unwrap();
+        // It may have left already.
+        assert!([":0", ":1"].contains(&line(&mut killer).as_str()));
+    }
+    stop.store(true, Ordering::Relaxed);
+    for bystander in bystanders {
+        assert!(bystander.join().unwrap() > 0);
+    }
+}
+
+#[test]
+fn a_kill_ends_no_other_connection_on_tokio() {
+    a_kill_ends_no_other_connection("tokio");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kill_ends_no_other_connection_on_io_uring() {
+    a_kill_ends_no_other_connection("uring");
 }
