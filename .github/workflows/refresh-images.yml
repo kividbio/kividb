@@ -118,6 +118,12 @@ jobs:
       contents: read
       packages: write
     steps:
+      # With every tag, for newest.sh.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -131,13 +137,13 @@ jobs:
 
       - name: Point the version's tags at the refreshed images
         env:
-          GH_TOKEN: ${{ github.token }}
           SRC: ghcr.io/${{ github.repository }}
         run: |
           set -euo pipefail
           VER="${TAG#v}"
           MAJOR_MINOR="${VER%.*}"
-          LATEST=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name)
+          # newest and newest_of_minor, as when it was released.
+          eval "$(bash scripts/release/newest.sh "$TAG")"
 
           for registry in "${SRC}" "docker.io/kividb/kividb"; do
             for variant in default lua tls full; do
@@ -146,9 +152,8 @@ jobs:
               srcs=("${SRC}:${TAG}-${infix}amd64" "${SRC}:${TAG}-${infix}arm64")
               if [ "$variant" = default ]; then
                 tags=("${registry}:${TAG}")
-                if [ "$TAG" = "$LATEST" ]; then
-                  tags+=("${registry}:${MAJOR_MINOR}" "${registry}:latest")
-                fi
+                if [ "$newest_of_minor" = true ]; then tags+=("${registry}:${MAJOR_MINOR}"); fi
+                if [ "$newest" = true ]; then tags+=("${registry}:latest"); fi
               else
                 tags=("${registry}:${TAG}-${variant}")
               fi

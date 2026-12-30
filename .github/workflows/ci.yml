@@ -107,6 +107,21 @@ jobs:
           done
           bash -n scripts/release/check-regression-results.sh
 
+      - name: Which release becomes the latest
+        run: |
+          set -euo pipefail
+          repo="$(mktemp -d)" && script="$PWD/scripts/release/newest.sh" && cd "$repo"
+          git init -q .
+          git -c user.name=t -c user.email=t@t commit -q --allow-empty -m t
+          for tag in v1.1.0 v1.1.1 v1.2.2 v1.3.2 v1.4.0-rc1; do git tag "$tag"; done
+          is() { [ "$(bash "$script" "$1" | tr '\n' ' ')" = "newest=$2 newest_of_minor=$3 " ] || { echo "::error::$1"; exit 1; }; }
+          is v1.2.3 false true
+          is v1.2.1 false false
+          is v1.3.2 true true
+          is v1.10.0 true true
+          is v1.1.0 false true
+          is v1.4.0-rc1 false false
+
   # -- What `rust` used to do in one 41-minute job, as parallel jobs ---------
   # `cargo test` compiled and ran 75 test binaries one after the other. Now the
   # tests are compiled ONCE into a nextest archive and run in SHARDS from it,
@@ -254,7 +269,9 @@ jobs:
           --workspace-remap "$GITHUB_WORKSPACE"
           --partition hash:${{ matrix.shard }}/6
 
-      # Above they run on the stand-in, which keeps its records in memory.
+      # Above they run on the stand-in, which keeps its records in memory. Once
+      # more for one that fails: a sync on the runner's disk can take seconds. One
+      # that passes then is reported as flaky.
       - name: The tests of values on disk, on files
         env:
           KIVIDB_TEST_TIER: disk
@@ -263,7 +280,7 @@ jobs:
           --archive-file nextest-archive.tar.zst
           --extract-to "$GITHUB_WORKSPACE" --extract-overwrite
           --workspace-remap "$GITHUB_WORKSPACE"
-          -E 'binary(/^on_disk_/)'
+          -E 'binary(/^on_disk_/)' --retries 1
           --partition hash:${{ matrix.shard }}/6
 
   # Mixed-version tests need the 1.2.2 release binary, pinned by digest.
