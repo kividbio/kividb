@@ -1623,6 +1623,8 @@ where
     let socket_fd = stream.socket_fd();
     let (mut reader, writer) = split(stream);
     let writer = Arc::new(Mutex::new(writer));
+    let listed_socket = socket_fd
+        .map(|fd| crate::client_registry::ListedSocket::new(&client_registry, client_id, fd));
 
     // Push notifications (CLIENT TRACKING invalidations, etc.) need a dedicated
     // forwarder task so they are delivered immediately — not held until the next
@@ -4808,6 +4810,8 @@ where
             None => {}
             Some(ConnectionHandoff::Replica { legacy_sync, psync }) => {
                 push_forwarder.abort();
+                // The replica's link owns the socket from here, and closes it.
+                drop(listed_socket);
 
                 let (resp_tx, resp_rx) = mpsc::channel::<Vec<u8>>(16384);
                 let write_task = spawn_mux_to_socket(Arc::clone(&writer), resp_rx);

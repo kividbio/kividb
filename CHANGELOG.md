@@ -200,6 +200,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `dm:fr`, `dm:pt` and `dm:es` only. One name for two distances of
   `$YIELD_DISTANCE_AS` is refused, and `FT.SEARCH` writes a distance with 12
   significant digits, as `FT.AGGREGATE` does. Part of #1139.
+- **`CLIENT KILL` answers once the killed connections have ended.** Whoever reads the
+  answer finds them closed at once, as with Redis: clients that look at their socket
+  before they use it, as phpredis does, connect again or report it there.
 - **ACL: `ACL DRYRUN` answers the number of arguments first.**
 - **Replies of other commands, as in Redis.** `BF.RESERVE` over a key of
   another probabilistic type answers `WRONGTYPE`, and `SLOWLOG GET` refuses a

@@ -1860,6 +1860,13 @@ pub async fn handle_client(
     // the descriptor it watches is still open when it is taken out of the
     // reactor.
     let peer_watch = PeerWatch::new(std::os::fd::AsRawFd::as_raw_fd(&*stream));
+    // After `stream` too: `CLIENT KILL` shuts this descriptor while listed. A
+    // connection that has moved here has another than it had.
+    let listed_socket = crate::client_registry::ListedSocket::new(
+        &client_registry,
+        client_id,
+        std::os::fd::AsRawFd::as_raw_fd(&*stream),
+    );
     // Both this task's queue and the next one's receiver are lent to them, to
     // be taken back should the connection move to another worker. Neither
     // holds anything of theirs but while it runs: a push taken out of the
@@ -5223,6 +5230,7 @@ pub async fn handle_client(
                 client_registry.update(client_id, |info| info.flags = "S".to_string());
                 // Out of the reactor while the descriptor is surely open.
                 drop(peer_watch);
+                drop(listed_socket);
                 handle_replica_connection_uring(
                     stream,
                     Arc::clone(&store),
