@@ -143,6 +143,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`CLIENT TRACKING ... REDIRECT` takes the client's own id**, as in Redis: a RESP2
+  connection tracks, redirects to itself and subscribes to `__redis__:invalidate`,
+  as the client-side cache of cashews does.
 - **32-bit builds** (i386 and other 32-bit targets) compile (#1280). CI builds one.
 
 - **A replica waits for a full sync that takes long to make.** The master sends it

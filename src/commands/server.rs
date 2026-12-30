@@ -7025,18 +7025,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                             )
                         })
                         .unwrap_or_default();
-                    if let Some(redirect) = redirect {
-                        if redirect == ctx.client_id {
-                            return Some(resp_error(
-                                "ERR A client can't redirect its own tracking invalidation \
-                                 messages to itself",
-                            ));
-                        }
-                        if ctx.client_registry.get(redirect).is_none() {
-                            return Some(resp_error(
-                                "ERR The client ID you want redirect to does not exist",
-                            ));
-                        }
+                    // It may be the client's own: over RESP2 it then takes them on the
+                    // invalidation channel, once it has subscribed to it.
+                    if let Some(redirect) = redirect
+                        && ctx.client_registry.get(redirect).is_none()
+                    {
+                        return Some(resp_error(
+                            "ERR The client ID you want redirect to does not exist",
+                        ));
                     }
                     if !bcast && !prefixes.is_empty() {
                         return Some(resp_error(

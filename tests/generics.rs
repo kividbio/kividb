@@ -2599,6 +2599,38 @@ fn test_invalidation_frame_bytes_resp2() {
     );
 }
 
+/// One RESP2 connection for both, as cashews has it: it tracks, redirects to
+/// itself, and subscribes.
+#[test]
+fn test_resp2_tracking_redirected_to_itself() {
+    let port = free_port();
+    start_server(port);
+    let mut c1 = Conn::connect(port);
+    let mut c2 = Conn::connect(port);
+    let id = c1.cmds(&["CLIENT", "ID"]).as_int();
+    let tracking = c1.cmds(&[
+        "CLIENT",
+        "TRACKING",
+        "ON",
+        "REDIRECT",
+        &id.to_string(),
+        "BCAST",
+        "PREFIX",
+        "own:",
+    ]);
+    assert!(tracking.is_ok(), "{tracking:?}");
+    assert_eq!(c1.cmds(&["CLIENT", "GETREDIR"]).as_int(), id);
+    c1.cmds(&["SUBSCRIBE", "__redis__:invalidate"]);
+
+    c2.cmds(&["SET", "other", "v"]);
+    c2.cmds(&["SET", "own:a", "v"]);
+    let msg = try_read_with_timeout(&mut c1, Duration::from_secs(2)).expect("no invalidation");
+    assert_eq!(
+        msg,
+        b"*3\r\n$7\r\nmessage\r\n$20\r\n__redis__:invalidate\r\n*1\r\n$5\r\nown:a\r\n".to_vec()
+    );
+}
+
 // A RESP2 connection that tracks without REDIRECT is sent nothing at all.
 #[test]
 fn test_resp2_tracking_without_redirect_is_sent_nothing() {
