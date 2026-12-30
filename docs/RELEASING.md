@@ -210,6 +210,13 @@ A tag with a `-` is built and its images are pushed and tested. It gets no
 GitHub Release, no packages in the apt and dnf repositories, no tap update,
 no `-src` tag and no crate.
 
+**A patch of an older minor** (say 1.3.9 after 1.4.0) is published in the same way, and
+takes `latest` from nobody: GitHub's latest release, `latest` on Docker and the
+Homebrew formulas stay with the highest version. `scripts/release/newest.sh vX.Y.Z`
+says which of them a tag would move. GitHub itself would call the release published
+last the latest one. The workflow that runs is the one at the tag, so a branch from
+before this needs the workflow of the newest release first.
+
 ## After publishing: what follows the same day
 
 1. Check what was published: the files and checksums on the release page, the
