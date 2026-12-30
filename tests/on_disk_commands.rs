@@ -764,7 +764,8 @@ fn every_command_answers_as_it_does_with_its_keys_in_memory() {
                         (what.to_string(), number(at), number(idle))
                     };
                     let ((what, at, idle), (what_b, at_b, idle_b)) = (parts(a), parts(b));
-                    what == what_b && (at - at_b).abs() <= 1 && (idle - idle_b).abs() <= 1
+                    // Seconds, and a disk may take a few over what was asked between.
+                    what == what_b && (at - at_b).abs() <= 10 && (idle - idle_b).abs() <= 10
                 }
                 (a, b) => a == b,
             };

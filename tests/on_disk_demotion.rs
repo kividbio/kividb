@@ -1205,9 +1205,11 @@ fn collections_go_while_databases_change_places() {
                             if number(&mut conn, &format!("RPUSHX l{who} {member}")) > 0 {
                                 answered.push(member);
                             }
-                            // A list that is written all the time does not go.
+                            // A list that is written all the time does not go: it
+                            // is left alone for as long as a sync may take.
                             if n % 20 == 0 {
-                                std::thread::sleep(Duration::from_millis(30));
+                                let ms = if on_files() { 300 } else { 30 };
+                                std::thread::sleep(Duration::from_millis(ms));
                             }
                         }
                         answered

@@ -47,6 +47,11 @@ jobs:
   # seconds instead of after a full multi-arch publish.
   verify-version:
     runs-on: ubuntu-latest
+    outputs:
+      # Whether this is the highest release there is, and the highest of its minor:
+      # a patch of an older minor takes `latest` from nobody.
+      newest: ${{ steps.newest.outputs.newest }}
+      newest_of_minor: ${{ steps.newest.outputs.newest_of_minor }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,6 +88,22 @@ jobs:
           else
             echo "::notice::${RELEASE_TAG} predates the regression gate"
           fi
+
+      # From this workflow's own commit: an older tag released again by hand is
+      # from before the script.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: this-workflow
+          persist-credentials: false
+
+      # GitHub calls the release published last the latest one, unless told
+      # otherwise, whatever its version.
+      - name: Is this the newest release
+        id: newest
+        run: |
+          set -euo pipefail
+          bash this-workflow/scripts/release/newest.sh "${RELEASE_TAG}" | tee -a "$GITHUB_OUTPUT"
 
   # ── Linux x86_64 ─────────────────────────────────────────────────────────
   # Built INSIDE an amazonlinux:2023 container, not natively on the runner:
@@ -501,7 +522,7 @@ jobs:
     # required reviewer, and only master and v* tags may use it.
     environment: release
     # Waits for ALL matrix instances of both docker-amd64 and docker-arm64.
-    needs: [docker-amd64, docker-arm64]
+    needs: [verify-version, docker-amd64, docker-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -539,6 +560,8 @@ jobs:
         env:
           TAG: ${{ env.RELEASE_TAG }}
           SRC: ghcr.io/${{ github.repository }}
+          NEWEST: ${{ needs.verify-version.outputs.newest }}
+          NEWEST_OF_MINOR: ${{ needs.verify-version.outputs.newest_of_minor }}
         run: |
           set -euo pipefail
 
@@ -565,9 +588,12 @@ jobs:
                 # Exact version tag (e.g. v1.2.3)
                 docker buildx imagetools create -t "${registry}:${TAG}" "${AMD64}" "${ARM64}"
 
-                # Floating tags — stable releases only
-                if [ "${IS_STABLE}" = "true" ]; then
+                # Floating tags — stable releases only, and never back to an
+                # older one
+                if [ "${IS_STABLE}" = "true" ] && [ "${NEWEST_OF_MINOR}" = "true" ]; then
                   docker buildx imagetools create -t "${registry}:${MAJOR_MINOR}" "${AMD64}" "${ARM64}"
+                fi
+                if [ "${IS_STABLE}" = "true" ] && [ "${NEWEST}" = "true" ]; then
                   docker buildx imagetools create -t "${registry}:latest"          "${AMD64}" "${ARM64}"
                 fi
               else
@@ -630,8 +656,11 @@ jobs:
     # Its secrets live in the `release` environment: a run waits for a
     # required reviewer, and only master and v* tags may use it.
     environment: release
-    needs: [publish]
-    if: ${{ !contains(github.event.inputs.tag || github.ref_name, '-') }}
+    needs: [verify-version, publish]
+    # The newest release only: the tap has one version.
+    if: >-
+      ${{ !contains(github.event.inputs.tag || github.ref_name, '-')
+          && needs.verify-version.outputs.newest == 'true' }}
     runs-on: ubuntu-latest
     steps:
       # formula.sh, from this workflow's own commit: the tag's for a tag
@@ -788,7 +817,7 @@ jobs:
           echo "Pushed ${REPO}:${RELEASE_TAG}: oras pull ${REPO}:${RELEASE_TAG}"
 
   publish:
-    needs: [linux-amd64, linux-arm64, darwin, docker-manifest, package-test]
+    needs: [verify-version, linux-amd64, linux-arm64, darwin, docker-manifest, package-test]
     if: >-
       ${{ !cancelled()
           && !contains(github.event.inputs.tag || github.ref_name, '-')
@@ -924,6 +953,7 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           draft: false
           prerelease: false
+          make_latest: ${{ needs.verify-version.outputs.newest }}
           generate_release_notes: false
           body_path: release-body.md
           # No discussion_category_name: GitHub refuses to open a discussion in
