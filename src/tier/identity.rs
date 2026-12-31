@@ -178,13 +178,18 @@ impl TierDir {
     /// Takes a segment's name away, or the one it had while it was made. Its
     /// bytes go once nothing has it open and no other link is left. A power cut
     /// may bring the name back.
+    ///
+    /// A panic is an error too, so that the file goes on counting.
     pub fn unlink_segment(&self, number: u64) -> io::Result<()> {
         assert_unlocked();
         let (name, temp) = segment_names(number);
-        step("segment unlink", || {
-            self.unlink(&temp)?;
-            self.unlink(&name)
-        })
+        catch_unwind(AssertUnwindSafe(|| {
+            step("segment unlink", || {
+                self.unlink(&temp)?;
+                self.unlink(&name)
+            })
+        }))
+        .unwrap_or_else(|_| Err(io::Error::other("a panic while a segment was unlinked")))
     }
 
     /// A name that is gone already is no error.

@@ -10,6 +10,7 @@ use super::format::{
 };
 use super::identity::{NotMade, TierDir};
 use super::reads::{ReadLimits, Reads};
+use super::room::{Charge, Room};
 use super::segment::{Batch, Segment, Segments, Synced};
 use super::sync::mpsc::{Receiver, Sender, channel};
 use super::sync::{
@@ -35,8 +36,8 @@ pub struct Options {
     pub batch_len: u32,
     /// Batches start and end at multiples of this, a power of two.
     pub align: u32,
-    /// What the segments' files may take together. Each counts in full as
-    /// soon as it is made.
+    /// What the segments' files may take together. Each counts at the most it
+    /// may grow to, from before it is made.
     pub most_disk_bytes: u64,
     pub reads: ReadLimits,
 }
@@ -320,7 +321,7 @@ struct Records<const GROUP: usize = 256, const GROUPS: usize = 256, const CHUNKS
     segment_len: u32,
     batch_len: u32,
     max_payload: u32,
-    most_files: u64,
+    room: Arc<Room>,
     may_grow: MayGrow,
     make: MakeSegment,
     unlink: UnlinkSegment,
@@ -400,6 +401,9 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
         let max_payload = header
             .max_payload(options.segment_len)
             .ok_or(io::ErrorKind::InvalidInput)?;
+        // Never more files than have an index, or one would be made for none.
+        let most_files = u64::from(Place::MAX_SEGMENT) + 1;
+        let most_bytes = most_files * u64::from(options.segment_len);
         let (sender, events) = channel();
         let records = Records {
             table: ExtentTable::new(),
@@ -411,9 +415,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             segment_len: options.segment_len,
             batch_len: options.batch_len,
             max_payload,
-            // Never more than have an index, or a file would be made for none.
-            most_files: (options.most_disk_bytes / u64::from(options.segment_len))
-                .min(u64::from(Place::MAX_SEGMENT) + 1),
+            room: Arc::new(Room::new(options.most_disk_bytes.min(most_bytes))),
             may_grow,
             make,
             unlink,
@@ -482,12 +484,12 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
                 self.use_segment(Some(segment));
                 continue;
             }
-            if !self.may_add_a_file() {
+            let Some(charge) = self.take_room_or_remove() else {
                 return Err(io::ErrorKind::StorageFull.into());
-            }
+            };
             // The segment in use stays so until there is another: it may have
             // room for shorter records.
-            match self.make_segment() {
+            match self.make_segment(charge) {
                 Ok(segment) => {
                     *next = Next::Wanted;
                     self.use_segment(Some(segment));
@@ -514,7 +516,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
     fn make_ahead(&self) -> Option<Duration> {
         const SHORTEST: Duration = Duration::from_millis(100);
         const LONGEST: Duration = Duration::from_secs(60);
-        let delay = {
+        let (charge, delay) = {
             let mut next = self.making.lock();
             let delay = match *next {
                 Next::Wanted => SHORTEST,
@@ -527,19 +529,19 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
                 }
                 _ => return None,
             };
-            let stopped = self.stopped.load(Relaxed);
-            if stopped || self.segments.has_leftovers() || !self.has_room() {
+            if self.stopped.load(Relaxed) || self.segments.has_leftovers() {
                 return None;
             }
+            let charge = self.take_room()?;
             *next = Next::UnderWay;
-            delay
+            (charge, delay)
         };
         let mut under_way = UnderWay {
             making: &self.making,
             made: &self.made,
             then: Next::None,
         };
-        match self.make_segment() {
+        match self.make_segment(charge) {
             Ok(segment) => {
                 under_way.then = Next::Made(segment);
                 None
@@ -553,15 +555,19 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
         }
     }
 
-    fn make_segment(&self) -> io::Result<Arc<Segment>> {
-        let (header, file) = (self.make)().map_err(|not_made| {
-            if let Some(header) = not_made.leftover {
-                self.segments.add_leftover(header);
-                self.wake_remover();
+    /// The room goes to the segment, or to the file that is left of it. With
+    /// neither it is given back.
+    fn make_segment(&self, charge: Charge) -> io::Result<Arc<Segment>> {
+        match (self.make)() {
+            Ok((header, file)) => self.segments.add(header, file, charge),
+            Err(NotMade { cause, leftover }) => {
+                if let Some(header) = leftover {
+                    self.segments.add_leftover(header, charge);
+                    self.wake_remover();
+                }
+                Err(cause)
             }
-            not_made.cause
-        })?;
-        self.segments.add(header, file, self.segment_len)
+        }
     }
 
     /// Whether there is a batch with room, opened now if the segment has it.
@@ -618,17 +624,17 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
         }
     }
 
-    /// Whether `most_files` leaves room for another.
-    fn has_room(&self) -> bool {
-        (self.segments.files() as u64) < self.most_files
+    /// The room of another segment's file, if there is any.
+    fn take_room(&self) -> Option<Charge> {
+        Charge::take(&self.room, self.segment_len)
     }
 
-    /// The same, after what is empty went.
-    fn may_add_a_file(&self) -> bool {
-        self.has_room() || {
+    /// The same, after what is empty went if need be.
+    fn take_room_or_remove(&self) -> Option<Charge> {
+        self.take_room().or_else(|| {
             self.remove_unused();
-            self.has_room()
-        }
+            self.take_room()
+        })
     }
 
     /// Removes what is empty, also the segment in use.
@@ -1044,6 +1050,7 @@ mod tests {
             self.records.use_segment(None);
             assert!(self.records.remove_empty());
             assert!(self.numbers().is_empty());
+            assert_eq!(self.records.room.taken(), 0);
             self.records.table.shrink();
             let part = Few::new(
                 SMALL,
@@ -1059,6 +1066,15 @@ mod tests {
             };
             assert_eq!(self.records.stats(), expected);
         }
+    }
+
+    /// How many files there are, none of them being made, after checking that
+    /// each has its room and that nothing else has any.
+    fn files_with_room(records: &Few) -> usize {
+        let files = records.segments.files();
+        let taken = files as u64 * u64::from(records.segment_len);
+        assert_eq!(records.room.taken(), taken);
+        files
     }
 
     /// Has the next try be `left` from now. Gives when it was to be.
@@ -1286,7 +1302,7 @@ mod tests {
             most_disk_bytes: u64::MAX,
             ..options(128, 64)
         });
-        assert_eq!(most.records.most_files, 0x7fff_ffff);
+        assert_eq!(most.records.room.most(), 0x7fff_ffff * 128);
     }
 
     /// The layout, up to where one batch and one segment end and the next
@@ -1384,6 +1400,33 @@ mod tests {
         assert_eq!(*fake.records.read_now(pinned).unwrap(), payload(5, 800));
         fake.append(7, 800).unwrap();
         assert_eq!(fake.numbers(), [4, 5]);
+    }
+
+    /// Segments of one size: as many as the bound has room for whole ones, also
+    /// where their last bytes are of no use.
+    #[test]
+    fn the_bound_is_a_number_of_whole_segments() {
+        for (segment_len, whole) in [(1024, 0), (1024, 1), (1000, 2), (1024, 5)] {
+            let len = u64::from(segment_len);
+            for most in [whole * len, whole * len + 1, whole * len + len - 1] {
+                for ahead in [false, true] {
+                    let fake = Fake::new(Options {
+                        segment_len,
+                        most_disk_bytes: most,
+                        ..SMALL
+                    });
+                    let mut appended = 0;
+                    while fake.append(appended, 700).is_ok() {
+                        appended += 1;
+                        if ahead {
+                            fake.records.make_ahead();
+                        }
+                    }
+                    assert_eq!(appended, whole, "{segment_len}, {most}, {ahead}");
+                    assert_eq!(files_with_room(&fake.records) as u64, whole);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1579,6 +1622,7 @@ mod tests {
         for step in steps {
             failing(step, || tier.append(1, 10));
             assert!(tier.files().is_empty(), "{step}");
+            assert_eq!(tier.store.records.room.taken(), 0, "{step}");
             assert_eq!(tier.store.stats().records, 0, "{step}");
         }
         let id = tier.append(1, 700).unwrap();
@@ -2080,14 +2124,14 @@ mod tests {
         let append = || records.append(&record(1, b"value"));
         for files in 1..=2 {
             assert_eq!(append().unwrap_err().to_string(), "not made");
-            assert_eq!(records.segments.files(), files);
+            assert_eq!(files_with_room(&records), files);
             assert_eq!(records.stats().disk_bytes, 64 * files as u64);
         }
         assert_eq!(kind(append()), StorageFull);
         assert!(!records.remove_empty());
         kept.store(false, Relaxed);
         append().unwrap();
-        assert_eq!(records.segments.files(), 1);
+        assert_eq!(files_with_room(&records), 1);
         assert_eq!(records.stats().disk_bytes, 64);
 
         // The thread that removes files tries until it is gone.
@@ -2124,7 +2168,7 @@ mod tests {
     fn a_segment_made_ahead_of_time_is_used_at_the_bound() {
         let mut fake = Fake::new(at_most(2));
         let asked = fake.check_making(|_| Ok(()));
-        let state = |fake: &Fake| (asked.load(Relaxed), fake.records.segments.files());
+        let state = |fake: &Fake| (asked.load(Relaxed), files_with_room(&fake.records));
         let a = fake.append(1, 700).unwrap();
         fake.records.make_ahead();
         assert_eq!(state(&fake), (2, 2), "at the bound");
@@ -2206,8 +2250,8 @@ mod tests {
                     failed += with.records.make_ahead().is_some() as u32;
                     fails.store(0, Relaxed);
                 }
-                assert!(with.records.segments.files() as u64 <= with.records.most_files);
-                assert_eq!(with.records.segments.files(), with.numbers().len());
+                assert!(with.file_bytes() <= options.most_disk_bytes);
+                assert_eq!(files_with_room(&with.records), with.numbers().len());
                 assert_eq!(with.records.stats().disk_bytes, with.file_bytes());
             }
         }
@@ -2290,14 +2334,20 @@ mod tests {
             assert!(!fake.records.remove_empty());
             assert_eq!(fake.records.make_ahead(), None, "nothing to wait for");
         }
-        assert_eq!((asked.load(Relaxed), fake.records.segments.files()), (2, 2));
+        assert_eq!(
+            (asked.load(Relaxed), files_with_room(&fake.records)),
+            (2, 2)
+        );
         kept.store(false, Relaxed);
         assert!(fake.records.remove_empty());
         assert!(fake.records.make_ahead().is_some());
         assert!(fake.records.remove_empty());
         set_delay(&fake.records, Duration::ZERO);
         fake.records.make_ahead();
-        assert_eq!((asked.load(Relaxed), fake.records.segments.files()), (4, 2));
+        assert_eq!(
+            (asked.load(Relaxed), files_with_room(&fake.records)),
+            (4, 2)
+        );
     }
 
     /// The only refusal there would not be with nothing made ahead of time.
@@ -2334,7 +2384,7 @@ mod tests {
                 kept.store(false, Relaxed);
             }
             fake.append(2, 700).unwrap();
-            assert_eq!(fake.records.segments.files(), 2);
+            assert_eq!(files_with_room(&fake.records), 2);
         }
     }
 
@@ -2418,6 +2468,126 @@ mod tests {
             then()
         });
         (asked, gate, told)
+    }
+
+    /// Who waits for it at the bound gets the room of one that is not made, and
+    /// of one that is left only once its file is gone.
+    #[test]
+    fn a_segment_under_way_has_its_room_from_the_start() {
+        type Then = fn() -> Result<(), NotMade>;
+        let left: Then = || {
+            let header = SegmentHeader {
+                region: 64,
+                align: 64,
+                number: 1 << 32,
+                tier_id: [7; 16],
+            };
+            Err(NotMade {
+                cause: io::Error::other("not made"),
+                leftover: Some(header),
+            })
+        };
+        let ends: [(Then, bool); 4] = [
+            (|| Ok(()), true),
+            (|| Err(io::Error::other("not made").into()), true),
+            (|| panic!("for the test"), true),
+            (left, false),
+        ];
+        for (n, (then, fits)) in ends.into_iter().enumerate() {
+            let mut fake = Fake::new(at_most(2));
+            let kept = std::sync::Arc::new(AtomicBool::new(true));
+            let keep = kept.clone();
+            fake.records.unlink = Box::new(move |_| match keep.load(Relaxed) {
+                true => Err(io::Error::other("not removed")),
+                false => Ok(()),
+            });
+            let (_, gate, under_way) = held_ahead(&mut fake, then);
+            fake.append(1, 700).unwrap();
+            let records = &fake.records;
+            let second = std::thread::scope(|scope| {
+                let held = gate.lock();
+                let maker = scope.spawn(|| records.make_ahead());
+                under_way.recv_timeout(Duration::from_secs(20)).unwrap();
+                assert_eq!(records.segments.files(), 1);
+                assert_eq!(records.room.taken(), 2 * 1024);
+                assert!(records.take_room().is_none());
+                let waiting = scope.spawn(|| records.append(&record(2, &payload(2, 700))));
+                drop(held);
+                assert_eq!(maker.join().is_err(), n == 2);
+                waiting.join().unwrap()
+            });
+            assert_eq!(second.is_ok(), fits, "{n}");
+            assert_eq!(files_with_room(records), 2, "{n}");
+            kept.store(false, Relaxed);
+            assert_eq!(fake.append(3, 700).is_ok(), !fits, "{n}");
+            assert_eq!(files_with_room(records), 2, "{n}");
+        }
+    }
+
+    /// Some make segments without [`Records::making`], as only the room keeps
+    /// them apart from the appends.
+    #[test]
+    fn whoever_makes_files_at_once_stays_within_the_bound() {
+        const SEGMENTS: u64 = 4;
+        let mut fake = Fake::new(at_most(SEGMENTS));
+        // Counted by who makes and unlinks them, and not by the store.
+        let files = std::sync::Arc::new(AtomicU64::new(0));
+        let (made, gone) = (files.clone(), files.clone());
+        fake.check_making(move |asked| {
+            if asked % 7 == 3 {
+                return Err(io::Error::other("not made").into());
+            }
+            assert!(made.fetch_add(1, Relaxed) < SEGMENTS);
+            Ok(())
+        });
+        let unlink = std::mem::replace(&mut fake.records.unlink, Box::new(|_| Ok(())));
+        let tries = AtomicU64::new(0);
+        fake.records.unlink = Box::new(move |number| {
+            if tries.fetch_add(1, Relaxed) % 5 == 2 {
+                return Err(io::Error::other("not removed"));
+            }
+            gone.fetch_sub(1, Relaxed);
+            unlink(number)
+        });
+        let records = &fake.records;
+        let (full, done) = (AtomicU64::new(0), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let _done = Done(&done);
+            scope.spawn(|| {
+                while !done.load(Relaxed) {
+                    records.make_ahead();
+                    set_delay(records, Duration::ZERO);
+                    records.remove_empty();
+                }
+            });
+            let makers = [(); 3].map(|()| {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        match records.take_room().map(|room| records.make_segment(room)) {
+                            Some(Ok(segment)) => segment.seal(),
+                            Some(Err(e)) => assert_eq!(e.to_string(), "not made"),
+                            None => drop(full.fetch_add(1, Relaxed)),
+                        }
+                    }
+                })
+            });
+            let appends = [0, 1000].map(|first| {
+                scope.spawn(move || {
+                    for key in first..first + 500 {
+                        if let Ok(id) = records.append(&record(key, &payload(key, 700))) {
+                            records.release(id, 700);
+                        }
+                    }
+                })
+            });
+            let ended = makers
+                .into_iter()
+                .chain(appends)
+                .map(|thread| thread.join());
+            assert!(ended.collect::<Vec<_>>().iter().all(Result::is_ok));
+        });
+        assert!(full.into_inner() > 0, "the bound was reached");
+        assert_eq!(files_with_room(records) as u64, files.load(Relaxed));
     }
 
     /// One that has room goes on.
@@ -2533,7 +2703,7 @@ mod tests {
             fake.records.release(id, 700);
         }
         assert_eq!(asked.load(Relaxed), 10);
-        assert!(records.segments.files() <= 3);
+        assert!(files_with_room(records) <= 3);
     }
 
     /// Also where the file that is left takes the last room.
@@ -2557,7 +2727,8 @@ mod tests {
             assert!(matches!(*tier.next(), Next::Failed { .. }), "{n}");
             let left: &[&str] = if n >= 6 { &["seg-1.dat"] } else { &[] };
             assert_eq!(tier.files(), [&["seg-0.dat"], left].concat(), "{n}");
-            assert_eq!(tier.store.records.segments.files(), 1 + left.len(), "{n}");
+            let files = tier.store.records.room.taken() / 1024;
+            assert_eq!(files, 1 + left.len() as u64, "{n}");
             let b = tier.append(2, 700).unwrap();
             for (id, key) in [(a, 1), (b, 2)] {
                 assert_eq!(tier.read(id, key, 700).unwrap(), payload(key, 700));
@@ -2615,6 +2786,7 @@ mod tests {
             remover.join().unwrap();
         });
         assert_eq!(asked.load(Relaxed), 2);
+        assert_eq!(files_with_room(records), 2);
         *records.making.lock() = Next::Wanted;
         assert_eq!(records.make_ahead(), None);
         assert_eq!(asked.load(Relaxed), 2, "none once it stops");
@@ -2717,7 +2889,7 @@ mod tests {
                     fake.file_bytes(),
                     "seed {seed}, key {key}"
                 );
-                assert_eq!(fake.records.segments.files(), fake.numbers().len());
+                assert_eq!(files_with_room(&fake.records), fake.numbers().len());
             }
             pins.clear();
             for (id, _, key, len) in kept {
@@ -3256,6 +3428,14 @@ pub(super) mod loom_tests {
         assert_eq!(*records.read_now(pinned).unwrap(), [key; LEN as usize]);
     }
 
+    /// How many files there are, each with its room, once no thread runs.
+    fn files(records: &Few) -> u64 {
+        let files = records.segments.files() as u64;
+        let taken = files * u64::from(records.segment_len);
+        assert_eq!(records.room.taken(), taken);
+        files
+    }
+
     /// The thread that removes is at rest, or on its way there or back. Were a
     /// wake lost, the chunk would stay and this would never end.
     #[test]
@@ -3325,7 +3505,7 @@ pub(super) mod loom_tests {
             remover.join().unwrap();
             check(&records, pin(&records, next, 2), 2);
             assert!(records.remove_empty());
-            assert_eq!(records.segments.files(), 1);
+            assert_eq!(files(&records), 1);
         });
     }
 
@@ -3347,7 +3527,7 @@ pub(super) mod loom_tests {
             let kept = writer.join().unwrap();
             remover.join().unwrap();
             assert!(records.remove_empty());
-            assert_eq!(records.segments.files(), 1);
+            assert_eq!(files(&records), 1);
             check(&records, pin(&records, kept, 2), 2);
             assert_eq!(records.stats().records, 1);
         });
@@ -3369,7 +3549,7 @@ pub(super) mod loom_tests {
                 both => panic!("{both:?}"),
             };
             assert_eq!(error.kind(), io::ErrorKind::StorageFull);
-            assert_eq!(records.segments.files(), 2);
+            assert_eq!(files(&records), 2);
             check(&records, pin(&records, id, key), key);
             assert_eq!(records.stats().records, 2);
             records.release(ExtentId(1), LEN);
@@ -3388,7 +3568,7 @@ pub(super) mod loom_tests {
             };
             let second = append(&records, 2).unwrap();
             maker.join().unwrap();
-            assert_eq!(records.segments.files(), 2);
+            assert_eq!(files(&records), 2);
             check(&records, pin(&records, first, 1), 1);
             check(&records, pin(&records, second, 2), 2);
             let full = append(&records, 3).unwrap_err();
@@ -3401,7 +3581,7 @@ pub(super) mod loom_tests {
         explore(Some(3), 1, |records, _events| {
             append(&records, 1).unwrap();
             records.make_ahead();
-            assert_eq!(records.segments.files(), 2);
+            assert_eq!(files(&records), 2);
             let other = {
                 let records = records.clone();
                 thread::spawn(move || append(&records, 2))
@@ -3412,7 +3592,7 @@ pub(super) mod loom_tests {
                 (Err(_), Ok(id)) => (id, 2),
                 both => panic!("{both:?}"),
             };
-            assert_eq!(records.segments.files(), 2);
+            assert_eq!(files(&records), 2);
             check(&records, pin(&records, id, key), key);
         });
     }
@@ -3433,10 +3613,29 @@ pub(super) mod loom_tests {
             let second = append(&records, 2).unwrap();
             records.release(first, LEN);
             thread.join().unwrap();
-            assert!(records.segments.files() <= 2);
+            assert!(files(&records) <= 2);
             check(&records, pin(&records, second, 2), 2);
             records.remove_empty();
             append(&records, 3).unwrap();
+        });
+    }
+
+    /// Only the room keeps them apart: the other does not take `making`.
+    #[test]
+    fn who_else_makes_a_segment_does_not_share_the_last_room() {
+        explore(Some(3), 1, |records, _events| {
+            append(&records, 1).unwrap();
+            let other = {
+                let records = records.clone();
+                thread::spawn(move || {
+                    let charge = records.take_room()?;
+                    Some(records.make_segment(charge).unwrap())
+                })
+            };
+            let mine = append(&records, 2);
+            let other = other.join().unwrap();
+            assert!(mine.is_ok() != other.is_some());
+            assert_eq!(files(&records), 2);
         });
     }
 
@@ -3456,7 +3655,7 @@ pub(super) mod loom_tests {
             let mine = append(&records, 3).is_ok();
             assert!(mine != other.join().unwrap());
             maker.join().unwrap();
-            assert_eq!(records.segments.files(), 2);
+            assert_eq!(files(&records), 2);
         });
     }
 
@@ -3473,7 +3672,7 @@ pub(super) mod loom_tests {
             assert!(maker.join().unwrap() == second.is_ok());
             let id = second.or_else(|_| append(&records, 2)).unwrap();
             check(&records, pin(&records, id, 2), 2);
-            assert_eq!(records.segments.files(), 2);
+            assert_eq!(files(&records), 2);
         });
     }
 

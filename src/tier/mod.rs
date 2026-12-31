@@ -24,6 +24,8 @@ pub mod identity;
 pub mod memory;
 pub mod reads;
 #[cfg(unix)]
+pub mod room;
+#[cfg(unix)]
 pub mod segment;
 pub mod store;
 mod sync;

@@ -610,7 +610,7 @@ A record's CRC and identity check catch most corrupted locations: a location tha
 
 Details and examples: [details §8](tiered-storage-disk-specification.md#8-persistence-modes-and-disk-capacity).
 
-**What `maxdisk` counts (Accepted).** Every segment file on disk, each once however many directories link it: those the tier links; those only snapshots link (the published one, an older base still needed, every candidate of an unknown outcome); those full syncs and backups link while they stream; and those reads and compaction pin. Compaction's output counts from its first byte, a segment of one long record in full before it is written (§4.1), and manifests count too. `INFO` shows the bytes by holder. The compaction target (2x) applies to files only the tier links.
+**What `maxdisk` counts (Accepted).** Every segment file on disk, each once however many directories link it: those the tier links; those only snapshots link (the published one, an older base still needed, every candidate of an unknown outcome); those full syncs and backups link while they stream; and those reads and compaction pin. Compaction's output counts from its first byte, a segment of one long record in full before it is written (§4.1), and manifests count too. Each file counts at its own length, the most it may grow to ([details §8.3](tiered-storage-disk-specification.md#83-disk-and-memory-accounting)). `INFO` shows the bytes by holder. The compaction target (2x) applies to files only the tier links.
 
 **What operators need to know (Accepted).** While a replica loads a full sync, it needs free disk space for a second copy of the data, beyond `maxdisk` if need be (§8.3). With the AOF on, the previous snapshot lets go of the first copy once the checkpoint of the new dataset is installed; with it off, at the next save. That does not always free the space at once: a segment that something else still holds, such as a backup or an outgoing full sync, takes up space until that holder lets go. The documentation for `maxdisk` must say so.
 
@@ -744,6 +744,7 @@ The engine design is accepted for 1.4 (#1214), with the commit method decided in
 | Directory publication in five steps; installation after it | §10.4 | Engine design |
 | A snapshot is removed only once a later checkpoint is installed, through `installed(snapshot)`; not by `finish`, a failed checkpoint or a start that loaded one of two candidates. With two candidates and the AOF on, a checkpoint is requested after `started()` | §3, §8.2, §10.4 | Engine design |
 | `maxdisk` counts every segment file once, by holder, and bounds the tier directory; spill files are not counted | §10.6 | Engine design |
+| Each file counts against `maxdisk` at its own length, not as one of a number of files of the segment size | §10.6 | #1277 |
 | Space reclaimed according to who holds it; with the AOF off, no checkpoint is requested at the bound | §10.6 | Engine design |
 | Pipelined group sync, into reused segments: an entry is installed only after its record is synced, with no setting for it | §7.2 | Engine design (#1255) |
 | `durable(ids)` completes when the records it names are synced, and fails, whenever it is called, if one of them never will be. It says nothing of other records. None of them is released before it answers | §3, §7.2, §7.3 | Engine design (#1258) |
