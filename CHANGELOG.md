@@ -7,7 +7,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [1.2.3] - unreleased
+## [1.2.3] - 2026-12-31
 
 See [docs/releases/v1.2.3.md](docs/releases/v1.2.3.md) for what to do when upgrading.
 KiviDB 1.3.2 has the same fixes.
