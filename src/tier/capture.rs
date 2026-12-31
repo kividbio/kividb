@@ -23,10 +23,16 @@ pub enum CaptureKind {
     Backup,
 }
 
-/// A published snapshot, by its number: a later one has a higher number. The
-/// dump that goes with it names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SnapshotId(pub u64);
+/// A published snapshot. The dump that goes with it names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotId {
+    /// The id of the tier that published it: another may have one of the same
+    /// number, and a dump can be copied there.
+    pub tier: [u8; 16],
+    /// Higher than that of any published before, also after a start from an
+    /// earlier one.
+    pub number: u64,
+}
 
 /// Captures of the records that entries name at one moment.
 ///
@@ -41,6 +47,13 @@ pub struct SnapshotId(pub u64);
 /// A capture that is dropped, resolved or not, has ended: it lets go of the
 /// turn and of the files it holds. There is no other call for one that failed
 /// or was cancelled.
+///
+/// All of these but [`try_capture`](Captures::try_capture) and
+/// [`read_captured`](Captures::read_captured) may work on the filesystem or go
+/// over every id released, the drop of a capture too. The engine calls them,
+/// and drops a capture, with no lock held and writes going on, and never on a
+/// thread that serves clients, but for a command that is itself the save and
+/// has its client wait.
 pub trait Captures: SegmentStore {
     /// A capture that has the turn.
     type Resolving: Send + Sync;
@@ -59,7 +72,8 @@ pub trait Captures: SegmentStore {
     fn try_capture(&self, kind: CaptureKind) -> io::Result<Option<Self::Resolving>>;
 
     /// Where the record of `extent` is, which an entry named at the cut and may
-    /// name no more. The capture holds the record there from now on.
+    /// name no more. The capture holds the record there from now on. Called
+    /// once writes go on again: it may have to link a file.
     fn resolve(&self, capture: &Self::Resolving, extent: ExtentId) -> io::Result<Location>;
 
     /// Every id is resolved: the turn is let go of, and the ids released
@@ -100,15 +114,23 @@ pub trait Restart: SegmentStore + Sized {
     /// Where the store was.
     type Place;
 
-    /// Opens what is at a place, from the snapshot the loaded dump names.
-    /// `NotFound` when it is not there: never another one in its stead.
+    /// Opens what is at a place, from the snapshot the dump to be loaded names.
+    /// `NotFound` when it is not there, or is another tier's: never another one
+    /// in its stead.
+    ///
+    /// `None` when there is no dump, or it names none: nothing is to be bound
+    /// then, and no record there is anyone's. The snapshots there are stay, as
+    /// at any start, until a later one is [`installed`](Captures::installed):
+    /// [`TierStats::snapshots`](super::TierStats::snapshots) says how many.
     /// `InvalidData` when a file it needs is not there or not the one it was.
     /// [`SegmentStore::record_hash`] is what it was.
-    fn recover(place: Self::Place, snapshot: SnapshotId) -> io::Result<Self>;
+    fn recover(place: Self::Place, snapshot: Option<SnapshotId>) -> io::Result<Self>;
 
     /// `extent` is the id of the record at `at` from now on, with a payload of
-    /// `len` bytes. The record is not read. `InvalidData` when the snapshot has
-    /// nothing there. Each id once; several may not name one record.
+    /// `len` bytes: the id it had when the snapshot was taken, which the record
+    /// has too. The record is not read. `InvalidData` when the snapshot has
+    /// nothing there, `OutOfMemory` when there is no room for the id. Each id
+    /// once; several may not name one record.
     fn bind(&self, extent: ExtentId, at: Location, len: u32) -> io::Result<()>;
 
     /// Every id is bound. The others are free, and what no snapshot holds goes.

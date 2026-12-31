@@ -116,6 +116,10 @@ pub struct TierStats {
     /// Reads refused at once, since the store was opened, because as many
     /// waited already as may. Not those whose deadline passed.
     pub reads_refused: u64,
+    /// Snapshots published and not gone yet. More than one after a start says
+    /// that it is not settled which of them the next would find: a checkpoint
+    /// settles it.
+    pub snapshots: u64,
 }
 
 /// The disk module, as the engine sees it.

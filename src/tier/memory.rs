@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 struct Kept {
+    id: ExtentId,
     key_hash: u64,
     db: u16,
     payload: Vec<u8>,
@@ -57,6 +58,7 @@ struct Shared {
 }
 
 pub struct MemoryStore {
+    tier: [u8; 16],
     seed: u64,
     /// The bytes of payloads it takes: past them, an append finds it full.
     most_bytes: u64,
@@ -73,6 +75,7 @@ pub struct Pinned {
 impl MemoryStore {
     pub fn new(seed: u64, most_bytes: u64) -> Self {
         MemoryStore {
+            tier: rand::random(),
             seed,
             most_bytes,
             shared: Arc::default(),
@@ -99,24 +102,22 @@ impl SegmentStore for MemoryStore {
             offset: (table.appended % 4) as u32,
         };
         table.appended += 1;
-        let kept = Arc::new(Kept {
+        let id = match table.free.pop() {
+            Some(id) => id,
+            None => {
+                let id =
+                    u32::try_from(table.slots.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                table.slots.push(None);
+                id
+            }
+        };
+        table.slots[id as usize] = Some(Arc::new(Kept {
+            id: ExtentId(id),
             at,
             key_hash: record.key_hash,
             db: record.db,
             payload: record.payload.to_vec(),
-        });
-        let id = match table.free.pop() {
-            Some(id) => {
-                table.slots[id as usize] = Some(kept);
-                id
-            }
-            None => {
-                let id =
-                    u32::try_from(table.slots.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
-                table.slots.push(Some(kept));
-                id
-            }
-        };
+        }));
         table.live_bytes = bytes;
         // On disk, as far as `maxmemory` goes.
         crate::memory_use::not_counted_add(record.payload.len());
@@ -187,6 +188,7 @@ impl SegmentStore for MemoryStore {
                 - table.released.as_ref().map_or(0, HashSet::len)) as u64,
             live_bytes: table.live_bytes,
             table_bytes: (table.slots.capacity() * size_of::<Option<Arc<Kept>>>()) as u64,
+            snapshots: table.published.len() as u64,
             ..TierStats::default()
         }
     }
@@ -301,17 +303,21 @@ impl Captures for MemoryStore {
         }
         let mut table = self.shared.table.lock();
         table.last_published += 1;
-        let id = table.last_published;
-        table.published.insert(id, capture.held);
-        Ok(SnapshotId(id))
+        let number = table.last_published;
+        table.published.insert(number, capture.held);
+        Ok(SnapshotId {
+            tier: self.tier,
+            number,
+        })
     }
 
     fn installed(&self, snapshot: SnapshotId) {
         let mut table = self.shared.table.lock();
-        let SnapshotId(id) = snapshot;
-        assert!(table.published.contains_key(&id), "no such snapshot");
+        let SnapshotId { tier, number } = snapshot;
+        let there = tier == self.tier && table.published.contains_key(&number);
+        assert!(there, "no such snapshot");
         // Let go of with the table free.
-        let kept = table.published.split_off(&id);
+        let kept = table.published.split_off(&number);
         let gone = std::mem::replace(&mut table.published, kept);
         drop(table);
         drop(gone);
@@ -322,7 +328,7 @@ impl Restart for MemoryStore {
     /// The store as the process left it: what it did not publish is lost.
     type Place = MemoryStore;
 
-    fn recover(place: MemoryStore, snapshot: SnapshotId) -> io::Result<Self> {
+    fn recover(place: MemoryStore, snapshot: Option<SnapshotId>) -> io::Result<Self> {
         let (published, last_published, appended) = {
             let mut table = place.shared.table.lock();
             crate::memory_use::counted_again(table.live_bytes as usize);
@@ -330,9 +336,15 @@ impl Restart for MemoryStore {
             let published = std::mem::take(&mut table.published);
             (published, table.last_published, table.appended)
         };
-        let held = published.get(&snapshot.0).ok_or(io::ErrorKind::NotFound)?;
+        let binding = match snapshot {
+            Some(SnapshotId { tier, number }) => {
+                let held = published.get(&number).filter(|_| tier == place.tier);
+                held.ok_or(io::ErrorKind::NotFound)?.clone()
+            }
+            None => Held::new(),
+        };
         let table = Table {
-            binding: Some(held.clone()),
+            binding: Some(binding),
             loading: true,
             published,
             last_published,
@@ -344,7 +356,7 @@ impl Restart for MemoryStore {
                 table: Mutex::new(table),
                 turn: Condvar::new(),
             }),
-            ..MemoryStore::new(place.seed, place.most_bytes)
+            ..place
         })
     }
 
@@ -356,6 +368,7 @@ impl Restart for MemoryStore {
         if !binding.get(&at).is_some_and(of_len) {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        assert_eq!(binding[&at].id, extent, "a record is bound to another id");
         let id = extent.0 as usize;
         if table.slots.len() <= id {
             table.slots.resize(id + 1, None);

@@ -511,6 +511,11 @@ cut, in the order `checkpoint_turn` already keeps; a caller inside a write
 (a `SAVE` in a `MULTI`) only tries it, and is told that a capture is in
 progress, as it is told about a checkpoint today.
 
+Dropping a capture, `resolve`, `resolved`, `publish` and `installed` work on
+the filesystem or go over the marked slots. The engine calls them with no lock
+held and writes going on, so one whose freeze fails is dropped after the cut,
+and never on a thread that serves clients, but for a `SAVE`, whose client waits.
+
 A capture cancelled while resolving drops its links and ends resolution,
 sweep included; one cancelled while streaming drops its links. A slow
 replica holds files, never ids: checkpoints complete and ids are reused
@@ -551,7 +556,8 @@ step removes nothing.
   another filesystem than the dump, with nothing that orders the two, so
   removing the older directory in between could reach the disk first.
 
-A start that finds two candidates therefore keeps both. With the AOF on,
+A start that finds two candidates therefore keeps both, and the module says in
+its statistics how many snapshots there are. With the AOF on,
 the engine requests a checkpoint after `started()`, which settles it; with
 the AOF off the older one stays until the next save. `INFO` shows what it
 holds.
@@ -676,7 +682,7 @@ pub trait SegmentStore: Send + Sync {
 
     /// Where a frozen id's record is: the slot read under its lock, the
     /// segment pinned, linked into the capture's directory, then unpinned.
-    /// Called from several threads.
+    /// Called from several threads, once writes go on again.
     fn resolve(&self, capture: &Resolving, extent: ExtentId) -> io::Result<Location>;
 
     /// Ends resolution. Marked slots are freed chunk by chunk, each under
@@ -702,13 +708,19 @@ pub trait SegmentStore: Send + Sync {
     /// dump names, by the manifest in that snapshot's directory. Every
     /// segment the manifest lists must be linked there, with the tier's id
     /// and its number in its header; a link anywhere else does not count.
-    /// The record-hash seed comes from the tier's identity file.
-    fn recover(place: Self::Place, snapshot: SnapshotId) -> io::Result<Self> where Self: Sized;
+    /// The record-hash seed comes from the tier's identity file. A snapshot is
+    /// named by the tier's id and its number, and one of another tier is
+    /// refused: a dump can be copied to a server that has one of that number.
+    /// `None` when there is no dump (the AOF alone, after a crash before the
+    /// first checkpoint) or it holds every value: no record is anyone's then,
+    /// and the snapshots there are stay until a later one is installed.
+    fn recover(place: Self::Place, snapshot: Option<SnapshotId>) -> io::Result<Self> where Self: Sized;
 
     /// Binds an id the loaded snapshot names to the location it names,
     /// without reading the record. Fails if that segment is not in the
     /// manifest or the location lies past the end the manifest gives it.
-    /// `len`, which the snapshot has, is counted as in `release`.
+    /// `len`, which the snapshot has, is counted as in `release`. The id is the
+    /// one the record had, as its header says: compaction finds the slot by it.
     fn bind(&self, extent: ExtentId, at: Location, len: u32) -> io::Result<()>;
 
     /// Every id of the snapshot is bound: the others are free, what the
@@ -851,8 +863,8 @@ What the module guarantees:
   links, until the engine says that a later checkpoint is installed.
   Neither a failed checkpoint nor a start that loaded one of them removes
   any.
-- **After a crash**, `recover` with a manifest, then `bind` for each key on
-  disk, returns a store in which every extent the snapshot names reads
+- **After a crash**, `recover` with the snapshot the dump names, then `bind`
+  for each key on disk, returns a store in which every extent the snapshot names reads
   back exactly the record it named: the location is the snapshot's, the
   file is the one that snapshot's own directory links, and that file has
   not been rewritten. A segment linked only in the tier's directory or
