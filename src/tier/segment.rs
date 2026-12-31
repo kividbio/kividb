@@ -500,6 +500,10 @@ impl Segments {
         self.leftovers.lock().push(header);
     }
 
+    pub fn has_leftovers(&self) -> bool {
+        !self.leftovers.lock().is_empty()
+    }
+
     /// How many files there are: each until it is unlinked and closed.
     pub fn files(&self) -> usize {
         let leftovers = self.leftovers.lock().len();
