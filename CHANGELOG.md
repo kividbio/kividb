@@ -146,6 +146,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The `CONFIG SET` that turns the slow log on is logged**, as in Redis, when its time
+  reaches the new `slowlog-log-slower-than`.
 - **`CLIENT TRACKING ... REDIRECT` takes the client's own id**, as in Redis: a RESP2
   connection tracks, redirects to itself and subscribes to `__redis__:invalidate`,
   as the client-side cache of cashews does.

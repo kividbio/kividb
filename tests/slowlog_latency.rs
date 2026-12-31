@@ -1522,6 +1522,43 @@ fn test_commandstats_reports_per_command_slowlog_totals() {
 
 /// Changing the threshold with CONFIG SET takes effect on connections that
 /// are already open — including the one that changed it.
+/// The `CONFIG SET` that turns the slow log on is in it, once, as in Redis,
+/// however it is sent.
+#[test]
+fn the_command_that_turns_the_slow_log_on_is_logged() {
+    let port = free_port();
+    start_server(port);
+    let mut c = Conn::connect(port);
+    let set = ["CONFIG", "SET", "slowlog-log-slower-than"];
+    for (how, off) in [
+        ("alone", "-1"),
+        ("alone", "1000000"),
+        ("in a transaction", "-1"),
+    ] {
+        c.cmd(&[set[0], set[1], set[2], off]);
+        c.cmd(&["SLOWLOG", "RESET"]);
+        if how != "alone" {
+            c.cmd(&["MULTI"]);
+        }
+        c.cmd(&[set[0], set[1], set[2], "0"]);
+        if how != "alone" {
+            c.cmd(&["EXEC"]);
+        }
+        c.cmd(&["SET", "k", "v"]);
+        let entries = c.cmd(&["SLOWLOG", "GET", "10"]);
+        let logged = entries.as_array().iter().filter(|entry| {
+            let words = entry.as_array()[3].as_array();
+            words[0].as_str() == "CONFIG" && words[3].as_str() == "0"
+        });
+        assert_eq!(logged.count(), 1, "{how}, from {off}: {entries:?}");
+    }
+    // Turned off, and on to a time it does not reach.
+    c.cmd(&[set[0], set[1], set[2], "-1"]);
+    c.cmd(&["SLOWLOG", "RESET"]);
+    c.cmd(&[set[0], set[1], set[2], "60000000"]);
+    assert_eq!(c.cmd(&["SLOWLOG", "LEN"]).as_int(), 0);
+}
+
 #[test]
 fn test_config_set_threshold_applies_to_open_connections() {
     let port = free_port();
