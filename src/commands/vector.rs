@@ -993,6 +993,21 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // the order of their first documents written all the same.
     let in_order = !stream.as_ref().is_some_and(|stream| stream.order_free());
     let numbered = stream.is_some();
+    // Counts by a NUMERIC field, where postings know the matches: from the
+    // numbers they hold, not the documents.
+    let counted = match (&plan, stream.as_mut()) {
+        (Some(plan), Some(stream)) => crate::commands::search::count_by_number(
+            ctx,
+            &def,
+            &filter,
+            plan,
+            stream,
+            served.as_deref(),
+            deadline,
+            now,
+        ),
+        _ => None,
+    };
     let mut add_row = |key: &str,
                        number: u64,
                        inner: &crate::vector::Fields,
@@ -1000,7 +1015,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         if let Some(stream) = stream.as_mut() {
             // What the row would hold: each field that is text, and the
             // key as `__key` unless the hash has a field of that name.
-            stream.add(number, |name| {
+            stream.add(number, 0, |name| {
                 match inner
                     .get_bytes(name)
                     .and_then(|v| std::str::from_utf8(v).ok())
@@ -1083,8 +1098,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // From postings, if they narrow the filter; else every document, the
     // deadline kept between runs of them (`scan_docs`).
     let mut scanned = false;
-    let timed_out_scan = match plan {
-        Some(plan) => {
+    let timed_out_scan = match (counted, plan) {
+        (Some(cut), _) => cut,
+        (None, Some(plan)) => {
             let mut seen = 0u32;
             // Each document tried against the filter where the ids are not
             // exactly the matches (any more: see `search::plan_keys`). In
@@ -1107,7 +1123,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             }
             cut
         }
-        None => {
+        (None, None) => {
             scanned = true;
             // The writes queued so far applied: see `IndexDef::lacks`.
             drop(def.postings.read());

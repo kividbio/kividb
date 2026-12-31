@@ -2168,6 +2168,178 @@ pub(crate) fn level_in_written_order<T>(
     }
 }
 
+/// Keys that are no documents, though postings may still hold them: see
+/// [`gone_keys`].
+struct GoneKeys {
+    expired: Vec<crate::store::Key>,
+    leaving: Vec<Box<str>>,
+}
+
+/// The keys of the selected database whose time to live has ended, which
+/// nothing has deleted yet, and those an expiry is taking out. `None` where
+/// finding them would look at more than `budget` keys.
+fn gone_keys(ctx: &Ctx, mut budget: usize) -> Option<GoneKeys> {
+    let db = &ctx.store[*ctx.selected_db];
+    // The lists are gone through only as far as a key may be due
+    // (`ttl_list`): keys set to live an hour, every document of the index
+    // among them, are not looked at. Where more would be looked at than
+    // there are matches, reading the documents costs less than going
+    // through the lists.
+    let mut expired: Vec<crate::store::Key> = Vec::new();
+    if db.iter().any(|shard| !shard.holds_no_ttl()) {
+        let now = crate::commands::helpers::now_ms();
+        for shard in db.iter() {
+            if shard.holds_no_ttl() {
+                continue;
+            }
+            let map = shard.read();
+            let looks = map.due_looks(now);
+            if looks > budget {
+                return None;
+            }
+            budget -= looks;
+            expired.extend(map.due(now, usize::MAX).0);
+        }
+    }
+    // And the keys an expiry has taken out of the store and not yet out of
+    // the postings (`vector::mark_leaving`). Read after the lists: a key in
+    // none of them by then, because an expiry took it, was marked first.
+    let leaving = crate::vector::leaving(crate::vector::store_id(ctx.store), *ctx.selected_db);
+    Some(GoneKeys { expired, leaving })
+}
+
+/// Keep the ids of `ids` that are documents still: not those that left the
+/// index since they were read, nor the keys of `gone`, nor, in a cluster,
+/// the keys of slots this node does not serve (`served`).
+fn keep_present(p: &Postings, ids: &mut Bits, gone: &GoneKeys, served: Option<&[u64]>) {
+    ids.and_with(p.live());
+    for key in &gone.expired {
+        if let Some(id) = p.id(&crate::key_bytes::text_of(key)) {
+            ids.unset(id);
+        }
+    }
+    for key in &gone.leaving {
+        if let Some(id) = p.id(key) {
+            ids.unset(id);
+        }
+    }
+    if let Some(slots) = served {
+        let mut kept = Bits::new();
+        for id in ids.iter() {
+            let slot = p.slot(id) as usize;
+            if slots[slot / 64] & (1 << (slot % 64)) != 0 {
+                kept.set(id);
+            }
+        }
+        *ids = kept;
+    }
+}
+
+/// The groups of a `GROUPBY` of one NUMERIC field that only counts
+/// (`StreamGroups::counts_by_number`), into `stream` from the numbers the
+/// postings hold: 2,000,000 documents are then a walk of two arrays, not
+/// 2,000,000 keys looked up and hashes read. Only the matches without a
+/// number there are read, for the text they are grouped by. True if it
+/// stopped because `deadline` had passed; `None`, and `stream` as it was,
+/// where the documents are to be read.
+///
+/// The postings are held once, for the walk: every document is counted
+/// once, as it was at that moment, whatever is written meanwhile. No write
+/// waits for it (see `PostingsLock`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn count_by_number(
+    ctx: &Ctx,
+    def: &IndexDef,
+    filter: &Filter,
+    plan: &Plan,
+    stream: &mut crate::commands::aggregate_pipeline::StreamGroups,
+    served: Option<&[u64]>,
+    deadline: Option<Instant>,
+    now: &crate::types::QueryClock,
+) -> Option<bool> {
+    // A field's time to live may have taken away the number the postings
+    // hold.
+    if !plan.exact || plan.volatile {
+        return None;
+    }
+    let field = stream.counts_by_number()?.to_string();
+    let gone = gone_keys(ctx, plan.ids.count())?;
+    let mut ids = plan.ids.clone();
+    let mut clock = Clock::new(deadline);
+    /// The documents that hold a number: how many, the least number of
+    /// their last writes, and the least id.
+    struct Counted {
+        x: f64,
+        members: usize,
+        first: u64,
+        met: u32,
+    }
+    let mut groups: Vec<Counted> = Vec::new();
+    // By the number's bits, as a group's key is: zero and minus zero are two.
+    let mut places: ahash::AHashMap<u64, u32> = ahash::AHashMap::new();
+    let mut others: Vec<(Arc<str>, u64, u32)> = Vec::new();
+    {
+        let p = def.postings.read();
+        // An id may have gone to another document since the plan.
+        if p.read_all || p.given_back() != plan.given_back {
+            return None;
+        }
+        let numbers = p.numbers(&field)?;
+        keep_present(&p, &mut ids, &gone, served);
+        for id in ids.iter() {
+            if clock.ran_out() {
+                break;
+            }
+            let written = p.written(id);
+            let Some(x) = numbers.value(id) else {
+                if let Some(key) = p.key(id) {
+                    others.push((Arc::clone(key), written, id));
+                }
+                continue;
+            };
+            let at = *places.entry(x.to_bits()).or_insert_with(|| {
+                groups.push(Counted {
+                    x,
+                    members: 0,
+                    first: written,
+                    met: id,
+                });
+                (groups.len() - 1) as u32
+            });
+            let group = &mut groups[at as usize];
+            group.members += 1;
+            group.first = group.first.min(written);
+        }
+    }
+    drop(places);
+    for group in groups {
+        stream.add_counted(group.x, group.members, group.first, group.met);
+    }
+    let db = &ctx.store[*ctx.selected_db];
+    for (key, written, id) in others {
+        if clock.ran_out() {
+            break;
+        }
+        with_doc(db, def, &key, now, |fields, _| {
+            // Written since the postings were read, it may match no more.
+            if filter::eval(filter, fields) {
+                stream.add(written, id, |name| {
+                    // What its row would hold, as `ft_aggregate` adds it.
+                    match fields
+                        .get_bytes(name)
+                        .and_then(|v| std::str::from_utf8(v).ok())
+                    {
+                        Some(v) => Some(v),
+                        None if name == "__key" => Some(&key),
+                        None => None,
+                    }
+                });
+            }
+        });
+    }
+    Some(clock.out)
+}
+
 /// FT.SEARCH's page and count from postings, reading only the documents of
 /// the page: see above. `None` where the full path is to answer.
 fn page_from_postings(
@@ -2219,33 +2391,7 @@ fn page_from_postings(
     }
     let mut ids = plan.ids;
     let db = &ctx.store[*ctx.selected_db];
-
-    // Keys whose time to live has ended, which nothing has deleted yet. The
-    // lists are gone through only as far as a key may be due (`ttl_list`):
-    // keys set to live an hour, every document of the index among them, are
-    // not looked at. Where more would be looked at than there are matches,
-    // reading the documents costs less than going through the lists.
-    let mut expired: Vec<crate::store::Key> = Vec::new();
-    if db.iter().any(|shard| !shard.holds_no_ttl()) {
-        let now = crate::commands::helpers::now_ms();
-        let mut budget = ids.count();
-        for shard in db.iter() {
-            if shard.holds_no_ttl() {
-                continue;
-            }
-            let map = shard.read();
-            let looks = map.due_looks(now);
-            if looks > budget {
-                return None;
-            }
-            budget -= looks;
-            expired.extend(map.due(now, usize::MAX).0);
-        }
-    }
-    // And the keys an expiry has taken out of the store and not yet out of
-    // the postings (`vector::mark_leaving`). Read after the lists: a key in
-    // none of them by then, because an expiry took it, was marked first.
-    let leaving = crate::vector::leaving(crate::vector::store_id(ctx.store), *ctx.selected_db);
+    let gone = gone_keys(ctx, ids.count())?;
 
     // How many of the matches the page needs, in order.
     let need = if args.count == 0 {
@@ -2268,27 +2414,7 @@ fn page_from_postings(
         // applied or queued.
         let p = def.postings.read();
         // Documents that left the index since the plan was made.
-        ids.and_with(p.live());
-        for key in &expired {
-            if let Some(id) = p.id(&crate::key_bytes::text_of(key)) {
-                ids.unset(id);
-            }
-        }
-        for key in &leaving {
-            if let Some(id) = p.id(key) {
-                ids.unset(id);
-            }
-        }
-        if let Some(slots) = &served_slots {
-            let mut served = Bits::new();
-            for id in ids.iter() {
-                let slot = p.slot(id) as usize;
-                if slots[slot / 64] & (1 << (slot % 64)) != 0 {
-                    served.set(id);
-                }
-            }
-            ids = served;
-        }
+        keep_present(&p, &mut ids, &gone, served_slots.as_deref());
         let total = ids.count();
         let need = need.min(total);
         let mut clock = Clock::new(deadline);

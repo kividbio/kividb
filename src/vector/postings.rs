@@ -2272,7 +2272,9 @@ pub struct Postings {
     /// They are still kept.
     pub unused: bool,
     /// Queries read every document they match, not only those of the page
-    /// they return (`FT.DEBUG PAGE index OFF`): see `search::page_from_postings`.
+    /// they return, or those a count by a number cannot do without
+    /// (`FT.DEBUG PAGE index OFF`): see `search::page_from_postings` and
+    /// `search::count_by_number`.
     /// For comparing the two.
     pub read_all: bool,
     /// The ids in the order of their keys: see `KeyOrder`.
