@@ -3043,6 +3043,8 @@ fn save_dataset_with(
         // the AOF is off: a `BGSAVE` or `SAVE` may be followed by more writes
         // and a crash, and without an AOF those writes would be lost while
         // `exact_dump` would still be true on restart.
+        let turn =
+            crate::snapshot::on_disk::Turn::take(crate::tier::capture::CaptureKind::Checkpoint)?;
         let frozen = {
             // Before the cut, and only for it: see `checkpoint_noting`.
             let applying = applier.map(|lock| lock.lock());
@@ -3058,7 +3060,7 @@ fn save_dataset_with(
                     repl_state.repl_offset.load(Ordering::Relaxed),
                 ));
             }
-            crate::snapshot::freeze_disk_at_cut(store, Some(index_store), cut.as_ref())
+            crate::snapshot::freeze_disk_at_cut(turn, store, Some(index_store), cut.as_ref())
         }?;
         let tmp = crate::aof::temp_dump_name();
         // With a save number of its own, as a checkpoint's: put in place
@@ -6269,6 +6271,8 @@ pub fn begin_full_sync(
         given_up();
         return Err(std::io::ErrorKind::Interrupted.into());
     }
+    // It may wait for another capture: not with writes held.
+    let turn = crate::snapshot::on_disk::Turn::take(crate::tier::capture::CaptureKind::FullSync)?;
     let started = std::time::Instant::now();
     let cut = crate::write_gate::cut();
 
@@ -6306,7 +6310,7 @@ pub fn begin_full_sync(
     // Only what must be captured atomically is captured under the cut. String
     // values are immutable and shared, so they are merely referenced here and
     // copied out afterwards; see `snapshot::freeze_dataset`.
-    let frozen = match crate::snapshot::freeze_dataset(store, Some(index_store)) {
+    let frozen = match crate::snapshot::freeze_dataset_at(turn, store, Some(index_store)) {
         Ok(f) => f,
         Err(e) => {
             drop(cut);

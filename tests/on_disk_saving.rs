@@ -276,8 +276,10 @@ fn what_is_on_disk_is_in_a_rewritten_log() {
 #[test]
 fn a_snapshot_keeps_what_it_began_with() {
     const KEYS: usize = 400;
-    for io in io_models() {
-        let held_at = [("KIVIDB_TEST_FAILPOINTS", "snapshot-writing")];
+    // Before it has asked where the records are, and after.
+    let points = ["snapshot-writing", "snapshot-resolved"];
+    for (io, point) in io_models().iter().flat_map(|io| points.map(|at| (io, at))) {
+        let held_at = [("KIVIDB_TEST_FAILPOINTS", point)];
         let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
         let server = Server::start_with(dir, io, &[], &held_at);
         let (mut conn, mut other) = (server.conn(), server.conn());
@@ -290,7 +292,7 @@ fn a_snapshot_keeps_what_it_began_with() {
         assert_eq!(conn.cmd("DEBUG TIER SLOW 30"), "OK");
         assert!(conn.cmd("BGSAVE").starts_with("Background"), "{io}");
         // Captured, and none of the records read.
-        let held = server.dir.path().join("failpoint.snapshot-writing.1");
+        let held = server.dir.path().join(format!("failpoint.{point}.1"));
         wait_until("the capture", || held.exists());
         // Four ways for a record to be let go of or to change hands.
         for i in 0..KEYS {
@@ -327,6 +329,90 @@ fn a_snapshot_keeps_what_it_began_with() {
         }
         assert_eq!(other.cmd("FLUSHALL"), "OK");
         assert_eq!(number(&mut other, "DEBUG TIER RECORDS"), 0, "{io}");
+    }
+}
+
+/// While one capture finds out where its records are, another waits, and writes go
+/// on. Each has the dataset as it began.
+#[test]
+fn captures_take_turns() {
+    if std::env::var_os("KIVIDB_TEST_TIER").is_some_and(|tier| tier == "disk") {
+        // The store on disk has no captures yet: it holds each record instead.
+        return;
+    }
+    for io in io_models() {
+        let held_at = [("KIVIDB_TEST_FAILPOINTS", "snapshot-writing")];
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let server = Server::start_with(dir, io, &[], &held_at);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        let copy = Server::start(io, &[]);
+        let mut replica = copy.conn();
+        assert!(conn.cmd("BGSAVE").starts_with("Background"), "{io}");
+        let held = |n: u32| {
+            let name = format!("failpoint.snapshot-writing.{n}");
+            server.dir.path().join(name)
+        };
+        wait_until("the capture", || held(1).exists());
+        replica.cmd(&format!("REPLICAOF 127.0.0.1 {}", server.port));
+        std::thread::sleep(Duration::from_millis(500));
+        // It has not held writes back to wait: it has not begun.
+        assert_eq!(conn.cmd("SET since v"), "OK", "{io}");
+        assert_eq!(info(&mut conn, "sync_full:"), 0, "{io}");
+        std::fs::remove_file(held(1)).unwrap();
+        wait_until("the full sync", || held(2).exists());
+        assert_eq!(conn.cmd("SET later v"), "OK", "{io}");
+        wait_until("the save", || {
+            info(&mut conn, "rdb_bgsave_in_progress:") == 0
+        });
+        std::fs::remove_file(held(2)).unwrap();
+        in_step(&mut replica);
+        wait_until("the writes since", || replica.cmd("EXISTS later") == "1");
+        let saved = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let from = server.dir.path().join("dump.kdb");
+        std::fs::copy(from, saved.path().join("dump.kdb")).unwrap();
+        let loaded = Server::start_in(saved, io, &[]);
+        let (loaded, synced) = (dataset(&mut loaded.conn()), dataset(&mut replica));
+        let mut all = dataset(&mut conn);
+        assert_eq!(synced, all, "{io}");
+        all.retain(|key| !key.starts_with("0 since ") && !key.starts_with("0 later "));
+        assert_eq!(loaded, all, "{io}");
+    }
+}
+
+/// More keys than are kept in memory with their places: those go by a file.
+#[test]
+fn many_keys_on_disk_are_saved() {
+    const KEYS: usize = 12_000;
+    for io in io_models() {
+        let server = Server::start(io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("DEBUG TIER KEEP -1"), "OK");
+        let key = |i: usize| format!("{i}:{}", "k".repeat(200));
+        for from in (0..KEYS).step_by(500) {
+            let keys = from..from + 500;
+            let pairs: Vec<String> = keys.clone().map(|i| format!("{} {i}", key(i))).collect();
+            assert_eq!(conn.cmd(&format!("MSET {}", pairs.join(" "))), "OK");
+            let names: Vec<String> = keys.map(key).collect();
+            conn.cmd(&format!("DEBUG TIER DEMOTE {}", names.join(" ")));
+        }
+        conn.cmd(&format!("PEXPIREAT {} 9999999999999", key(KEYS - 1)));
+        assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), KEYS as i64, "{io}");
+        assert_eq!(conn.cmd("SAVE"), "OK", "{io}");
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let from = server.dir.path().join("dump.kdb");
+        std::fs::copy(from, dir.path().join("dump.kdb")).unwrap();
+        let loaded = Server::start_in(dir, io, &[]);
+        let mut loaded = loaded.conn();
+        assert_eq!(number(&mut loaded, "DBSIZE"), KEYS as i64, "{io}");
+        for from in (0..KEYS).step_by(500) {
+            let names: Vec<String> = (from..from + 500).map(key).collect();
+            let values: Vec<String> = (from..from + 500).map(|i| i.to_string()).collect();
+            let got = loaded.cmd(&format!("MGET {}", names.join(" ")));
+            assert_eq!(got, format!("[{}]", values.join(" ")), "{io}");
+        }
+        let at = loaded.cmd(&format!("PEXPIRETIME {}", key(KEYS - 1)));
+        assert_eq!(at, "9999999999999", "{io}");
     }
 }
 

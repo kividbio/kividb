@@ -1,6 +1,7 @@
 //! The store the process uses: on disk, or the stand-in in memory. What tests
 //! ask of the disk (that it is slow, fails or refuses) is done here, above both.
 
+use super::capture::{CaptureKind, Captures, Location, SnapshotId};
 #[cfg(unix)]
 use super::disk::{self, DiskStore};
 use super::memory::{self, MemoryStore};
@@ -112,6 +113,86 @@ impl SegmentStore for Store {
 
     fn stats(&self) -> TierStats {
         either!(self, store => store.stats())
+    }
+}
+
+/// A capture that has the turn, of the store that gave it.
+pub enum Resolving {
+    Memory(memory::Resolving),
+}
+
+/// One that knows where its records are.
+pub enum Resolved {
+    Memory(memory::Resolved),
+}
+
+impl Store {
+    /// Whether it has [`Captures`]: the store on disk does not yet, and is not to
+    /// be asked for one.
+    pub fn takes_captures(&self) -> bool {
+        self.captures().is_ok()
+    }
+
+    fn captures(&self) -> io::Result<&MemoryStore> {
+        match &self.kept {
+            Kept::Memory(store) => Ok(store),
+            #[cfg(unix)]
+            Kept::Disk(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+}
+
+impl Captures for Store {
+    type Resolving = Resolving;
+    type Resolved = Resolved;
+
+    fn capture(&self, kind: CaptureKind) -> io::Result<Resolving> {
+        self.captures()?.capture(kind).map(Resolving::Memory)
+    }
+
+    fn try_capture(&self, kind: CaptureKind) -> io::Result<Option<Resolving>> {
+        let turn = self.captures()?.try_capture(kind)?;
+        Ok(turn.map(Resolving::Memory))
+    }
+
+    fn resolve(&self, capture: &Resolving, extent: ExtentId) -> io::Result<Location> {
+        let Resolving::Memory(capture) = capture;
+        self.captures()?.resolve(capture, extent)
+    }
+
+    fn resolved(&self, capture: Resolving) -> Resolved {
+        let Resolving::Memory(capture) = capture;
+        let store = self.captures().expect("a capture of another store");
+        Resolved::Memory(store.resolved(capture))
+    }
+
+    fn read_captured(
+        &self,
+        capture: &Resolved,
+        at: Location,
+        expect: Expect,
+        deadline: Instant,
+    ) -> Completion<Buf> {
+        let Resolved::Memory(capture) = capture;
+        let read = || match self.captures() {
+            Ok(store) => store.read_captured(capture, at, expect, deadline),
+            Err(e) => Completion::ready(Err(e)),
+        };
+        #[cfg(any(test, debug_assertions))]
+        return self.faults.on(read);
+        #[cfg(not(any(test, debug_assertions)))]
+        read()
+    }
+
+    fn publish(&self, capture: Resolved) -> io::Result<SnapshotId> {
+        let Resolved::Memory(capture) = capture;
+        self.captures()?.publish(capture)
+    }
+
+    fn installed(&self, snapshot: SnapshotId) {
+        if let Ok(store) = self.captures() {
+            store.installed(snapshot);
+        }
     }
 }
 
