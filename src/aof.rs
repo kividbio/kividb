@@ -3602,14 +3602,16 @@ fn checkpoint_inner(
         failpoint("turn-over-prepared");
     }
 
-    // It may wait for another capture: not with writes held.
-    let turn = crate::snapshot::on_disk::Turn::take(crate::tier::capture::CaptureKind::Checkpoint)
-        .inspect_err(|_| {
-            if aof_on {
-                put_log_back();
-                let _ = remove_if_there(TURN_OVER_TMP);
-            }
-        })?;
+    // It may wait for another capture, and ending one that failed may take a
+    // while: neither with writes held.
+    let mut turn =
+        crate::snapshot::on_disk::Turn::take(crate::tier::capture::CaptureKind::Checkpoint)
+            .inspect_err(|_| {
+                if aof_on {
+                    put_log_back();
+                    let _ = remove_if_there(TURN_OVER_TMP);
+                }
+            })?;
     // Before the cut, as the applier takes the two: its lock, then the write
     // gate for each command.
     let applying = applier.map(|lock| lock.lock());
@@ -3622,7 +3624,8 @@ fn checkpoint_inner(
     let started = std::time::Instant::now();
     at_cut();
     let capturing = std::time::Instant::now();
-    let frozen = crate::snapshot::freeze_disk_at_cut(turn, store, Some(index_store), cut.as_ref());
+    let frozen =
+        crate::snapshot::freeze_disk_at_cut(&mut turn, store, Some(index_store), cut.as_ref());
     let captured = std::time::Instant::now();
     let turn_over = match (&frozen, aof_on) {
         (Ok(_), true) => {

@@ -7365,12 +7365,13 @@ pub fn freeze_dataset(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
 ) -> std::io::Result<FrozenDataset> {
-    freeze_dataset_at(on_disk::Turn::default(), store, index_store)
+    freeze_dataset_at(&mut on_disk::Turn::default(), store, index_store)
 }
 
-/// [`freeze_dataset`], with the turn its capture took before writes were held.
+/// [`freeze_dataset`], with the turn its capture took before writes were held. It is
+/// the caller's still if this fails: to be dropped once writes go on again.
 pub fn freeze_dataset_at(
-    turn: on_disk::Turn,
+    turn: &mut on_disk::Turn,
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
 ) -> std::io::Result<FrozenDataset> {
@@ -7388,7 +7389,7 @@ fn freeze_dataset_for_disk(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
 ) -> std::io::Result<FrozenDataset> {
-    let turn = on_disk::Turn::default();
+    let turn = &mut on_disk::Turn::default();
     freeze(turn, store, index_store, true, Some(&disk_spill()), false)
 }
 
@@ -7402,9 +7403,9 @@ fn disk_spill() -> Spill {
 
 /// Only a caller holding the write gate can move work past the shard lock.
 /// Borrow the actual cut so that it outlives the entire capture.
-/// `turn` was taken before the cut.
+/// `turn` was taken before the cut, as for [`freeze_dataset_at`].
 pub(crate) fn freeze_disk_at_cut(
-    turn: on_disk::Turn,
+    turn: &mut on_disk::Turn,
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
     cut: Option<&crate::write_gate::CutGuard>,
@@ -7414,7 +7415,7 @@ pub(crate) fn freeze_disk_at_cut(
 }
 
 fn freeze(
-    turn: on_disk::Turn,
+    turn: &mut on_disk::Turn,
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
     with_graphs: bool,
@@ -7432,7 +7433,7 @@ fn freeze(
         .clamp(1, 8);
     let how = (exclusive, turn.is_taken());
     let mut frozen = freeze_with_threads(store, index_store, with_graphs, spill, threads, how)?;
-    frozen.turn = turn;
+    frozen.turn = std::mem::take(turn);
     Ok(frozen)
 }
 
@@ -12368,10 +12369,17 @@ mod spill_tests {
 
     /// The image laid out with no spill.
     fn kept(store: &crate::store::Store) -> Vec<u8> {
-        freeze(on_disk::Turn::default(), store, None, true, None, false)
-            .unwrap()
-            .into_payload()
-            .unwrap()
+        freeze(
+            &mut on_disk::Turn::default(),
+            store,
+            None,
+            true,
+            None,
+            false,
+        )
+        .unwrap()
+        .into_payload()
+        .unwrap()
     }
 
     /// Keep the store unchanged across both captures. Comparing the whole
@@ -12830,7 +12838,7 @@ mod spill_tests {
             let _write = crate::write_gate::enter();
             let cut = crate::write_gate::cut();
             assert!(cut.is_none());
-            freeze_disk_at_cut(on_disk::Turn::default(), &store, None, cut.as_ref()).unwrap()
+            freeze_disk_at_cut(&mut on_disk::Turn::default(), &store, None, cut.as_ref()).unwrap()
         };
         assert_eq!(nested.worker_times.len(), 1);
         assert!(nested.into_payload().unwrap() == serial.into_payload().unwrap());
@@ -12988,7 +12996,7 @@ mod spill_tests {
             let _write = crate::write_gate::enter();
             let cut = crate::write_gate::cut();
             assert!(cut.is_none());
-            freeze_disk_at_cut(on_disk::Turn::default(), &store, None, cut.as_ref()).unwrap()
+            freeze_disk_at_cut(&mut on_disk::Turn::default(), &store, None, cut.as_ref()).unwrap()
         };
         assert_eq!(nested.worker_times.len(), 1);
         assert!(nested.into_payload().unwrap() == serial.into_payload().unwrap());
@@ -13369,7 +13377,7 @@ mod spill_tests {
         let dir = tempfile::tempdir().unwrap();
         let spill = spill(dir.path());
         let spilling = freeze(
-            on_disk::Turn::default(),
+            &mut on_disk::Turn::default(),
             &store,
             None,
             true,
@@ -13428,7 +13436,7 @@ mod spill_tests {
             ..spill(dir.path())
         };
         let spilling = freeze(
-            on_disk::Turn::default(),
+            &mut on_disk::Turn::default(),
             &store,
             None,
             true,
@@ -13467,7 +13475,7 @@ mod spill_tests {
             ..spill(dir.path())
         };
         let spilling = freeze(
-            on_disk::Turn::default(),
+            &mut on_disk::Turn::default(),
             &store,
             None,
             true,
@@ -13489,7 +13497,7 @@ mod spill_tests {
         let store = dataset();
         let dir = tempfile::tempdir().unwrap();
         let mut spilling = freeze(
-            on_disk::Turn::default(),
+            &mut on_disk::Turn::default(),
             &store,
             None,
             true,
@@ -13517,7 +13525,7 @@ mod spill_tests {
             ..spill(&dir.path().join("not-there"))
         };
         let image = freeze(
-            on_disk::Turn::default(),
+            &mut on_disk::Turn::default(),
             &store,
             None,
             true,
