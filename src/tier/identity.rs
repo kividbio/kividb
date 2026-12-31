@@ -17,6 +17,7 @@ use rustix::io::{Errno, retry_on_intr};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 const IDENTITY: &str = "identity";
@@ -132,7 +133,7 @@ impl TierDir {
     /// synced before it gets its name, and its name before this returns. No
     /// record in it can count as synced earlier. After an error there is no
     /// segment, its number is not used again, and its file is gone, or named in
-    /// the error.
+    /// the error. A panic once the file is there is such an error too.
     ///
     /// Waits for the disk, so the caller holds no shard, table, chunk or slot
     /// lock. One segment is made at a time, and the limit is raised under the
@@ -156,13 +157,14 @@ impl TierDir {
         let (name, temp) = segment_names(header.number);
         let new = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL;
         let mut file = step("segment create", || self.dir.open(&temp, new))?;
-        let made = (|| {
+        let made = catch_unwind(AssertUnwindSafe(|| {
             let dir = &self.dir.0;
             step("segment write", || file.write_all(&bytes))?;
             step("segment sync", || file.sync_all())?;
             step("segment rename", || Ok(renameat(dir, &temp, dir, &name)?))?;
             step("segment sync dir", || dir.sync_all())
-        })();
+        }))
+        .unwrap_or_else(|_| Err(io::Error::other("a panic while a segment was made")));
         if let Err(cause) = made {
             let kept = self.unlink_segment(header.number).is_err();
             return Err(NotMade {
@@ -452,6 +454,7 @@ pub(super) mod tests {
 
     thread_local! {
         static FAILING: Cell<[&'static str; 2]> = const { Cell::new([""; 2]) };
+        static PANICS: Cell<bool> = const { Cell::new(false) };
     }
 
     /// The steps of all threads, in order, while a test wants them.
@@ -460,6 +463,7 @@ pub(super) mod tests {
     pub(super) fn fail_at(step: &'static str) -> io::Result<()> {
         STEPS_TAKEN.lock().push((std::thread::current().id(), step));
         if FAILING.get().contains(&step) {
+            assert!(!PANICS.take(), "{step}, for the test");
             return Err(io::Error::other(step));
         }
         Ok(())
@@ -488,6 +492,12 @@ pub(super) mod tests {
         let result = run();
         FAILING.set([""; 2]);
         result
+    }
+
+    /// The first that fails does so by a panic.
+    pub(in crate::tier) fn with_panic<T>(steps: [&'static str; 2], run: impl FnOnce() -> T) -> T {
+        PANICS.set(true);
+        with_failing(steps, run)
     }
 
     fn tier() -> (tempfile::TempDir, TierDir) {
@@ -1120,6 +1130,22 @@ pub(super) mod tests {
             assert_eq!(names(&dir).last().unwrap(), "seg-5.dat", "{step}");
             take(&tier, 1);
         }
+    }
+
+    #[test]
+    fn a_panic_leaves_no_file_that_is_not_named() {
+        let (dir, tier) = tier();
+        for (number, step) in (0..).step_by(2).zip(&SEGMENT_STEPS[1..]) {
+            let made = with_panic([step; 2], || tier.create_segment(64, 64));
+            assert!(made.unwrap_err().leftover.is_none(), "{step}");
+            assert_eq!(names(&dir), ["identity"], "{step}");
+            let made = with_panic([step, "segment unlink"], || tier.create_segment(64, 64));
+            let leftover = made.unwrap_err().leftover.expect("its file is there");
+            assert_eq!(leftover.number, number + 1, "{step}");
+            assert_eq!(names(&dir).len(), 2, "{step}");
+            tier.unlink_segment(leftover.number).unwrap();
+        }
+        assert_eq!(tier.create_segment(64, 64).unwrap().0.number, 8);
     }
 
     #[test]

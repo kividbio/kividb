@@ -12,7 +12,7 @@ use super::identity::{NotMade, TierDir};
 use super::reads::{ReadLimits, Reads};
 use super::segment::{Batch, Segment, Segments, Synced};
 use super::sync::mpsc::{Receiver, Sender, channel};
-use super::sync::{Arc, Level, Mutex, Order};
+use super::sync::{Arc, Condvar, Level, Mutex, Order, wait_until};
 use super::{
     Buf, Completer, Completion, Expect, ExtentId, Record, SegmentStore, TierStats, completion,
 };
@@ -70,7 +70,8 @@ pub struct DiskStore {
     /// Syncs what [`SegmentStore::durable`] is asked for, and answers.
     syncer: Option<JoinHandle<()>>,
     /// Unlinks and closes the files of segments that are empty, for the
-    /// releases that empty them: those hold a shard's lock.
+    /// releases that empty them: those hold a shard's lock. Also makes the next
+    /// segment ahead of time.
     remover: Option<JoinHandle<()>>,
 }
 
@@ -303,9 +304,12 @@ struct Records<const GROUP: usize = 256, const GROUPS: usize = 256, const CHUNKS
     segments: Segments,
     /// Held while a record is copied, and not during I/O.
     open: Mutex<Open>,
-    /// Held while a segment is made: one at a time, by whoever needs it first.
-    /// Taken before `removing`.
-    making: Mutex<()>,
+    /// Held while an append makes a segment, but not while one is made ahead of
+    /// time: [`Next::UnderWay`] keeps others from making one then. Taken before
+    /// `removing`.
+    making: Mutex<Next>,
+    /// Notified when [`Next::UnderWay`] ends.
+    made: Condvar,
     /// Held while files are removed, so that whoever finds the disk full waits
     /// for one that is about to go.
     removing: Mutex<()>,
@@ -320,6 +324,52 @@ struct Records<const GROUP: usize = 256, const GROUPS: usize = 256, const CHUNKS
     events: Sender<Event>,
     remover: OnceLock<Thread>,
     stopped: AtomicBool,
+}
+
+/// The segment that comes into use after the one that is.
+#[derive(Default)]
+enum Next {
+    /// The append that needs it makes it: none was in use yet, or a panic ended
+    /// the thread that makes them ahead of time.
+    #[default]
+    None,
+    /// To be made ahead of time, once there is room for another file.
+    Wanted,
+    /// An append that needs it waits on `made`.
+    UnderWay,
+    /// Counts as a file.
+    Made(Arc<Segment>),
+    /// Not tried again ahead of time before `at`. An append does not wait for
+    /// that.
+    Failed { at: Instant, delay: Duration },
+}
+
+impl Next {
+    /// Leaves [`Next::Wanted`], for the one after it.
+    fn take(&mut self) -> Option<Arc<Segment>> {
+        match std::mem::replace(self, Next::Wanted) {
+            Next::Made(segment) => Some(segment),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+/// Ends [`Next::UnderWay`] when dropped, also by a panic, and wakes who waits
+/// for that.
+struct UnderWay<'a> {
+    making: &'a Mutex<Next>,
+    made: &'a Condvar,
+    then: Next,
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        *self.making.lock() = std::mem::take(&mut self.then);
+        self.made.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -352,6 +402,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             segments: Segments::default(),
             open: Mutex::default(),
             making: Mutex::default(),
+            made: Condvar::new(),
             removing: Mutex::default(),
             segment_len: options.segment_len,
             batch_len: options.batch_len,
@@ -407,16 +458,27 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
         if self.open_batch(len)? {
             return Ok(());
         }
-        let _one = self.making.lock();
+        let mut next = self.making.lock();
         let mut again = false;
         while !self.open_batch(len)? {
+            if matches!(*next, Next::UnderWay) {
+                next = wait_until(&self.made, next, None);
+                continue;
+            }
+            if let Some(segment) = next.take() {
+                self.use_segment(Some(segment));
+                continue;
+            }
             if !self.may_add_a_file() {
                 return Err(io::ErrorKind::StorageFull.into());
             }
             // The segment in use stays so until there is another: it may have
             // room for shorter records.
             match self.make_segment() {
-                Ok(segment) => self.use_segment(Some(segment)),
+                Ok(segment) => {
+                    *next = Next::Wanted;
+                    self.use_segment(Some(segment));
+                }
                 // The device is full, maybe of files that are empty.
                 Err(e) if e.kind() == io::ErrorKind::StorageFull && !again => {
                     again = true;
@@ -426,6 +488,56 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             }
         }
         Ok(())
+    }
+
+    /// Makes the next segment, if one is wanted and there is room for it.
+    /// Unlike an append, it removes nothing to make room. Gives the time left
+    /// until the next try.
+    ///
+    /// The delay grows, since each try uses up a number. There is no try while a
+    /// file is left that could not be removed, or they could fill the disk. That
+    /// file takes the room of a segment: at the bound an append can be refused
+    /// for it.
+    fn make_ahead(&self) -> Option<Duration> {
+        const SHORTEST: Duration = Duration::from_millis(100);
+        const LONGEST: Duration = Duration::from_secs(60);
+        let delay = {
+            let mut next = self.making.lock();
+            let delay = match *next {
+                Next::Wanted => SHORTEST,
+                Next::Failed { at, delay } => {
+                    let left = at.saturating_duration_since(Instant::now());
+                    if !left.is_zero() {
+                        return Some(left);
+                    }
+                    (delay * 2).min(LONGEST)
+                }
+                _ => return None,
+            };
+            let stopped = self.stopped.load(Relaxed);
+            if stopped || self.segments.has_leftovers() || !self.has_room() {
+                return None;
+            }
+            *next = Next::UnderWay;
+            delay
+        };
+        let mut under_way = UnderWay {
+            making: &self.making,
+            made: &self.made,
+            then: Next::None,
+        };
+        match self.make_segment() {
+            Ok(segment) => {
+                under_way.then = Next::Made(segment);
+                None
+            }
+            Err(e) => {
+                crate::log_throttled!(60, WARN, "tier: no segment made ahead of time: {e}");
+                let at = Instant::now() + delay;
+                under_way.then = Next::Failed { at, delay };
+                Some(delay)
+            }
+        }
     }
 
     fn make_segment(&self) -> io::Result<Arc<Segment>> {
@@ -493,12 +605,16 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
         }
     }
 
-    /// Whether `most_files` leaves room for another, after what is empty went.
+    /// Whether `most_files` leaves room for another.
+    fn has_room(&self) -> bool {
+        (self.segments.files() as u64) < self.most_files
+    }
+
+    /// The same, after what is empty went.
     fn may_add_a_file(&self) -> bool {
-        let below = || (self.segments.files() as u64) < self.most_files;
-        below() || {
+        self.has_room() || {
             self.remove_unused();
-            below()
+            self.has_room()
         }
     }
 
@@ -666,6 +782,10 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             })
     }
 
+    /// Also makes the next segment ahead of time, and tries again once files
+    /// went, since there may be room then. Nothing else in here may park the
+    /// thread, as a channel would: that would use up a wake.
+    ///
     /// Whoever lets go of an empty segment last does not say so. While one
     /// stays, this looks again after a delay that grows.
     fn remove_until_stopped(&self) {
@@ -673,13 +793,18 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
         const LONGEST: Duration = Duration::from_secs(5);
         let mut delay = SHORTEST;
         while !self.stopped.load(Relaxed) {
-            if self.remove_empty() {
-                delay = SHORTEST;
-                std::thread::park();
-            } else {
-                std::thread::park_timeout(delay);
-                delay = (delay * 2).min(LONGEST);
+            self.make_ahead();
+            let removed = self.remove_empty();
+            let retry = self.make_ahead();
+            let look = (!removed).then_some(delay);
+            match look.into_iter().chain(retry).min() {
+                Some(wait) => std::thread::park_timeout(wait),
+                None => std::thread::park(),
             }
+            delay = match removed {
+                true => SHORTEST,
+                false => (delay * 2).min(LONGEST),
+            };
         }
     }
 }
@@ -705,7 +830,7 @@ fn read(pinned: &Pinned) -> io::Result<Buf> {
 #[cfg(all(test, not(kividb_loom)))]
 mod tests {
     use super::*;
-    use crate::tier::identity::tests::{failing, failing_both, with_failing};
+    use crate::tier::identity::tests::{failing, failing_both, with_failing, with_panic};
     use crate::tier::memory::MemoryStore;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -825,6 +950,22 @@ mod tests {
             }
         }
 
+        /// Has `check` run before each segment is made, with how many there
+        /// were before. Gives that count.
+        fn check_making(
+            &mut self,
+            check: impl Fn(u64) -> Result<(), NotMade> + Send + Sync + 'static,
+        ) -> std::sync::Arc<AtomicU64> {
+            let asked = std::sync::Arc::new(AtomicU64::new(0));
+            let count = asked.clone();
+            let make = std::mem::replace(&mut self.records.make, Box::new(none));
+            self.records.make = Box::new(move || {
+                check(count.fetch_add(1, Relaxed))?;
+                make()
+            });
+            asked
+        }
+
         fn append(&self, key: u64, len: u32) -> io::Result<ExtentId> {
             self.records.append(&record(key, &payload(key, len)))
         }
@@ -898,6 +1039,24 @@ mod tests {
         }
     }
 
+    /// Has the next try be `left` from now. Gives when it was to be.
+    fn set_delay(records: &Few, left: Duration) -> Option<Instant> {
+        match &mut *records.making.lock() {
+            Next::Failed { at, .. } => Some(std::mem::replace(at, now() + left)),
+            _ => None,
+        }
+    }
+
+    /// Ends `remove_until_stopped`, also when a check fails.
+    struct Stop<'a>(&'a Few);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.stopped.store(true, Relaxed);
+            self.0.wake_remover();
+        }
+    }
+
     fn none() -> Result<(SegmentHeader, File), NotMade> {
         Err(io::Error::other("no segment").into())
     }
@@ -911,6 +1070,17 @@ mod tests {
         }
     }
 
+    /// Of the segments in a tier's directory.
+    fn file_names(path: &std::path::Path) -> Vec<String> {
+        let names = std::fs::read_dir(path).unwrap();
+        let mut names: Vec<String> = names
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != "identity")
+            .collect();
+        names.sort();
+        names
+    }
+
     struct Tier {
         path: tempfile::TempDir,
         store: DiskStore,
@@ -921,6 +1091,18 @@ mod tests {
             let path = tempfile::tempdir().unwrap();
             let dir = TierDir::create(path.path()).unwrap();
             let store = DiskStore::new(dir, options, |_| true).unwrap();
+            Tier { path, store }
+        }
+
+        /// `run` is given what the thread `kividb-tier` is to run.
+        fn with_remover(options: Options, run: fn(Run)) -> Self {
+            let path = tempfile::tempdir().unwrap();
+            let dir = TierDir::create(path.path()).unwrap();
+            let start = |name: &str, given: Run| match name {
+                "kividb-tier" => spawn(name, Box::new(move || run(given))),
+                _ => spawn(name, given),
+            };
+            let store = DiskStore::start(dir, options, |_| true, start).unwrap();
             Tier { path, store }
         }
 
@@ -954,13 +1136,33 @@ mod tests {
             self.store.read_now(pinned, now()).map(|buf| buf.to_vec())
         }
 
+        /// Waits while one is under way. The guard keeps the state as it is.
+        fn next(&self) -> crate::tier::sync::MutexGuard<'_, Next> {
+            let records = &self.store.records;
+            let mut next = records.making.lock();
+            while matches!(*next, Next::UnderWay) {
+                next = wait_until(&records.made, next, None);
+            }
+            next
+        }
+
+        fn wait_for_next(&self) {
+            let until = now() + Duration::from_secs(20);
+            while !matches!(*self.next(), Next::Made(_) | Next::Failed { .. }) {
+                assert!(now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Without the one that is made ahead of time.
         fn files(&self) -> Vec<String> {
-            let names = std::fs::read_dir(self.path.path()).unwrap();
-            let mut names: Vec<String> = names
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .filter(|name| name != "identity")
-                .collect();
-            names.sort();
+            let next = self.next();
+            let ahead = match &*next {
+                Next::Made(segment) => format!("seg-{}.dat", segment.header().number),
+                _ => String::new(),
+            };
+            let mut names = file_names(self.path.path());
+            names.retain(|name| *name != ahead);
             names
         }
 
@@ -1176,7 +1378,8 @@ mod tests {
 
     #[test]
     fn a_segment_that_cannot_be_made_fails_the_append_that_needs_it() {
-        let tier = Tier::new(SMALL);
+        // None is made ahead of time.
+        let tier = Tier::with_remover(SMALL, drop);
         let steps = [
             "segment create",
             "segment write",
@@ -1709,6 +1912,526 @@ mod tests {
         tier.wait_for_files(&[]);
     }
 
+    #[test]
+    fn an_append_goes_on_in_the_segment_made_ahead_of_time() {
+        let mut fake = Fake::new(SMALL);
+        let asked = fake.check_making(|_| Ok(()));
+        fake.records.make_ahead();
+        assert_eq!(asked.load(Relaxed), 0, "none is in use yet");
+        for key in 0..20 {
+            let id = fake.append(key, 700).unwrap();
+            assert_eq!(asked.load(Relaxed), key + 1, "it made the first one only");
+            assert_eq!(fake.segment(id).0.header().number, key);
+            for _ in 0..3 {
+                assert_eq!(fake.records.make_ahead(), None);
+            }
+            assert_eq!(asked.load(Relaxed), key + 2);
+            assert_eq!(fake.records.stats().disk_bytes, fake.file_bytes());
+            fake.check(id, key, 700);
+        }
+    }
+
+    #[test]
+    fn a_segment_made_ahead_of_time_is_used_at_the_bound() {
+        let mut fake = Fake::new(at_most(2));
+        let asked = fake.check_making(|_| Ok(()));
+        let state = |fake: &Fake| (asked.load(Relaxed), fake.records.segments.files());
+        let a = fake.append(1, 700).unwrap();
+        fake.records.make_ahead();
+        assert_eq!(state(&fake), (2, 2), "at the bound");
+        let b = fake.append(2, 700).unwrap();
+        for _ in 0..3 {
+            assert_eq!(fake.records.make_ahead(), None);
+            assert_eq!(kind(fake.append(3, 700)), StorageFull);
+        }
+        assert_eq!(state(&fake), (2, 2));
+
+        fake.records.release(a, 700);
+        assert_eq!(fake.records.make_ahead(), None, "it removes nothing");
+        assert_eq!(state(&fake), (2, 2));
+        assert!(fake.records.remove_empty());
+        fake.records.make_ahead();
+        assert_eq!(state(&fake), (3, 2));
+        let c = fake.append(3, 700).unwrap();
+        assert_eq!(state(&fake), (3, 2));
+        fake.check(b, 2, 700);
+        fake.check(c, 3, 700);
+    }
+
+    /// At a bound that is reached all the time, and with tries that fail and may
+    /// leave a file.
+    #[test]
+    fn no_append_is_refused_for_what_is_made_ahead_of_time() {
+        let (mut refused, mut failed) = (0, 0);
+        for seed in 0..60 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let options = at_most(rng.gen_range(1..5));
+            let (mut with, without) = (Fake::new(options), Fake::new(options));
+            let fails = std::sync::Arc::new(AtomicU64::new(0));
+            let (failing, files) = (fails.clone(), with.files.clone());
+            with.check_making(move |asked| {
+                let header = SegmentHeader {
+                    region: 64,
+                    align: 64,
+                    number: 1 << 32 | asked,
+                    tier_id: [7; 16],
+                };
+                let leftover = match failing.load(Relaxed) {
+                    0 => return Ok(()),
+                    1 => None,
+                    _ => {
+                        let file = tempfile::tempfile()?;
+                        file.set_len(64)?;
+                        files.lock().insert(header.number, file);
+                        Some(header)
+                    }
+                };
+                let cause = io::Error::other("not made");
+                Err(NotMade { cause, leftover })
+            });
+            let mut kept: Vec<(ExtentId, ExtentId, u64, u32)> = Vec::new();
+            for key in 0..300 {
+                if rng.gen_bool(0.6) && kept.len() < 60 {
+                    let len = rng.gen_range(0..=MAX);
+                    match (with.append(key, len), without.append(key, len)) {
+                        (Ok(a), Ok(b)) => kept.push((a, b, key, len)),
+                        (Err(a), Err(b)) => {
+                            assert_eq!((a.kind(), b.kind()), (StorageFull, StorageFull));
+                            refused += 1;
+                        }
+                        (a, b) => panic!("seed {seed}, key {key}: {a:?}, else {b:?}"),
+                    }
+                } else if !kept.is_empty() {
+                    let (a, b, key, len) = kept.swap_remove(rng.gen_range(0..kept.len()));
+                    with.check(a, key, len);
+                    with.records.release(a, len);
+                    without.records.release(b, len);
+                }
+                if rng.gen_bool(0.3) {
+                    with.records.remove_empty();
+                    without.records.remove_empty();
+                }
+                if rng.gen_bool(0.5) {
+                    set_delay(&with.records, Duration::ZERO);
+                    fails.store(rng.gen_range(0..4), Relaxed);
+                    failed += with.records.make_ahead().is_some() as u32;
+                    fails.store(0, Relaxed);
+                }
+                assert!(with.records.segments.files() as u64 <= with.records.most_files);
+                assert_eq!(with.records.segments.files(), with.numbers().len());
+                assert_eq!(with.records.stats().disk_bytes, with.file_bytes());
+            }
+        }
+        assert!(refused > 100 && failed > 100, "{refused}, {failed}");
+    }
+
+    #[test]
+    fn a_failure_ahead_of_time_is_tried_again_after_a_growing_delay() {
+        let mut fake = Fake::new(SMALL);
+        let fails = std::sync::Arc::new(AtomicBool::new(false));
+        let failing = fails.clone();
+        let asked = fake.check_making(move |_| match failing.load(Relaxed) {
+            true => Err(io::Error::other("not made").into()),
+            false => Ok(()),
+        });
+        const HOUR: Duration = Duration::from_secs(3600);
+        let records = &fake.records;
+        for round in 0..2 {
+            fake.append(round, 700).unwrap();
+            fails.store(true, Relaxed);
+            let before = asked.load(Relaxed);
+            let mut delays = Vec::new();
+            for tries in 1..=12 {
+                let began = now();
+                let delay = records.make_ahead().unwrap();
+                let at = set_delay(records, HOUR).unwrap();
+                assert!((began + delay..=now() + delay).contains(&at));
+                for _ in 0..10 {
+                    assert!(records.make_ahead().unwrap() > HOUR / 2);
+                }
+                assert_eq!(asked.load(Relaxed) - before, tries, "one for each delay");
+                delays.push(delay.as_millis());
+                set_delay(records, Duration::ZERO);
+            }
+            assert_eq!(delays[..4], [100, 200, 400, 800]);
+            assert_eq!(delays[9..], [51_200, 60_000, 60_000]);
+
+            set_delay(records, HOUR);
+            fake.append(10 + round, 10).expect("it needs none");
+            assert_eq!(kind(fake.append(99, 700)), io::ErrorKind::Other);
+            fails.store(false, Relaxed);
+            let before = asked.load(Relaxed);
+            fake.append(20 + round, 700).unwrap();
+            assert_eq!(asked.load(Relaxed) - before, 1);
+        }
+        // The one that the append made ended the delays.
+        assert_eq!(records.make_ahead(), None);
+        assert!(matches!(*records.making.lock(), Next::Made(_)));
+    }
+
+    /// Or each try could leave one.
+    #[test]
+    fn a_file_left_ahead_of_time_is_removed_before_the_next_try() {
+        let mut fake = Fake::new(at_most(8));
+        let kept = std::sync::Arc::new(AtomicBool::new(true));
+        let keep = kept.clone();
+        fake.records.unlink = Box::new(move |_| match keep.load(Relaxed) {
+            true => Err(io::Error::other("not removed")),
+            false => Ok(()),
+        });
+        let asked = fake.check_making(|asked| {
+            let leftover = SegmentHeader {
+                region: 64,
+                align: 64,
+                number: 1 << 32 | asked,
+                tier_id: [7; 16],
+            };
+            match asked {
+                0 | 3.. => Ok(()),
+                _ => Err(NotMade {
+                    cause: io::Error::other("not made"),
+                    leftover: Some(leftover),
+                }),
+            }
+        });
+        fake.append(1, 700).unwrap();
+        assert!(fake.records.make_ahead().is_some());
+        for _ in 0..10 {
+            set_delay(&fake.records, Duration::ZERO);
+            assert!(!fake.records.remove_empty());
+            assert_eq!(fake.records.make_ahead(), None, "nothing to wait for");
+        }
+        assert_eq!((asked.load(Relaxed), fake.records.segments.files()), (2, 2));
+        kept.store(false, Relaxed);
+        assert!(fake.records.remove_empty());
+        assert!(fake.records.make_ahead().is_some());
+        assert!(fake.records.remove_empty());
+        set_delay(&fake.records, Duration::ZERO);
+        fake.records.make_ahead();
+        assert_eq!((asked.load(Relaxed), fake.records.segments.files()), (4, 2));
+    }
+
+    /// The only refusal there would not be with nothing made ahead of time.
+    #[test]
+    fn a_file_left_ahead_of_time_takes_the_room_of_a_segment() {
+        for ahead in [false, true] {
+            let mut fake = Fake::new(at_most(2));
+            let kept = std::sync::Arc::new(AtomicBool::new(true));
+            let (keep, fails) = (kept.clone(), ahead);
+            fake.records.unlink = Box::new(move |_| match keep.load(Relaxed) {
+                true => Err(io::Error::other("not removed")),
+                false => Ok(()),
+            });
+            fake.check_making(move |asked| {
+                let leftover = SegmentHeader {
+                    region: 64,
+                    align: 64,
+                    number: 1 << 32,
+                    tier_id: [7; 16],
+                };
+                match asked {
+                    1 if fails => Err(NotMade {
+                        cause: io::Error::other("not made"),
+                        leftover: Some(leftover),
+                    }),
+                    _ => Ok(()),
+                }
+            });
+            fake.append(1, 700).unwrap();
+            if ahead {
+                fake.records.make_ahead();
+                assert_eq!(kind(fake.append(2, 700)), StorageFull);
+                fake.append(3, 10).expect("it needs none");
+                kept.store(false, Relaxed);
+            }
+            fake.append(2, 700).unwrap();
+            assert_eq!(fake.records.segments.files(), 2);
+        }
+    }
+
+    /// Neither a removal nor a stop.
+    #[test]
+    fn the_delay_after_a_failure_holds_nothing_up() {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut fake = Fake::new(SMALL);
+        let asked = fake.check_making(|asked| match asked {
+            2.. => Err(io::Error::other("not made").into()),
+            _ => Ok(()),
+        });
+        let id = fake.append(1, 700).unwrap();
+        fake.append(2, 700).unwrap();
+        let records = &fake.records;
+        records.make_ahead().unwrap();
+        set_delay(records, MINUTE).unwrap();
+        std::thread::scope(|scope| {
+            let remover = scope.spawn(|| records.remove_until_stopped());
+            records.remover.set(remover.thread().clone()).unwrap();
+            let stop = Stop(records);
+            let wait_for = |done: &dyn Fn() -> bool| {
+                let until = now() + MINUTE / 3;
+                while !done() {
+                    assert!(now() < until);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            // At rest by then.
+            std::thread::sleep(Duration::from_millis(50));
+            records.release(id, 700);
+            wait_for(&|| fake.numbers() == [1]);
+            drop(stop);
+            wait_for(&|| remover.is_finished());
+        });
+        assert_eq!(asked.load(Relaxed), 3, "no try before its time");
+    }
+
+    #[test]
+    fn the_thread_tries_again_by_itself() {
+        let mut fake = Fake::new(SMALL);
+        let (tells, told) = channel();
+        fake.check_making(move |asked| {
+            tells.send(now()).unwrap();
+            match asked {
+                1 | 2 => Err(io::Error::other("not made").into()),
+                _ => Ok(()),
+            }
+        });
+        fake.append(1, 700).unwrap();
+        let records = &fake.records;
+        std::thread::scope(|scope| {
+            let remover = scope.spawn(|| records.remove_until_stopped());
+            records.remover.set(remover.thread().clone()).unwrap();
+            let _stop = Stop(records);
+            let wait = || told.recv_timeout(Duration::from_secs(20)).unwrap();
+            let times = [(); 4].map(|()| wait());
+            assert!(times[2] - times[1] >= Duration::from_millis(100));
+            assert!(times[3] - times[2] >= Duration::from_millis(200));
+        });
+        assert!(told.try_recv().is_err(), "no other try");
+        assert!(matches!(*records.making.lock(), Next::Made(_)));
+    }
+
+    /// The one made ahead of time waits for the lock. The receiver is told once
+    /// it is under way.
+    fn held_ahead(
+        fake: &mut Fake,
+        then: fn() -> Result<(), NotMade>,
+    ) -> (std::sync::Arc<AtomicU64>, Arc<Mutex<()>>, Receiver<()>) {
+        let (tells, told) = channel();
+        let gate = Arc::new(Mutex::new(()));
+        // Not a channel: waiting for one would use up a wake of the thread.
+        let waits = gate.clone();
+        let asked = fake.check_making(move |asked| {
+            if asked != 1 {
+                return Ok(());
+            }
+            tells.send(()).unwrap();
+            drop(waits.lock());
+            then()
+        });
+        (asked, gate, told)
+    }
+
+    /// One that has room goes on.
+    #[test]
+    fn appends_wait_for_the_segment_that_is_under_way() {
+        type Then = fn() -> Result<(), NotMade>;
+        let ends: [(Then, u64); 2] = [
+            (|| Ok(()), 2),
+            (|| Err(io::Error::other("not made").into()), 3),
+        ];
+        for (then, in_all) in ends {
+            let mut fake = Fake::new(SMALL);
+            let (asked, gate, under_way) = held_ahead(&mut fake, then);
+            fake.append(0, 500).unwrap();
+            let (records, done) = (&fake.records, &AtomicUsize::new(0));
+            let ids = std::thread::scope(|scope| {
+                let held = gate.lock();
+                scope.spawn(|| records.make_ahead());
+                under_way.recv_timeout(Duration::from_secs(20)).unwrap();
+                fake.records
+                    .append(&record(1, &payload(1, 100)))
+                    .expect("it has room");
+                let waiting = [2, 3, 4].map(|key| {
+                    scope.spawn(move || {
+                        let id = records.append(&record(key, &payload(key, 200)));
+                        done.fetch_add(1, Relaxed);
+                        (id.unwrap(), key)
+                    })
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!((done.load(Relaxed), asked.load(Relaxed)), (0, 2));
+                let next = records.making.try_lock().expect("held by nobody");
+                assert!(matches!(*next, Next::UnderWay));
+                drop(next);
+                drop(held);
+                waiting.map(|append| append.join().unwrap())
+            });
+            // They share one.
+            assert_eq!(asked.load(Relaxed), in_all);
+            for (id, key) in ids {
+                assert_eq!(fake.segment(id).0.header().number, 1);
+                fake.check(id, key, 200);
+            }
+        }
+    }
+
+    /// Records of 700 bytes have a segment each.
+    #[test]
+    fn threads_claim_each_segment_once() {
+        let mut fake = Fake::new(SMALL);
+        let asked = fake.check_making(|asked| match asked % 5 {
+            4 => Err(io::Error::other("not made").into()),
+            _ => Ok(()),
+        });
+        let (records, done) = (&fake.records, AtomicBool::new(false));
+        let append = |key| {
+            loop {
+                match records.append(&record(key, &payload(key, 700))) {
+                    Ok(id) => return (id, key),
+                    Err(e) => assert_eq!(e.to_string(), "not made"),
+                }
+            }
+        };
+        let ids: Vec<(ExtentId, u64)> = std::thread::scope(|scope| {
+            let maker = scope.spawn(|| {
+                while !done.load(Relaxed) {
+                    records.make_ahead();
+                    set_delay(records, Duration::ZERO);
+                }
+            });
+            let threads = [0, 10, 20, 30, 40, 50].map(|first| {
+                let keys = first..first + 10;
+                scope.spawn(|| keys.map(&append).collect::<Vec<_>>())
+            });
+            let ids = threads.map(|thread| thread.join().unwrap());
+            done.store(true, Relaxed);
+            maker.join().unwrap();
+            ids.concat()
+        });
+        let number = |&(id, _): &(ExtentId, u64)| fake.segment(id).0.header().number;
+        let mut used: Vec<_> = ids.iter().map(number).collect();
+        used.sort_unstable();
+        used.dedup();
+        assert_eq!(used.len(), ids.len());
+        let made = fake.numbers().len();
+        assert!((ids.len()..=ids.len() + 1).contains(&made), "{made}");
+        assert!(asked.load(Relaxed) >= made as u64);
+        ids.iter().for_each(|&(id, key)| fake.check(id, key, 700));
+    }
+
+    #[test]
+    fn a_panic_ahead_of_time_leaves_nobody_waiting() {
+        let mut fake = Fake::new(at_most(3));
+        let (asked, gate, under_way) = held_ahead(&mut fake, || panic!("for the test"));
+        let first = fake.append(1, 700).unwrap();
+        let records = &fake.records;
+        std::thread::scope(|scope| {
+            let held = gate.lock();
+            let remover = scope.spawn(|| records.remove_until_stopped());
+            records.remover.set(remover.thread().clone()).unwrap();
+            under_way.recv_timeout(Duration::from_secs(20)).unwrap();
+            let waiting = scope.spawn(|| records.append(&record(2, &payload(2, 700))));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiting.is_finished());
+            drop(held);
+            assert!(remover.join().is_err());
+            waiting.join().unwrap().unwrap();
+        });
+        fake.records.release(first, 700);
+        // The appends remove what is empty once they are at the bound.
+        for key in 3..10 {
+            let id = fake.append(key, 700).unwrap();
+            fake.check(id, key, 700);
+            fake.records.release(id, 700);
+        }
+        assert_eq!(asked.load(Relaxed), 10);
+        assert!(records.segments.files() <= 3);
+    }
+
+    /// Also where the file that is left takes the last room.
+    #[test]
+    fn a_step_that_fails_ahead_of_time_fails_no_append() {
+        type Fails = fn(Run);
+        let fails: [Fails; 8] = [
+            |run| with_failing(["segment create"; 2], run),
+            |run| with_failing(["segment write"; 2], run),
+            |run| with_failing(["segment sync"; 2], run),
+            |run| with_failing(["segment rename"; 2], run),
+            |run| with_failing(["segment sync dir"; 2], run),
+            |run| with_panic(["segment sync dir"; 2], run),
+            |run| with_failing(["segment sync dir", "segment unlink"], run),
+            |run| with_panic(["segment sync dir", "segment unlink"], run),
+        ];
+        for (n, fails) in (0..).zip(fails) {
+            let tier = Tier::with_remover(at_most(2), fails);
+            let a = tier.append(1, 700).unwrap();
+            tier.wait_for_next();
+            assert!(matches!(*tier.next(), Next::Failed { .. }), "{n}");
+            let left: &[&str] = if n >= 6 { &["seg-1.dat"] } else { &[] };
+            assert_eq!(tier.files(), [&["seg-0.dat"], left].concat(), "{n}");
+            assert_eq!(tier.store.records.segments.files(), 1 + left.len(), "{n}");
+            let b = tier.append(2, 700).unwrap();
+            for (id, key) in [(a, 1), (b, 2)] {
+                assert_eq!(tier.read(id, key, 700).unwrap(), payload(key, 700));
+            }
+            // A number that failed is not used again.
+            let files = tier.files();
+            assert_eq!(files.len(), 2, "{n}: {files:?}");
+            assert!(!files.contains(&"seg-1.dat".into()), "{n}: {files:?}");
+            tier.store.durable(&[a, b]).wait().unwrap();
+        }
+    }
+
+    /// A start that recovers is to unlink it, which is done by hand here.
+    #[test]
+    fn a_store_that_stops_leaves_the_segment_it_did_not_use() {
+        let tier = Tier::new(SMALL);
+        assert!(tier.files().is_empty() && matches!(*tier.next(), Next::None));
+        tier.append(1, 10).unwrap();
+        tier.wait_for_next();
+        let Tier { path, store } = tier;
+        drop(store);
+        assert_eq!(file_names(path.path()), ["seg-0.dat", "seg-1.dat"]);
+        let left = std::fs::read(path.path().join("seg-1.dat")).unwrap();
+        assert_eq!(left.len(), 64);
+        assert_eq!(SegmentHeader::decode(&left).unwrap().number, 1);
+        let refused = TierDir::open(path.path()).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+
+        for name in file_names(path.path()) {
+            std::fs::remove_file(path.path().join(name)).unwrap();
+        }
+        let dir = TierDir::open(path.path()).unwrap();
+        let store = DiskStore::new(dir, SMALL, |_| true).unwrap();
+        let tier = Tier { path, store };
+        tier.append(1, 10).unwrap();
+        assert_eq!(tier.files(), ["seg-1024.dat"]);
+    }
+
+    #[test]
+    fn a_store_stops_once_the_segment_under_way_is_made() {
+        let mut fake = Fake::new(SMALL);
+        let (asked, gate, under_way) = held_ahead(&mut fake, || Ok(()));
+        let records = &fake.records;
+        std::thread::scope(|scope| {
+            let held = gate.lock();
+            let remover = scope.spawn(|| records.remove_until_stopped());
+            records.remover.set(remover.thread().clone()).unwrap();
+            fake.records.append(&record(1, &payload(1, 700))).unwrap();
+            under_way.recv_timeout(Duration::from_secs(20)).unwrap();
+            // As a store that is dropped does.
+            drop(Stop(records));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!remover.is_finished());
+            drop(held);
+            remover.join().unwrap();
+        });
+        assert_eq!(asked.load(Relaxed), 2);
+        *records.making.lock() = Next::Wanted;
+        assert_eq!(records.make_ahead(), None);
+        assert_eq!(asked.load(Relaxed), 2, "none once it stops");
+    }
+
     /// The bound is far off: the device is what is full.
     #[test]
     fn a_full_device_gets_back_the_segment_in_use_once_that_is_empty() {
@@ -1887,7 +2610,8 @@ mod tests {
         assert_eq!((stats.records, stats.live_bytes), (0, 0));
         tier.store.records.use_segment(None);
         tier.wait_for_files(&[]);
-        assert_eq!(tier.store.stats().disk_bytes, 0);
+        tier.wait_for_next();
+        assert_eq!(tier.store.stats().disk_bytes, 64, "made ahead of time");
     }
 
     /// What the engine calls with a shard locked waits for no append, though
@@ -2275,6 +2999,16 @@ pub(super) mod loom_tests {
         records: u32,
         run: impl Fn(Arc<Few>, Receiver<Event>) + Send + Sync + 'static,
     ) {
+        explore_failing(preemptions, records, None, run);
+    }
+
+    /// The segment asked for after `fails` others is not made.
+    fn explore_failing(
+        preemptions: Option<usize>,
+        records: u32,
+        fails: Option<u64>,
+        run: impl Fn(Arc<Few>, Receiver<Event>) + Send + Sync + 'static,
+    ) {
         // Written over in each run, by segments that have other numbers: a
         // record of an earlier run is not taken for one of this.
         let files = std::sync::Arc::new([(); 2].map(|()| tempfile::tempfile().unwrap()));
@@ -2290,7 +3024,11 @@ pub(super) mod loom_tests {
         model.max_branches = 10_000;
         model.check(move || {
             let (files, numbers) = (files.clone(), numbers.clone());
+            let asked = AtomicU64::new(0);
             let make = move || {
+                if Some(asked.fetch_add(1, Relaxed)) == fails {
+                    return Err(io::Error::other("not made").into());
+                }
                 let number = numbers.fetch_add(1, Relaxed);
                 let header = SegmentHeader {
                     region: 64,
@@ -2422,6 +3160,105 @@ pub(super) mod loom_tests {
             records.release(ExtentId(1), LEN);
             records.release(id, LEN);
             append(&records, 4).unwrap();
+        });
+    }
+
+    #[test]
+    fn an_append_makes_none_beside_one_made_ahead_of_time() {
+        explore(Some(3), 1, |records, _events| {
+            let first = append(&records, 1).unwrap();
+            let maker = {
+                let records = records.clone();
+                thread::spawn(move || records.make_ahead())
+            };
+            let second = append(&records, 2).unwrap();
+            maker.join().unwrap();
+            assert_eq!(records.segments.files(), 2);
+            check(&records, pin(&records, first, 1), 1);
+            check(&records, pin(&records, second, 2), 2);
+            let full = append(&records, 3).unwrap_err();
+            assert_eq!(full.kind(), io::ErrorKind::StorageFull);
+        });
+    }
+
+    #[test]
+    fn two_appends_do_not_share_the_segment_made_ahead_of_time() {
+        explore(Some(3), 1, |records, _events| {
+            append(&records, 1).unwrap();
+            records.make_ahead();
+            assert_eq!(records.segments.files(), 2);
+            let other = {
+                let records = records.clone();
+                thread::spawn(move || append(&records, 2))
+            };
+            let mine = append(&records, 3);
+            let (id, key) = match (mine, other.join().unwrap()) {
+                (Ok(id), Err(_)) => (id, 3),
+                (Err(_), Ok(id)) => (id, 2),
+                both => panic!("{both:?}"),
+            };
+            assert_eq!(records.segments.files(), 2);
+            check(&records, pin(&records, id, key), key);
+        });
+    }
+
+    #[test]
+    fn a_removal_leaves_room_for_one_segment() {
+        explore(Some(2), 1, |records, _events| {
+            let first = append(&records, 1).unwrap();
+            let thread = {
+                let records = records.clone();
+                thread::spawn(move || {
+                    records.make_ahead();
+                    records.remove_empty();
+                    records.make_ahead();
+                    assert!(records.segments.files() <= 2);
+                })
+            };
+            let second = append(&records, 2).unwrap();
+            records.release(first, LEN);
+            thread.join().unwrap();
+            assert!(records.segments.files() <= 2);
+            check(&records, pin(&records, second, 2), 2);
+            records.remove_empty();
+            append(&records, 3).unwrap();
+        });
+    }
+
+    /// Two appends, and room for one of them.
+    #[test]
+    fn who_waits_for_the_segment_under_way_is_woken() {
+        explore(Some(2), 1, |records, _events| {
+            append(&records, 1).unwrap();
+            let maker = {
+                let records = records.clone();
+                thread::spawn(move || records.make_ahead())
+            };
+            let other = {
+                let records = records.clone();
+                thread::spawn(move || append(&records, 2).is_ok())
+            };
+            let mine = append(&records, 3).is_ok();
+            assert!(mine != other.join().unwrap());
+            maker.join().unwrap();
+            assert_eq!(records.segments.files(), 2);
+        });
+    }
+
+    /// The append has the error only if it asked for the segment itself.
+    #[test]
+    fn who_waits_for_a_segment_that_is_not_made_makes_it() {
+        explore_failing(Some(3), 1, Some(1), |records, _events| {
+            append(&records, 1).unwrap();
+            let maker = {
+                let records = records.clone();
+                thread::spawn(move || records.make_ahead().is_some())
+            };
+            let second = append(&records, 2);
+            assert!(maker.join().unwrap() == second.is_ok());
+            let id = second.or_else(|_| append(&records, 2)).unwrap();
+            check(&records, pin(&records, id, 2), 2);
+            assert_eq!(records.segments.files(), 2);
         });
     }
 

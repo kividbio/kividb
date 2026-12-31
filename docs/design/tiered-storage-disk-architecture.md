@@ -88,6 +88,7 @@ Recovery uses the engine's snapshot, which names each record by its exact locati
 - File names come from numbers, never from user input.
 - Records are immutable. The active segment is append-only, and written bytes never change while any slot, pin or link can reach the file. A file is reused for a new segment, under a new number, only while the module holds its only link (Accepted).
 - A new or reused file is written under a temporary name and renamed to its segment name only after its header, with its number, is synced. A file with a segment name therefore always carries a matching header (Proposed). The tier directory is synced after the rename, before any record in the file counts as synced (Accepted).
+- One segment is made ahead of time, off the `append` that needs it (Accepted, #1277; [details §3.2](tiered-storage-disk-specification.md#32-segments-and-files)).
 - Compaction moves a slot to a copy; the id stays, and entries are not touched (§9).
 
 **Locking (Accepted by the engine side).** The engine review accepted the rules and the table below. They are not validated: Loom validation is a gate (§13.5).
