@@ -5550,7 +5550,7 @@ See [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md) for what to check before 
 
 ## [1.2.3] - 2026-12-31
 
-See [docs/releases/v1.2.3.md](docs/releases/v1.2.3.md) for what to do when upgrading.
+See the [release page](https://github.com/kividbio/kividb/releases/tag/v1.2.3) for what to do when upgrading.
 KiviDB 1.3.2 has the same fixes.
 
 ### Fixed
