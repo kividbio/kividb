@@ -7,6 +7,40 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.3.3] - unreleased
+
+See [docs/releases/v1.3.3.md](docs/releases/v1.3.3.md) for who should upgrade.
+
+### Added
+
+- **`GEOSEARCH` and `GEOSEARCHSTORE` take `BYPOLYGON`**, as Valkey 9 does:
+  the members inside a polygon of three corners or more, with distances in
+  metres from the middle of its corners.
+
+### Fixed
+
+- **`CLIENT TRACKING ... REDIRECT` takes the client's own id**, as in Redis: a RESP2
+  connection tracks, redirects to itself and subscribes to `__redis__:invalidate`,
+  as the client-side cache of cashews does.
+- **`CLIENT KILL` of a client answers once its connection has ended**, on Linux. Whoever
+  reads the answer finds it closed at once, as with Redis: clients that look at their
+  socket before they use it, as phpredis does, connect again or report it there. A
+  replica's link, and the client's own connection, end after the answer.
+- **A connection of a restricted ACL user that ends with a reset is counted no more.**
+  While such users are connected, every command asks the ACL more.
+- **ACL: a key or channel pattern may be empty.** `~`, `%R~`, `%W~` and `&` match
+  the empty name only, as in Redis, and `ACL CAT <category>` names commands in lower
+  case.
+- **`SLOWLOG GET` entries have eight elements**, as in Redis 8.10. The eighth, the CPU
+  time, is 0: not measured.
+- **`VADD` of an element the set holds keeps its attributes**, as in Redis, unless
+  `SETATTR` gives others; `SETATTR ""` takes them away.
+- **`GEOPOS` answers a null array for a member that is not there** over RESP2 (`*-1`),
+  as Redis does.
+- **`INFO all` and `INFO everything` count `keysizes` each time** where the keyspace is
+  small (up to 32,768 buckets, about as many keys). A larger one gives a count up to 10
+  seconds old.
+
 ## [1.3.2] - 2026-12-30
 
 See [docs/releases/v1.3.2.md](docs/releases/v1.3.2.md) for what to do when upgrading.
