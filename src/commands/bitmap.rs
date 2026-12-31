@@ -501,6 +501,11 @@ fn cmd_bitrangeintarray(ctx: &mut Ctx) -> Vec<u8> {
     // The range, cut to the string as BITPOS cuts one with an explicit end.
     let len = bytes.len() as i64;
     let total = if bit_mode { len * 8 } else { len };
+    // Both from the end and the wrong way round: nothing, also where the cut
+    // below would put them on the first byte.
+    if start < 0 && end < 0 && start > end {
+        return resp_array(Vec::new());
+    }
     let (mut start, mut end) = (start, end);
     if start < 0 {
         start += total;
