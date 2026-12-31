@@ -5989,6 +5989,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     ))
                 }
                 "SET" => {
+                    let started = std::time::Instant::now();
+                    let slowlog_was_off = ctx.slowlog.threshold_us() == u64::MAX;
                     // CONFIG SET parameter value [parameter value ...]
                     if cmd.len() < 4 {
                         return Some(resp_error(
@@ -6110,6 +6112,17 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                                 ctx.repl_state.set_requirepass(text);
                             }
                             return Some(reply);
+                        }
+                    }
+                    // While the slow log is off, the connections do not time
+                    // the commands they run in line (`blocking`): the one that
+                    // turns it on is logged here, as Redis does.
+                    if slowlog_was_off && ctx.blocking.is_some() {
+                        let took = started.elapsed().as_micros() as u64;
+                        if took >= ctx.slowlog.threshold_us() {
+                            let client = ctx.client_registry.get(ctx.client_id);
+                            let name = client.map(|c| c.name.clone()).unwrap_or_default();
+                            ctx.slowlog.record(&ctx.cmd, took, ctx.peer_addr, name);
                         }
                     }
                     Some(resp_simple("OK"))

@@ -19,6 +19,8 @@ See [docs/releases/v1.3.3.md](docs/releases/v1.3.3.md) for who should upgrade.
 
 ### Fixed
 
+- **The `CONFIG SET` that turns the slow log on is logged**, as in Redis, when its time
+  reaches the new `slowlog-log-slower-than`.
 - **`CLIENT TRACKING ... REDIRECT` takes the client's own id**, as in Redis: a RESP2
   connection tracks, redirects to itself and subscribes to `__redis__:invalidate`,
   as the client-side cache of cashews does.
