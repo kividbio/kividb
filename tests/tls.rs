@@ -901,6 +901,9 @@ fn config_set_port_closes_and_opens_it_on_both_io_models() {
         );
         let mut kept = TcpStream::connect(("127.0.0.1", plain)).unwrap();
         kept.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // Answered once, so that a worker has taken it: one still in the
+        // listener's queue is reset when the port closes.
+        assert_eq!(cmd_on(&mut kept, &["PING"]), "PONG", "{io_model}");
         assert_eq!(plain_ping(plain), Ok("+PONG".into()), "{io_model}");
 
         let (n, m) = (free_port(), free_port());
