@@ -503,7 +503,13 @@ Current modes ([PERSISTENCE.md, "Settings"](../PERSISTENCE.md#settings) and ["Wh
 
 A file with several holders is shown under the first in that list (Proposed). The compaction target applies to files only the tier links.
 
-**Sizes (Proposed).** Before a segment is made, admission counts every file at the segment size, the most it may grow to. From step 3 on, the segment of one long record counts at its own length, before any of it is written (Accepted, design §4.1). `stats()` gives the files' lengths instead, which are smaller while segments fill. Neither is the live bytes, which count payloads only, nor the blocks the filesystem has allocated.
+**Sizes.** `maxdisk` is compared with the sum of the files' own lengths, each at the most the file may grow to, and not with a number of files times the segment size (Accepted, #1277). So far every segment has the normal size. From step 3 on, the segment of one long record counts at its own length, before any of it is written (Accepted, design §4.1). `stats()` gives the files' lengths instead, which are smaller while segments fill. Neither is the live bytes, which count payloads only, nor the blocks the filesystem has allocated.
+
+**From before a file is made until it is gone (Proposed).**
+- The room for a file is taken in one step before the file is made, or not at all. So the files that exist and those being made never pass `maxdisk` together, however many are made at once.
+- It then goes with the file, and is never counted a second time: to the segment, also one made ahead of time (§3.2), or, when the segment was not made and its file could not be removed, to that file. Such a file keeps all the room that was taken for it, though it is shorter.
+- It is given back once the file is unlinked and closed, or as soon as making it failed and left no file, also by a panic. An `append` that waited for that segment finds the room free.
+- An unlink that fails, also by a panic, gives nothing back. It is tried again.
 
 **The reserve (Accepted).** Demotion stops short of `maxdisk` by a segment and a manifest, so that compaction and the next checkpoint's publication still have room. No segment is made ahead of time (§3.2) when only the reserve is left (Accepted, #1277; from step 3 on).
 

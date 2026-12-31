@@ -10,6 +10,7 @@
 use super::extent::Place;
 use super::format::{SegmentHeader, encode_record, invalid, record_len};
 use super::identity::step;
+use super::room::Charge;
 use super::sync::{
     Arc, Level, Mutex, Order, RwLock, assert_unlocked, before_file_access, sync_data,
 };
@@ -37,6 +38,8 @@ pub struct Segment {
     /// Everything is written and synced through this one: a failed writeback
     /// is reported to a file that was open then, and once.
     file: File,
+    /// Declared after `file`, so that its room comes back once that is closed.
+    _charge: Charge,
     /// Held during a sync, so that one that failed is known before another
     /// begins.
     syncing: Mutex<()>,
@@ -93,12 +96,13 @@ fn again(e: &io::Error) -> io::Error {
 }
 
 impl Segment {
-    fn new(index: u32, header: SegmentHeader, file: File, len: u32) -> Self {
+    fn new(index: u32, header: SegmentHeader, file: File, charge: Charge) -> Self {
         Segment {
             index,
             header,
-            len: len - len % header.align,
+            len: charge.bytes() - charge.bytes() % header.align,
             file,
+            _charge: charge,
             syncing: Mutex::new(()),
             state: Mutex::new(State {
                 end: header.region,
@@ -464,15 +468,20 @@ pub struct Segments {
     /// The indexes of segments that went.
     free: Mutex<Vec<u32>>,
     /// What there is a file for and no segment.
-    leftovers: Mutex<Vec<SegmentHeader>>,
+    leftovers: Mutex<Vec<(SegmentHeader, Charge)>>,
 }
 
 impl Segments {
     /// Puts in a segment made by [`TierDir::create_segment`], which may grow
-    /// to `len` bytes.
+    /// to what `charge` holds.
     ///
     /// [`TierDir::create_segment`]: super::identity::TierDir::create_segment
-    pub fn add(&self, header: SegmentHeader, file: File, len: u32) -> io::Result<Arc<Segment>> {
+    pub fn add(
+        &self,
+        header: SegmentHeader,
+        file: File,
+        charge: Charge,
+    ) -> io::Result<Arc<Segment>> {
         let free = self.free.lock().pop();
         let index = match free {
             Some(index) => index,
@@ -481,7 +490,7 @@ impl Segments {
                 .filter(|&index| index <= Place::MAX_SEGMENT)
                 .ok_or_else(|| io::Error::other("the tier has too many segments"))?,
         };
-        let segment = Arc::new(Segment::new(index, header, file, len));
+        let segment = Arc::new(Segment::new(index, header, file, charge));
         let _order = Order::enter(Level::Index);
         *self.table[index as usize].lock() = Some(segment.clone());
         Ok(segment)
@@ -495,16 +504,18 @@ impl Segments {
         self.table.get(place.segment() as usize)?.lock().clone()
     }
 
-    /// Counts the file of a segment that was not made, until it is removed.
-    pub fn add_leftover(&self, header: SegmentHeader) {
-        self.leftovers.lock().push(header);
+    /// Keeps the file of a segment that was not made, and its room, until it is
+    /// removed.
+    pub fn add_leftover(&self, header: SegmentHeader, charge: Charge) {
+        self.leftovers.lock().push((header, charge));
     }
 
     pub fn has_leftovers(&self) -> bool {
         !self.leftovers.lock().is_empty()
     }
 
-    /// How many files there are: each until it is unlinked and closed.
+    /// How many files there are: each until it is unlinked.
+    #[cfg(test)]
     pub fn files(&self) -> usize {
         let leftovers = self.leftovers.lock().len();
         let free = self.free.lock();
@@ -513,7 +524,7 @@ impl Segments {
 
     pub fn totals(&self) -> Totals {
         let mut totals = Totals::default();
-        for leftover in &*self.leftovers.lock() {
+        for (leftover, _) in &*self.leftovers.lock() {
             totals.file_bytes += u64::from(leftover.region);
         }
         for (_, entry) in &self.table {
@@ -553,13 +564,19 @@ impl Segments {
                 result = Err(e);
                 continue;
             }
-            drop(segment);
+            // Before its room comes back: whoever takes that finds an index.
             self.free.lock().push(index as u32);
+            drop(segment);
         }
-        let leftovers = self.leftovers.lock().clone();
-        for leftover in leftovers {
-            match unlink(leftover.number) {
-                Ok(()) => self.leftovers.lock().retain(|kept| *kept != leftover),
+        let leftovers = self.leftovers.lock();
+        let numbers: Vec<_> = leftovers.iter().map(|(header, _)| header.number).collect();
+        drop(leftovers);
+        for number in numbers {
+            match unlink(number) {
+                Ok(()) => self
+                    .leftovers
+                    .lock()
+                    .retain(|(kept, _)| kept.number != number),
                 Err(e) => result = Err(e),
             }
         }
@@ -588,7 +605,8 @@ mod tests {
     use crate::tier::ExtentId;
     use crate::tier::extent::ExtentTable;
     use crate::tier::identity::TierDir;
-    use crate::tier::identity::tests::with_failing;
+    use crate::tier::identity::tests::{with_failing, with_panic};
+    use crate::tier::room::Room;
     use rand::rngs::StdRng;
     use rand::seq::SliceRandom;
     use rand::{Rng, SeedableRng};
@@ -601,6 +619,7 @@ mod tests {
         path: tempfile::TempDir,
         dir: TierDir,
         segments: Segments,
+        room: Arc<Room>,
     }
 
     impl Tier {
@@ -612,14 +631,19 @@ mod tests {
                 path,
                 dir,
                 segments,
+                room: Arc::new(Room::new(u64::MAX)),
             }
+        }
+
+        fn charge(&self, len: u32) -> Charge {
+            Charge::take(&self.room, len).unwrap()
         }
 
         /// A segment with room for this many blocks.
         fn add(&self, blocks: u32) -> Arc<Segment> {
             let (header, file) = self.dir.create_segment(BLOCK, BLOCK).unwrap();
             let len = BLOCK * (blocks + 1);
-            self.segments.add(header, file, len).unwrap()
+            self.segments.add(header, file, self.charge(len)).unwrap()
         }
 
         fn remove_empty(&self) -> io::Result<bool> {
@@ -721,7 +745,8 @@ mod tests {
     fn a_batch_no_segment_has_room_for_is_refused() {
         let tier = Tier::new();
         let (header, file) = tier.dir.create_segment(BLOCK, BLOCK).unwrap();
-        let segment = tier.segments.add(header, file, 5 * BLOCK + 63).unwrap();
+        let charge = tier.charge(5 * BLOCK + 63);
+        let segment = tier.segments.add(header, file, charge).unwrap();
         for least in [0, 4 * BLOCK + 1, u32::MAX - 1, u32::MAX] {
             let error = Batch::new(&segment, least, u32::MAX).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{least}");
@@ -1000,6 +1025,45 @@ mod tests {
         assert_eq!(tier.add(1).place(0).segment(), 1);
     }
 
+    /// Whatever its length, and whether it has a segment or was left when one was
+    /// not made.
+    #[test]
+    fn a_file_keeps_its_room_until_it_is_gone() {
+        let tier = Tier::new();
+        let lens = [3, 5, 9].map(|blocks| u64::from(BLOCK * (blocks + 1)));
+        let [first, second, third] = [3, 5, 9].map(|blocks| tier.add(blocks));
+        assert_eq!(tier.room.taken(), lens.iter().sum::<u64>());
+        assert!(Batch::new(&first, 4 * BLOCK, 4 * BLOCK).is_err());
+        write(batch(&first, 3));
+        assert_eq!(file_len(&first), lens[0], "it grows to its room");
+        let made = with_failing(["segment sync dir", "segment unlink"], || {
+            tier.dir.create_segment(BLOCK, BLOCK)
+        });
+        let leftover = made.unwrap_err().leftover.unwrap();
+        tier.segments.add_leftover(leftover, tier.charge(1000));
+        let all = lens.iter().sum::<u64>() + 1000;
+
+        for segment in [&first, &second, &third] {
+            segment.seal();
+        }
+        drop((first, second));
+        for _ in 0..2 {
+            let removed = with_failing(["segment unlink"; 2], || tier.remove_empty());
+            assert!(removed.is_err());
+            assert_eq!((tier.room.taken(), tier.files().len()), (all, 4));
+        }
+        // The first unlink panics, and the others fail.
+        let removed = with_panic(["segment unlink"; 2], || tier.remove_empty());
+        assert!(removed.is_err());
+        assert_eq!((tier.room.taken(), tier.files().len()), (all, 4));
+
+        assert!(!tier.remove_empty().unwrap(), "the third is held");
+        assert_eq!((tier.room.taken(), tier.files().len()), (lens[2], 1));
+        drop(third);
+        assert!(tier.remove_empty().unwrap());
+        assert_eq!((tier.room.taken(), tier.files().len()), (0, 0));
+    }
+
     /// A segment that failed goes as any other, once its records did.
     #[test]
     fn a_failed_segment_goes_too() {
@@ -1066,7 +1130,8 @@ mod tests {
         for seed in 0..300 {
             let mut rng = StdRng::seed_from_u64(seed);
             let file = file.try_clone().unwrap();
-            let segment = tier.segments.add(header, file, 41 * BLOCK).unwrap();
+            let charge = tier.charge(41 * BLOCK);
+            let segment = tier.segments.add(header, file, charge).unwrap();
             let mut written = [false; 40];
             let (mut durable, mut failed, mut given) = (0, false, 0);
             let mut open: Vec<Batch> = Vec::new();
@@ -1131,7 +1196,7 @@ mod tests {
         let table = <ExtentTable>::new();
         let make = || {
             let (header, file) = tier.dir.create_segment(BLOCK, BLOCK).unwrap();
-            tier.segments.add(header, file, LEN).unwrap()
+            tier.segments.add(header, file, tier.charge(LEN)).unwrap()
         };
         let active = Mutex::new(make());
         let (stop, most) = (AtomicBool::new(false), AtomicU32::new(0));
@@ -1246,6 +1311,7 @@ mod tests {
 mod loom_tests {
     use super::*;
     use crate::tier::extent::ExtentTable;
+    use crate::tier::room::Room;
     use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
     use loom::thread;
     use std::sync::OnceLock;
@@ -1263,14 +1329,19 @@ mod loom_tests {
     }
 
     fn add_file(segments: &Segments, file: File, blocks: u32) -> Arc<Segment> {
+        let room = Arc::new(Room::new(u64::MAX));
+        let charge = Charge::take(&room, BLOCK * (blocks + 1)).unwrap();
+        add_charged(segments, file, charge)
+    }
+
+    fn add_charged(segments: &Segments, file: File, charge: Charge) -> Arc<Segment> {
         let header = SegmentHeader {
             region: BLOCK,
             align: BLOCK,
             number: 1,
             tier_id: [0; 16],
         };
-        let len = BLOCK * (blocks + 1);
-        segments.add(header, file, len).unwrap()
+        segments.add(header, file, charge).unwrap()
     }
 
     fn batch(segment: &Arc<Segment>) -> Batch {
@@ -1476,6 +1547,28 @@ mod loom_tests {
             remove(&segments, &unlinked);
             assert_eq!(unlinked.load(Relaxed), 1);
             assert_eq!(*segments.free.lock(), [0]);
+        });
+    }
+
+    #[test]
+    fn who_takes_the_room_of_a_file_that_went_finds_its_index() {
+        explore(|| {
+            let room = Arc::new(Room::new(BLOCK.into()));
+            let segments = Arc::new(Segments::default());
+            let add = |charge| add_charged(&segments, tempfile::tempfile().unwrap(), charge);
+            add(Charge::take(&room, BLOCK).unwrap()).seal();
+            let remover = {
+                let segments = segments.clone();
+                thread::spawn(move || segments.remove_empty(|_| Ok(())).unwrap())
+            };
+            let charge = Charge::take(&room, BLOCK);
+            let early = charge.is_some();
+            if let Some(charge) = charge {
+                assert_eq!(add(charge).index, 0);
+            }
+            remover.join().unwrap();
+            assert_eq!(room.taken(), if early { BLOCK.into() } else { 0 });
+            assert_eq!(segments.files(), usize::from(early));
         });
     }
 
