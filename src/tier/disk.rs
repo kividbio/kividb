@@ -12,7 +12,9 @@ use super::identity::{NotMade, TierDir};
 use super::reads::{ReadLimits, Reads};
 use super::segment::{Batch, Segment, Segments, Synced};
 use super::sync::mpsc::{Receiver, Sender, channel};
-use super::sync::{Arc, Condvar, Level, Mutex, Order, wait_until};
+use super::sync::{
+    Arc, AtomicBool, Condvar, Level, Mutex, Order, Thread, park, park_timeout, wait_until,
+};
 use super::{
     Buf, Completer, Completion, Expect, ExtentId, Record, SegmentStore, TierStats, completion,
 };
@@ -21,8 +23,8 @@ use crate::loglevel::WARN;
 use std::fs::File;
 use std::io;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::thread::{JoinHandle, Thread};
+use std::sync::atomic::Ordering::Relaxed;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
@@ -69,9 +71,9 @@ pub struct DiskStore {
     readers: Vec<JoinHandle<()>>,
     /// Syncs what [`SegmentStore::durable`] is asked for, and answers.
     syncer: Option<JoinHandle<()>>,
-    /// Unlinks and closes the files of segments that are empty, for the
-    /// releases that empty them: those hold a shard's lock. Also makes the next
-    /// segment ahead of time.
+    /// Unlinks and closes the files of segments that are empty, and returns
+    /// the chunks of the table that are free, for the releases that leave them:
+    /// those hold a shard's lock. Also makes the next segment ahead of time.
     remover: Option<JoinHandle<()>>,
 }
 
@@ -121,8 +123,10 @@ impl DiskStore {
         let run = move || records.sync_until_stopped(&events);
         store.syncer = Some(spawn("kividb-tier-sync", Box::new(run))?);
         let records = store.records.clone();
-        let run = move || records.remove_until_stopped();
+        let run = move || records.remove_until_stopped(Duration::from_millis(10));
         let remover = spawn("kividb-tier", Box::new(run))?;
+        // Loom's models have threads of another type, and no `DiskStore`.
+        #[cfg(not(all(test, kividb_loom)))]
         let _ = store.records.remover.set(remover.thread().clone());
         store.remover = Some(remover);
         for _ in 0..options.reads.threads {
@@ -420,6 +424,15 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
         Ok((records, events))
     }
 
+    fn append(&self, record: &Record<'_>) -> io::Result<ExtentId> {
+        let appended = self.try_append(record);
+        // An id that it gave back unused may have left chunks to return.
+        if self.table.take_may_shrink() {
+            self.wake_remover();
+        }
+        appended
+    }
+
     /// What it takes, in this order, so that an error leaves nothing behind:
     /// room in a segment, an id, the bytes in the batch with the count of the
     /// record, and the location in the id's slot. A batch that others have
@@ -429,7 +442,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
     /// written than there are appends under way. When that write fails the
     /// append goes on in another segment: the records it is about were given
     /// their ids, and are never synced.
-    fn append(&self, record: &Record<'_>) -> io::Result<ExtentId> {
+    fn try_append(&self, record: &Record<'_>) -> io::Result<ExtentId> {
         let len = u32::try_from(record.payload.len())
             .ok()
             .filter(|&len| len <= self.max_payload)
@@ -739,14 +752,18 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
     fn release(&self, extent: ExtentId, len: u32) {
         // Its segment has the record counted until `remove_record`.
         let place = self.table.release(extent);
+        let may_shrink = self.table.take_may_shrink();
         let Some(segment) = place.and_then(|place| self.segments.get(place)) else {
+            if may_shrink {
+                self.wake_remover();
+            }
             debug_assert!(false, "a record was released twice");
             crate::log_throttled!(60, WARN, "tier: a record was released twice");
             return;
         };
         let emptied = segment.remove_record(len);
         drop(segment);
-        if emptied {
+        if may_shrink || emptied {
             self.wake_remover();
         }
     }
@@ -782,27 +799,29 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             })
     }
 
-    /// Also makes the next segment ahead of time, and tries again once files
-    /// went, since there may be room then. Nothing else in here may park the
-    /// thread, as a channel would: that would use up a wake.
+    /// Also returns the free chunks of the table, which waits for no disk and so
+    /// goes first, and makes the next segment ahead of time. It tries that again
+    /// once files went, since there may be room then. A wake that comes meanwhile
+    /// ends the next wait at once, so nothing else in here may park the thread, as
+    /// a channel would.
     ///
     /// Whoever lets go of an empty segment last does not say so. While one
-    /// stays, this looks again after a delay that grows.
-    fn remove_until_stopped(&self) {
-        const SHORTEST: Duration = Duration::from_millis(10);
+    /// stays, this looks again after a delay that grows from `shortest`.
+    fn remove_until_stopped(&self, shortest: Duration) {
         const LONGEST: Duration = Duration::from_secs(5);
-        let mut delay = SHORTEST;
+        let mut delay = shortest;
         while !self.stopped.load(Relaxed) {
+            self.table.shrink();
             self.make_ahead();
             let removed = self.remove_empty();
             let retry = self.make_ahead();
             let look = (!removed).then_some(delay);
             match look.into_iter().chain(retry).min() {
-                Some(wait) => std::thread::park_timeout(wait),
-                None => std::thread::park(),
+                Some(wait) => park_timeout(wait),
+                None => park(),
             }
             delay = match removed {
-                true => SHORTEST,
+                true => shortest,
                 false => (delay * 2).min(LONGEST),
             };
         }
@@ -855,6 +874,8 @@ mod tests {
         },
     };
     const MAX: u32 = 1024 - 64 - 32;
+    /// What a store gives `remove_until_stopped`.
+    const SHORTEST: Duration = Duration::from_millis(10);
 
     fn at_most(segments: u64) -> Options {
         Options {
@@ -1023,6 +1044,7 @@ mod tests {
             self.records.use_segment(None);
             assert!(self.records.remove_empty());
             assert!(self.numbers().is_empty());
+            self.records.table.shrink();
             let part = Few::new(
                 SMALL,
                 Box::new(|_| true),
@@ -1054,6 +1076,15 @@ mod tests {
         fn drop(&mut self) {
             self.0.stopped.store(true, Relaxed);
             self.0.wake_remover();
+        }
+    }
+
+    /// Ends a thread that runs until this is set, also when a check fails.
+    struct Done<'a>(&'a AtomicBool);
+
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
         }
     }
 
@@ -1356,6 +1387,164 @@ mod tests {
     }
 
     #[test]
+    fn an_append_that_fails_has_the_chunks_returned_that_its_id_kept() {
+        let mut fake = Fake::new(at_most(1));
+        let mut ids: Vec<_> = (1..=23).map(|key| fake.append(key, 0).unwrap()).collect();
+        let three = fake.records.stats().table_bytes;
+        let (asks, asked) = channel();
+        let (go, goes) = channel();
+        let goes = Mutex::new(goes);
+        fake.records.may_grow = Box::new(move |_| {
+            asks.send(()).unwrap();
+            goes.lock().recv().is_ok()
+        });
+        // Tells of each wake. Not the scope's own thread, which others wake too.
+        let (wakes, woken) = channel();
+        let remover = std::thread::spawn(move || {
+            loop {
+                std::thread::park();
+                if wakes.send(()).is_err() {
+                    return;
+                }
+            }
+        });
+        let records = &fake.records;
+        records.remover.set(remover.thread().clone()).unwrap();
+        let wait = Duration::from_secs(20);
+        std::thread::scope(|scope| {
+            // Dropped should this panic, or the append would wait for good.
+            let go = go;
+            let append = scope.spawn(|| kind(records.append(&record(99, b""))));
+            asked.recv_timeout(wait).unwrap();
+            records.use_segment(None);
+            woken.recv_timeout(wait).expect("a sealed segment wakes it");
+            // It takes one of these ids, finds no batch, and then no room for one.
+            for id in ids.drain(7..) {
+                records.release(id, 0);
+            }
+            woken.recv_timeout(wait).expect("the releases wake it");
+            go.send(()).unwrap();
+            assert_eq!(append.join().unwrap(), StorageFull);
+            woken.recv_timeout(wait).expect("the append wakes it");
+        });
+        drop(woken);
+        records.wake_remover();
+        remover.join().unwrap();
+        records.table.shrink();
+        assert!(records.stats().table_bytes < three);
+        for (id, key) in ids.into_iter().zip(1..) {
+            fake.check(id, key, 0);
+            fake.records.release(id, 0);
+        }
+        fake.check_empty();
+    }
+
+    #[test]
+    fn a_release_that_finds_no_segment_wakes_the_remover_too() {
+        let fake = Fake::new(SMALL);
+        let records = &fake.records;
+        let place = Place::new(9, 0).unwrap();
+        let take = |_| records.table.take(|_| true).unwrap().place(place);
+        let mut ids: Vec<_> = (1..=15).map(take).collect();
+        let last = ids.pop().unwrap();
+        for id in ids {
+            records.table.release(id).unwrap();
+        }
+        let (wakes, woken) = channel();
+        let remover = std::thread::spawn(move || {
+            std::thread::park();
+            let _ = wakes.send(());
+        });
+        records.remover.set(remover.thread().clone()).unwrap();
+        let release = std::panic::AssertUnwindSafe(|| records.release(last, 0));
+        let released = std::panic::catch_unwind(release);
+        assert_eq!(released.is_err(), cfg!(debug_assertions));
+        assert!(!records.table.take_may_shrink(), "the flag was left set");
+        let woken = woken.recv_timeout(Duration::from_secs(20));
+        woken.expect("the release wakes it");
+    }
+
+    /// With nothing that wakes the thread again, whatever it was at: it would
+    /// look again by itself only long after the test has given up.
+    #[test]
+    fn free_chunks_are_returned_behind_the_release() {
+        const RETRY: Duration = Duration::from_secs(3600);
+        for at in ["rest", "a wait for a pin", "the removal of a file"] {
+            let mut fake = Fake::new(SMALL);
+            let (removes, removing) = channel();
+            let file = Arc::new(Mutex::new(()));
+            let unlinks = file.clone();
+            fake.records.unlink = Box::new(move |_| {
+                removes.send(()).unwrap();
+                drop(unlinks.lock());
+                Ok(())
+            });
+            let alone = [1, 2].map(|key| {
+                let id = fake.append(key, 700).unwrap();
+                fake.records.use_segment(None);
+                id
+            });
+            let one = fake.records.stats().table_bytes;
+            // Of one segment, which stays in use.
+            let ids: Vec<_> = (3..=23).map(|key| fake.append(key, 0).unwrap()).collect();
+            assert!(fake.records.stats().table_bytes > one);
+            // The other file is still removed, which tells where the thread is.
+            let _pin = (at == "a wait for a pin").then(|| fake.pin(alone[0], 1, 700));
+
+            let records = &fake.records;
+            // They wake nobody yet: that wake could stand in for the one below.
+            for id in alone {
+                records.release(id, 700);
+            }
+            std::thread::scope(|scope| {
+                let mut held = Some(file.lock());
+                let remover = scope.spawn(|| records.remove_until_stopped(RETRY));
+                records.remover.set(remover.thread().clone()).unwrap();
+                let _stop = Stop(records);
+                // Past its look at the table.
+                removing.recv_timeout(Duration::from_secs(20)).unwrap();
+                if at != "the removal of a file" {
+                    held = None;
+                }
+                for id in ids {
+                    records.release(id, 0);
+                }
+                drop(held);
+                let until = now() + Duration::from_secs(20);
+                while records.stats().table_bytes != one {
+                    assert!(now() < until, "the thread was at {at}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_store_returns_its_chunks_while_it_runs_and_when_it_stops() {
+        let tier = Tier::new(Options::new(1 << 40));
+        tier.store.release(tier.append(1, 0).unwrap(), 0);
+        let one = tier.store.stats().table_bytes;
+        let fill = || -> Vec<_> {
+            let ids = (0..2 << 16).map(|_| tier.store.append(record(1, b"")).unwrap());
+            ids.collect()
+        };
+        for id in fill() {
+            tier.store.release(id, 0);
+        }
+        let until = now() + Duration::from_secs(20);
+        while tier.store.stats().table_bytes != one {
+            assert!(now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for id in fill() {
+            tier.store.release(id, 0);
+        }
+        let records = Arc::downgrade(&tier.store.records);
+        drop(tier);
+        assert!(records.upgrade().is_none(), "the table goes with the store");
+    }
+
+    #[test]
     fn an_append_with_no_id_leaves_nothing() {
         let allowed = std::sync::Arc::new(AtomicBool::new(false));
         let allow = allowed.clone();
@@ -1601,7 +1790,7 @@ mod tests {
         let pin = fake.pin(ids[0], 1, 80);
         let write = |file: &File, bytes: &[u8], at| {
             fake.check(ids[1], 2, 80);
-            for id in ids {
+            for id in [ids[1], ids[0]] {
                 fake.records.release(id, 80);
             }
             assert_eq!(fake.append(3, 80).unwrap(), ids[0]);
@@ -2164,7 +2353,7 @@ mod tests {
         records.make_ahead().unwrap();
         set_delay(records, MINUTE).unwrap();
         std::thread::scope(|scope| {
-            let remover = scope.spawn(|| records.remove_until_stopped());
+            let remover = scope.spawn(|| records.remove_until_stopped(SHORTEST));
             records.remover.set(remover.thread().clone()).unwrap();
             let stop = Stop(records);
             let wait_for = |done: &dyn Fn() -> bool| {
@@ -2198,7 +2387,7 @@ mod tests {
         fake.append(1, 700).unwrap();
         let records = &fake.records;
         std::thread::scope(|scope| {
-            let remover = scope.spawn(|| records.remove_until_stopped());
+            let remover = scope.spawn(|| records.remove_until_stopped(SHORTEST));
             records.remover.set(remover.thread().clone()).unwrap();
             let _stop = Stop(records);
             let wait = || told.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -2260,7 +2449,8 @@ mod tests {
                 });
                 std::thread::sleep(Duration::from_millis(100));
                 assert_eq!((done.load(Relaxed), asked.load(Relaxed)), (0, 2));
-                let next = records.making.try_lock().expect("held by nobody");
+                let next = records.making.try_lock_for(Duration::from_secs(20));
+                let next = next.expect("nobody keeps it");
                 assert!(matches!(*next, Next::UnderWay));
                 drop(next);
                 drop(held);
@@ -2293,7 +2483,8 @@ mod tests {
             }
         };
         let ids: Vec<(ExtentId, u64)> = std::thread::scope(|scope| {
-            let maker = scope.spawn(|| {
+            let _done = Done(&done);
+            scope.spawn(|| {
                 while !done.load(Relaxed) {
                     records.make_ahead();
                     set_delay(records, Duration::ZERO);
@@ -2303,10 +2494,7 @@ mod tests {
                 let keys = first..first + 10;
                 scope.spawn(|| keys.map(&append).collect::<Vec<_>>())
             });
-            let ids = threads.map(|thread| thread.join().unwrap());
-            done.store(true, Relaxed);
-            maker.join().unwrap();
-            ids.concat()
+            threads.map(|thread| thread.join().unwrap()).concat()
         });
         let number = |&(id, _): &(ExtentId, u64)| fake.segment(id).0.header().number;
         let mut used: Vec<_> = ids.iter().map(number).collect();
@@ -2327,7 +2515,7 @@ mod tests {
         let records = &fake.records;
         std::thread::scope(|scope| {
             let held = gate.lock();
-            let remover = scope.spawn(|| records.remove_until_stopped());
+            let remover = scope.spawn(|| records.remove_until_stopped(SHORTEST));
             records.remover.set(remover.thread().clone()).unwrap();
             under_way.recv_timeout(Duration::from_secs(20)).unwrap();
             let waiting = scope.spawn(|| records.append(&record(2, &payload(2, 700))));
@@ -2415,7 +2603,7 @@ mod tests {
         let records = &fake.records;
         std::thread::scope(|scope| {
             let held = gate.lock();
-            let remover = scope.spawn(|| records.remove_until_stopped());
+            let remover = scope.spawn(|| records.remove_until_stopped(SHORTEST));
             records.remover.set(remover.thread().clone()).unwrap();
             fake.records.append(&record(1, &payload(1, 700))).unwrap();
             under_way.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -2516,6 +2704,7 @@ mod tests {
                     assert_eq!(kinds(found), kinds(expected), "seed {seed}, key {key}");
                 }
                 if rng.gen_bool(0.2) {
+                    fake.records.table.shrink();
                     fake.records.remove_empty();
                 }
                 let (stats, expected) = (fake.records.stats(), memory.stats());
@@ -2875,13 +3064,6 @@ mod tests {
                     }
                 })
             });
-            // A failed check ends the thread that looks on as well.
-            struct Done<'a>(&'a AtomicBool);
-            impl Drop for Done<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, Relaxed);
-                }
-            }
             let _done = Done(&done);
             assert!(held.iter().all(|file| tier.files().contains(file)));
             while !pins.is_empty() {
@@ -2992,22 +3174,22 @@ pub(super) mod loom_tests {
     /// Three ids, and two files.
     type Few = Records<4, 1, 1>;
 
-    /// Runs `run` with a store whose records are a batch each, and whose
-    /// segments have this many.
     fn explore(
         preemptions: Option<usize>,
         records: u32,
         run: impl Fn(Arc<Few>, Receiver<Event>) + Send + Sync + 'static,
     ) {
-        explore_failing(preemptions, records, None, run);
+        explore_any(preemptions, records, None, run);
     }
 
-    /// The segment asked for after `fails` others is not made.
-    fn explore_failing(
+    /// Runs `run` with a store whose records are a batch each, and whose
+    /// segments have this many. The segment asked for after `fails` others is
+    /// not made.
+    fn explore_any<const A: usize, const B: usize, const C: usize>(
         preemptions: Option<usize>,
         records: u32,
         fails: Option<u64>,
-        run: impl Fn(Arc<Few>, Receiver<Event>) + Send + Sync + 'static,
+        run: impl Fn(Arc<Records<A, B, C>>, Receiver<Event>) + Send + Sync + 'static,
     ) {
         // Written over in each run, by segments that have other numbers: a
         // record of an earlier run is not taken for one of this.
@@ -3038,7 +3220,7 @@ pub(super) mod loom_tests {
                 };
                 Ok((header, files[number as usize % 2].try_clone()?))
             };
-            let records = Few::new(
+            let records = Records::new(
                 options,
                 Box::new(|_| true),
                 Box::new(make),
@@ -3049,7 +3231,10 @@ pub(super) mod loom_tests {
         });
     }
 
-    fn append(records: &Few, key: u8) -> io::Result<ExtentId> {
+    fn append<const A: usize, const B: usize, const C: usize>(
+        records: &Records<A, B, C>,
+        key: u8,
+    ) -> io::Result<ExtentId> {
         records.append(&Record {
             key_hash: key.into(),
             db: 0,
@@ -3069,6 +3254,36 @@ pub(super) mod loom_tests {
 
     fn check(records: &Few, pinned: Pinned, key: u8) {
         assert_eq!(*records.read_now(pinned).unwrap(), [key; LEN as usize]);
+    }
+
+    /// The thread that removes is at rest, or on its way there or back. Were a
+    /// wake lost, the chunk would stay and this would never end.
+    #[test]
+    fn a_release_has_the_thread_that_removes_return_a_chunk() {
+        explore_any::<2, 1, 3>(Some(2), 1, None, |records, _events| {
+            let take = || {
+                let id = records.table.take(|_| true).unwrap();
+                id.place(Place::new(9, 0).unwrap())
+            };
+            take();
+            let id = append(&records, 1).unwrap();
+            for id in [(); 3].map(|()| take()) {
+                records.table.release(id).unwrap();
+            }
+            let three = records.table.bytes();
+            let remover = {
+                let records = records.clone();
+                thread::spawn(move || records.remove_until_stopped(Duration::ZERO))
+            };
+            records.remover.set(remover.thread().clone()).unwrap();
+            records.release(id, LEN);
+            while records.table.bytes() == three {
+                thread::yield_now();
+            }
+            records.stopped.store(true, Relaxed);
+            records.wake_remover();
+            remover.join().unwrap();
+        });
     }
 
     /// As its batch goes from memory to the file.
@@ -3248,7 +3463,7 @@ pub(super) mod loom_tests {
     /// The append has the error only if it asked for the segment itself.
     #[test]
     fn who_waits_for_a_segment_that_is_not_made_makes_it() {
-        explore_failing(Some(3), 1, Some(1), |records, _events| {
+        explore_any::<4, 1, 1>(Some(3), 1, Some(1), |records, _events| {
             append(&records, 1).unwrap();
             let maker = {
                 let records = records.clone();

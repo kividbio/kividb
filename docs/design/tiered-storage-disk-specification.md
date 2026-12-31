@@ -247,7 +247,7 @@ Append alignment is a checked common multiple of the read and write requirements
 - An id is marked only while a capture holds the turn, from before its freeze until its resolution ends. The sweep after resolution frees every marked slot, and the next capture waits for it. A release takes its chunk's lock, then its slot's lock, to mark or free the slot, and the sweep starts only after marking is cleared (the locks are Accepted, design §2; the order against marking is Proposed, design §5). Under that contract no mark is left behind a finished sweep; Loom validation of it is a gate.
 - Free ids sit on per-chunk lists threaded through their own slots. A release allocates nothing.
 - Every change to a slot's 8 bytes happens under its slot lock; freeing an id, taking one or moving its slot also holds its chunk's lock first (Accepted, design §2).
-- The table grows only in `append`, which refuses (`OutOfMemory`) when no id can be had; the value then stays in memory. A top chunk whose ids are all free is returned.
+- The table grows only in `append`, which refuses (`OutOfMemory`) when no id can be had; the value then stays in memory. Top chunks whose ids are all free are returned in the background, but for the lowest of them (design §5).
 - At restart every id is free until `bind` names it, and `bind` allocates the chunks the snapshot's ids need. The snapshot lists its keys on disk first, so every id is bound before the first `append`; `bound()` then frees the ids not bound, unlinks what the crash left behind (§6.2) and allows appends (Accepted). `started()` ends the start (§6.3). On a running replica, `loading()` and `started()` bracket the load of a full sync (§8.3).
 
 ### 3.2 Segments and files
@@ -277,7 +277,7 @@ Append alignment is a checked common multiple of the read and write requirements
 - It counts against `maxdisk` as any segment does (§8.3). None is made where an `append` could not make one, and nothing is removed to make room for it. At the bound, the `append` that needs a segment takes it.
 - When it cannot be made, the `append` that needs a segment makes it at once, and gives only its own error. The thread tries again after 100 ms, and doubles the delay with each failure up to 60 s, since each try uses up a number (the delays are Proposed). Files of empty segments are removed meanwhile. A segment that comes into use ends the delay.
 - While a file is left that could not be removed after a segment was not made, no other is made ahead of time, so these tries leave one at the most. It counts as a segment until it is gone (§8.3), and an `append` at the bound tries to remove it first.
-- **The one exception (Proposed): such a file can be why an `append` is refused.** If it still cannot be removed, the `append` at the bound gets `StorageFull`, where without preparation it might have made its segment. To let it through would take the tier past `maxdisk`.
+- **The one exception (Accepted): such a file can be why an `append` is refused.** If it still cannot be removed, the `append` at the bound gets `StorageFull`, where without preparation it might have made its segment. To let it through would take the tier past `maxdisk`.
 - Should the thread end in a panic, whoever waits is woken. From then on every `append` that needs a segment makes it, and files of empty segments are removed by an `append` at the bound.
 
 ### 3.3 Captures (Accepted)

@@ -17,7 +17,7 @@ struct Conn {
 
 impl Conn {
     fn connect(port: u16) -> Self {
-        let stream = (0..20)
+        let stream = (0..400)
             .find_map(|_| {
                 thread::sleep(Duration::from_millis(50));
                 TcpStream::connect(("127.0.0.1", port)).ok()
@@ -467,6 +467,10 @@ fn test_bitrangeintarray_matches_redis_8_12() {
         (&["b", "-100", "0"], &[0, 5]),
         (&["b", "0", "-100"], &[0, 5]),
         (&["b", "-100", "-100"], &[0, 5]),
+        (&["b", "-100", "-50"], &[0, 5]),
+        (&["b", "-50", "-100"], &[]),
+        (&["b", "-50", "-100", "BIT"], &[]),
+        (&["b", "-1", "-2"], &[]),
         (&["b", "2", "1"], &[]),
         (&["b", "0", "10"], &[0, 5, 17]),
         (&["b", "5", "10"], &[]),

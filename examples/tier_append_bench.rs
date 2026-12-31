@@ -133,6 +133,10 @@ mod bench {
                     _ => panic!("no setting is named {name}"),
                 }
             }
+            assert!(
+                run.files != 0 || (run.len != 0 && run.round_kib != 0),
+                "a round needs len and round_kib above 0",
+            );
             run
         }
     }
