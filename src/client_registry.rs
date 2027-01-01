@@ -1783,16 +1783,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn files_that_did_not_fit_are_not_reserved() {
-        let asked = reserved_fds() - TIER_FILES.load(Ordering::Relaxed);
-        let more = TIER_FILES.load(Ordering::Relaxed) + 1_000_000;
+        // Other tests may reserve meanwhile, but none gets as many.
+        const MORE: usize = usize::MAX / 2;
         for _ in 0..2 {
-            // As in `fit_to_limit`, they count while it looks.
-            let refused = reserve_fitting(more, || {
-                assert_eq!(reserved_fds(), asked + more);
+            // As in `fit_to_limit`, they count while it looks. Nobody else reserves
+            // then.
+            let refused = reserve_fitting(MORE, || {
+                assert_eq!(TIER_FILES.load(Ordering::Relaxed), MORE);
+                assert!(reserved_fds() > MORE);
                 Err("no room".into())
             });
             assert_eq!(refused, Err("no room".into()));
-            assert!(TIER_FILES.load(Ordering::Relaxed) < more);
+            assert!(TIER_FILES.load(Ordering::Relaxed) < MORE);
         }
     }
 

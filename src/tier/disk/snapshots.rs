@@ -468,15 +468,18 @@ mod tests {
 
     /// A record that is synced.
     fn append(store: &DiskStore, key: u64, len: u32) -> ExtentId {
+        try_append(store, key, len).unwrap()
+    }
+
+    fn try_append(store: &DiskStore, key: u64, len: u32) -> io::Result<ExtentId> {
         let id = store.append(Record {
             key_hash: key,
             db: 1,
             kind: 1,
             payload: &payload(key, len),
-        });
-        let id = id.unwrap();
+        })?;
         store.durable(&[id]).wait().unwrap();
-        id
+        Ok(id)
     }
 
     fn check(store: &DiskStore, id: ExtentId, key: u64, len: u32) {
@@ -542,8 +545,10 @@ mod tests {
                 false => vec![entry],
             };
             for file in inside {
-                let found = fs::metadata(file).unwrap();
-                files.insert(found.ino(), found.len());
+                // One may have gone since it was listed.
+                if let Ok(found) = fs::metadata(file) {
+                    files.insert(found.ino(), found.len());
+                }
             }
         }
         files.values().sum()
@@ -556,6 +561,12 @@ mod tests {
             assert!(Instant::now() < end, "{what}");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Waits until the store counts what is there: a file goes on counting until it is
+    /// closed, which the thread that removes it does after its name went.
+    fn counts_its_files(store: &DiskStore, path: &Path, what: &str) {
+        until(what, || store.stats().disk_bytes == file_bytes(path));
     }
 
     /// A copy of a tier's directory, which shares no file with it. With `linked`, a
@@ -645,7 +656,7 @@ mod tests {
                             .iter()
                             .all(|dir| dir.starts_with("snap-"))
                     );
-                    assert_eq!(store.stats().disk_bytes, file_bytes(image.path()), "{step}");
+                    counts_its_files(&store, image.path(), step);
                 }
                 if snapshot == first {
                     firsts += 1;
@@ -728,7 +739,7 @@ mod tests {
                 store.installed(third);
                 assert_eq!(store.stats().snapshots, 1);
                 assert_eq!(dirs(path.path()), [format!("snap-{}", third.number)]);
-                assert_eq!(store.stats().disk_bytes, file_bytes(path.path()));
+                counts_its_files(&store, path.path(), "its files");
                 drop(store);
                 assert_eq!(refused(start(path.path(), Some(first))).kind(), NotFound);
                 assert_eq!(at, of_third);
@@ -770,7 +781,7 @@ mod tests {
             let (third, _) = publish(&store, &[a]);
             store.installed(third);
             assert_eq!(dirs(path.path()), [format!("snap-{}", third.number)]);
-            assert_eq!(store.stats().disk_bytes, file_bytes(path.path()));
+            counts_its_files(&store, path.path(), "its files");
         }
     }
 
@@ -880,16 +891,10 @@ mod tests {
         let link = link.expect("it was made");
         until("its own name goes", || !path.path().join(&link).exists());
         assert!(dir.join(&link).exists());
-        until("the next segment is made", || {
-            store.stats().disk_bytes == file_bytes(path.path())
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(store.stats().disk_bytes, file_bytes(path.path()));
+        counts_its_files(&store, path.path(), "the link counts");
         fs::remove_file(unknown).unwrap();
         until("the directory goes", || !dir.exists());
-        until("its room is given back", || {
-            store.stats().disk_bytes == file_bytes(path.path())
-        });
+        counts_its_files(&store, path.path(), "its room is given back");
     }
 
     /// A snapshot that could not be removed is tried again, and has lost its name
@@ -990,7 +995,7 @@ mod tests {
             let named = [(a, 1), (b, 2)].into_iter().zip(at);
             let named: Vec<Named> = named.map(|((id, key), at)| (id, at, key, ALONE)).collect();
             bind_all(&store, &named);
-            assert_eq!(store.stats().disk_bytes, file_bytes(image.path()));
+            counts_its_files(&store, image.path(), "its files");
             let (_, again) = publish(&store, &[a, b]);
             assert_eq!(again, [named[0].1, named[1].1]);
         }
@@ -1030,11 +1035,7 @@ mod tests {
         append(&store, 2, ALONE);
         let name = path.path().join(format!("seg-{}.dat", at[0].segment));
         until("it is unlinked", || !name.exists());
-        assert_eq!(
-            store.stats().disk_bytes,
-            file_bytes(path.path()),
-            "it counts"
-        );
+        counts_its_files(&store, path.path(), "it counts");
         drop(store);
         let store = start(path.path(), Some(first)).unwrap();
         bind_all(&store, &[(a, at[0], 1, ALONE)]);
@@ -1079,7 +1080,7 @@ mod tests {
         full(&store);
         ids.iter().for_each(|&id| store.release(id, ALONE));
         full(&store);
-        assert_eq!(store.stats().disk_bytes, file_bytes(path.path()));
+        counts_its_files(&store, path.path(), "its files");
         let (later, _) = publish(&store, &[]);
         store.installed(later);
         // The first segment was the snapshot's alone.
@@ -1092,7 +1093,7 @@ mod tests {
         append(&store, 6, ALONE);
         full(&store);
         assert!(snapshot.number < later.number);
-        assert_eq!(store.stats().disk_bytes, file_bytes(path.path()));
+        counts_its_files(&store, path.path(), "its files");
     }
 
     #[test]
@@ -1414,8 +1415,16 @@ mod tests {
     }
 
     /// Keys written, deleted and read while captures are taken side by side.
+    ///
+    /// Each thread keeps [`KEYS`] at the most, whatever the speed of the captures
+    /// beside it: what they, two captures, the last snapshot and the one before hold
+    /// has room in the tier, with a segment to each record. What is released while a
+    /// capture has the turn comes on top, without a bound but the tier's: an append
+    /// that finds no room then has it once the turn is over.
     #[test]
     fn captures_beside_threads_that_write_have_what_was_there() {
+        const KEYS: usize = 50;
+        const { assert!(5 * 3 * KEYS as u64 * 1024 < SMALL.most_disk_bytes) };
         let path = tempfile::tempdir().unwrap();
         let store = &create(path.path());
         // What the engine has under its write gate: each key's record.
@@ -1426,17 +1435,25 @@ mod tests {
                 scope.spawn(move || {
                     let mut rng = StdRng::seed_from_u64(thread);
                     let mut next = thread;
+                    let mut mine = Vec::new();
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         next += 3;
                         let len = rng.gen_range(0..300);
-                        let id = append(store, next, len);
-                        keys.write().insert(next, (id, len));
-                        if rng.gen_bool(0.9) {
-                            let old = next.saturating_sub(3 * rng.gen_range(0..20));
-                            let gone = keys.write().remove(&old);
-                            if let Some((id, len)) = gone {
-                                store.release(id, len);
+                        let end = Instant::now() + Duration::from_secs(60);
+                        let id = loop {
+                            match try_append(store, next, len) {
+                                Ok(id) => break id,
+                                Err(e) => assert_eq!(e.kind(), StorageFull),
                             }
+                            assert!(Instant::now() < end, "no room: {:?}", store.stats());
+                            std::thread::sleep(Duration::from_millis(1));
+                        };
+                        keys.write().insert(next, (id, len));
+                        mine.push(next);
+                        while mine.len() == KEYS || mine.len() > 1 && rng.gen_bool(0.4) {
+                            let old = mine.swap_remove(rng.gen_range(0..mine.len()));
+                            let (id, len) = keys.write().remove(&old).unwrap();
+                            store.release(id, len);
                         }
                     }
                 });

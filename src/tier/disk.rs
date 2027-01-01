@@ -3638,7 +3638,13 @@ mod tests {
         tier.store.records.use_segment(None);
         tier.wait_for_files(&[]);
         tier.wait_for_next();
-        assert_eq!(tier.store.stats().disk_bytes, 64, "made ahead of time");
+        // The one made ahead of time. A file counts until it is closed, which is
+        // after its name went.
+        let until = now() + Duration::from_secs(20);
+        while tier.store.stats().disk_bytes != 64 {
+            assert!(now() < until, "{:?}", tier.store.stats());
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// What the engine calls with a shard locked waits for no append, though
