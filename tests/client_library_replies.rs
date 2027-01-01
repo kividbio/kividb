@@ -273,6 +273,59 @@ fn a_sort_in_a_log_of_an_earlier_version_stores_what_it_stored() {
     }
 }
 
+/// `EXEC` runs a queued subscription by the rules of the user the connection is
+/// then, as it runs the others.
+#[test]
+fn a_subscription_in_a_transaction_is_its_users() {
+    for Server(_, port) in &servers() {
+        answers(
+            *port,
+            "ACL SETUSER few on >p ~* +@all resetchannels &mine:*|ACL SETUSER turned on >p ~* &* +@all",
+        );
+        for (commands, expected) in [
+            (
+                "MULTI|AUTH few p|SUBSCRIBE other|EXEC",
+                "+OK +QUEUED +QUEUED *2 +OK -NOPERM",
+            ),
+            (
+                "MULTI|AUTH few p|PSUBSCRIBE mine:*|EXEC",
+                "+OK +QUEUED +QUEUED *2 +OK *3 $10 psubscribe $6 mine:* :1",
+            ),
+            (
+                "MULTI|AUTH few p|PSUBSCRIBE *|EXEC",
+                "+OK +QUEUED +QUEUED *2 +OK -NOPERM",
+            ),
+            (
+                "MULTI|AUTH few p|SSUBSCRIBE other|EXEC",
+                "+OK +QUEUED +QUEUED *2 +OK -NOPERM",
+            ),
+            (
+                "MULTI|AUTH few p|SUBSCRIBE mine:a other|EXEC|PING",
+                "+OK +QUEUED +QUEUED *2 +OK -NOPERM +PONG",
+            ),
+            (
+                "AUTH turned p|MULTI|ACL SETUSER turned resetchannels|SUBSCRIBE other|EXEC",
+                "+OK +OK +QUEUED +QUEUED *2 +OK -NOPERM",
+            ),
+        ] {
+            let mut got = answers(*port, commands);
+            if let Some(at) = got.find("-NOPERM") {
+                let end = got[at..]
+                    .find("channel")
+                    .map_or(got.len(), |found| at + found);
+                let rest = got[end..].find(" +PONG").map_or("", |_| " +PONG");
+                got = format!("{}-NOPERM{rest}", &got[..at]);
+            }
+            assert_eq!(got, expected, "{commands}");
+        }
+        let log = answers(*port, "ACL LOG");
+        assert!(
+            log.contains("$7 channel") && log.contains("$5 multi"),
+            "{log}"
+        );
+    }
+}
+
 /// A scan with each page deleted before the next is asked for.
 #[test]
 fn a_scan_that_deletes_what_it_returns_finds_everything() {

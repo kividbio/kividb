@@ -124,6 +124,23 @@ pub fn queues_wait(queue: &[Vec<Vec<u8>>]) -> bool {
     })
 }
 
+/// The refusal of a queued command by the rules of the user the connection is as
+/// `EXEC` runs it: they can have changed since it was queued, and so can the user.
+pub fn refused_in_exec(name: &str, cmd: &[&[u8]], env: &InExec) -> Option<Vec<u8>> {
+    let denied = env
+        .acl_store
+        .read()
+        .get(env.user)
+        .and_then(|user| crate::acl::check_permission(user, name, cmd).err())?;
+    env.acl_log.record(
+        denied.reason(),
+        denied.object(),
+        env.user,
+        &crate::acl::log_client_info(env.client_registry, env.client_id, env.peer_addr),
+    );
+    Some(crate::resp::write::resp_error(&denied.message(env.user)))
+}
+
 /// The reply, inside `EXEC`, to a queued `UNWATCH`, `MONITOR`, `WAIT` or
 /// `WAITAOF`: commands the connection loop answers itself outside a
 /// transaction, and `execute_command` does not know. None for any other
@@ -146,23 +163,11 @@ pub fn connection_reply_in_exec(name: &str, cmd: &[&[u8]], env: &InExec) -> Opti
     }
     // Checked again when it runs, as every queued command is: the user's
     // rules may have changed since it was queued.
-    if crate::acl::ACL_CMD_CLIENTS.load(Ordering::Relaxed) > 0
-        || crate::acl::RESTRICTED_KEY_CLIENTS.load(Ordering::Relaxed) > 0
+    if (crate::acl::ACL_CMD_CLIENTS.load(Ordering::Relaxed) > 0
+        || crate::acl::RESTRICTED_KEY_CLIENTS.load(Ordering::Relaxed) > 0)
+        && let Some(refusal) = refused_in_exec(name, cmd, env)
     {
-        let denied = env
-            .acl_store
-            .read()
-            .get(env.user)
-            .and_then(|user| crate::acl::check_permission(user, name, cmd).err());
-        if let Some(denied) = denied {
-            env.acl_log.record(
-                denied.reason(),
-                denied.object(),
-                env.user,
-                &crate::acl::log_client_info(env.client_registry, env.client_id, env.peer_addr),
-            );
-            return Some(crate::resp::write::resp_error(&denied.message(env.user)));
-        }
+        return Some(refusal);
     }
     let number = |at: usize| {
         cmd.get(at)

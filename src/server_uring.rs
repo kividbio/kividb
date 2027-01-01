@@ -3776,6 +3776,26 @@ pub async fn handle_client(
                                 if crate::pubsub::is_subscription_command(&queued_name) {
                                     let args: Vec<&[u8]> =
                                         queued_cmd.iter().map(|b| b.as_slice()).collect();
+                                    let refusal = commands::transaction::refused_in_exec(
+                                        &queued_name,
+                                        &args,
+                                        &commands::transaction::InExec {
+                                            acl_store: &acl_store,
+                                            acl_log: &acl_log,
+                                            user: authenticated_user
+                                                .as_deref()
+                                                .unwrap_or("default"),
+                                            peer_addr: &peer_addr,
+                                            client_registry: &client_registry,
+                                            client_id,
+                                            repl_state: &repl_state,
+                                            wait_targets: None,
+                                        },
+                                    );
+                                    if let Some(refusal) = refusal {
+                                        exec_out.extend_from_slice(&refusal);
+                                        continue;
+                                    }
                                     let subs = subscriptions.get_or_insert_with(|| {
                                         open_subscriptions(
                                             &pubsub,
