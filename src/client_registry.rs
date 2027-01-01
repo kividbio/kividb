@@ -949,13 +949,22 @@ static TIER_FILES: AtomicUsize = AtomicUsize::new(0);
 
 /// Keeps so many open files for the storage tier, and not for clients: raises the
 /// open-file limit for them, or lowers `maxclients` to what fits beside them. `Err`
-/// when not even one client would fit.
+/// when not even one client would fit: nothing is kept then that was not before.
 #[cfg(unix)]
 pub fn reserve_tier_files(files: usize) -> Result<(), String> {
-    if TIER_FILES.fetch_max(files, Ordering::Relaxed) >= files {
+    reserve_fitting(files, fit_to_limit)
+}
+
+#[cfg(unix)]
+fn reserve_fitting(files: usize, fit: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock();
+    let before = TIER_FILES.load(Ordering::Relaxed);
+    if before >= files {
         return Ok(());
     }
-    fit_to_limit()
+    TIER_FILES.store(files, Ordering::Relaxed);
+    fit().inspect_err(|_| TIER_FILES.store(before, Ordering::Relaxed))
 }
 
 /// How many of `max` clients a soft open-file limit of `soft` leaves room
@@ -1770,6 +1779,22 @@ impl Drop for BlockedIn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn files_that_did_not_fit_are_not_reserved() {
+        let asked = reserved_fds() - TIER_FILES.load(Ordering::Relaxed);
+        let more = TIER_FILES.load(Ordering::Relaxed) + 1_000_000;
+        for _ in 0..2 {
+            // As in `fit_to_limit`, they count while it looks.
+            let refused = reserve_fitting(more, || {
+                assert_eq!(reserved_fds(), asked + more);
+                Err("no room".into())
+            });
+            assert_eq!(refused, Err("no room".into()));
+            assert!(TIER_FILES.load(Ordering::Relaxed) < more);
+        }
+    }
 
     #[test]
     fn slots_stop_at_the_limit_and_come_back_when_dropped() {

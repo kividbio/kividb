@@ -55,7 +55,7 @@ const MOST_WAITING: usize = 16 << 10;
 impl Options {
     /// Every segment in use has its file open, so that no read waits for one to be
     /// opened. An error when the system does not let the process have as many.
-    fn reserve_files(&self, found: usize) -> io::Result<()> {
+    fn reserve_files(&self, found: &[u64]) -> io::Result<()> {
         let files = self.open_files(found);
         crate::client_registry::reserve_tier_files(files).map_err(|e| {
             io::Error::other(format!(
@@ -66,13 +66,20 @@ impl Options {
 
     /// The files a tier of this size has open at the most: one for each segment, and
     /// some for its directory, the captures' and a segment being made. Those of a
-    /// load that goes past the bound are not among them. A segment that a start
-    /// found can be short, so there can be more of them: `found` are there.
-    fn open_files(&self, found: usize) -> usize {
+    /// load that goes past the bound are not among them.
+    ///
+    /// `found` has the lengths of the segments that a start opens. They count on
+    /// disk at those, so that new ones fit beside the short ones. One that is as long
+    /// as a new one or longer has the room of one at least, and counts as such.
+    fn open_files(&self, found: &[u64]) -> usize {
         const OTHERS: usize = 32;
-        let segments = self.most_disk_bytes / u64::from(self.segment_len.max(1));
-        let segments = usize::try_from(segments).unwrap_or(usize::MAX);
-        segments.max(found).saturating_add(OTHERS)
+        let segment = u64::from(self.segment_len.max(1));
+        let short = found.iter().filter(|&&len| len < segment);
+        let (files, bytes) = short.fold((0, 0), |(files, bytes), len| (files + 1, bytes + len));
+        let new = self.most_disk_bytes.saturating_sub(bytes) / segment;
+        let new = usize::try_from(new).unwrap_or(usize::MAX);
+        let most = new.saturating_add(files).max(found.len());
+        most.saturating_add(OTHERS)
     }
 
     /// The sizes are provisional.
@@ -133,7 +140,7 @@ impl DiskStore {
         spawn: impl Fn(&str, Run) -> io::Result<JoinHandle<()>>,
     ) -> io::Result<Self> {
         let dir = std::sync::Arc::new(dir);
-        options.reserve_files(0)?;
+        options.reserve_files(&[])?;
         let (records, events) = Self::records(&dir, options, Box::new(may_grow))?;
         Self::run(dir, records, events, options.reads, 0, spawn)
     }

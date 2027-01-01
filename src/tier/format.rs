@@ -187,6 +187,10 @@ impl Manifest {
         if (segments.0.len(), segments.1.len()) != (count, 0) {
             return Err(invalid("it has another length than it says"));
         }
+        let reserved = segments.0.iter().map(|segment| &segment[12..]);
+        if body[52..MANIFEST_SEGMENTS_AT] != [0; 4] || reserved.into_iter().any(|r| r != [0; 4]) {
+            return Err(invalid("it has something where this version has nothing"));
+        }
         let segments = segments.0.iter();
         let segments: Vec<(u64, u32)> = segments
             .map(|segment| {
@@ -392,6 +396,11 @@ mod tests {
         assert_eq!(changed(8, 2), Unsupported);
         assert_eq!(changed(12, 1), InvalidData, "a segment too many");
         assert_eq!(changed(63, 0xff), InvalidData, "not in order");
+        for reserved in [52..56, 68..72, 84..88] {
+            for at in reserved {
+                assert_eq!(changed(at, 1), InvalidData, "byte {at}");
+            }
+        }
     }
 
     fn encode(segment: u64, payload: &[u8]) -> Vec<u8> {

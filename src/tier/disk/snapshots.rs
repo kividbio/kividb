@@ -58,6 +58,8 @@ struct Links {
     dir: Option<CaptureDir>,
     /// Those linked, as the capture has them, by their numbers.
     segments: HashMap<u64, Arc<Segment>>,
+    /// Of files whose link gave an error: it can be there all the same.
+    maybe_linked: Vec<Arc<Charge>>,
     manifest: Option<Arc<Charge>>,
 }
 
@@ -74,7 +76,7 @@ impl Links {
         let segments = self.segments.values().map(|segment| segment.charge());
         LinkedDir {
             number,
-            segments: segments.cloned().collect(),
+            segments: segments.chain(&self.maybe_linked).cloned().collect(),
             _manifest: self.manifest.clone(),
         }
     }
@@ -93,7 +95,10 @@ impl Capture {
             return Ok(linked.synced_end());
         }
         let dir = links.make_dir(&self.dir)?;
-        self.dir.link_segment(dir, number)?;
+        if let Err(e) = self.dir.link_segment(dir, number) {
+            links.maybe_linked.push(segment.charge().clone());
+            return Err(e);
+        }
         let linked = Arc::new(segment.captured());
         let end = linked.synced_end();
         links.segments.insert(number, linked);
@@ -283,7 +288,10 @@ impl Restart for DiskStore {
         }
         // The snapshot names as many segments as its directory links at the most.
         let linked = snapshot.map(|snapshot| dir.files_of(snapshot.number, true));
-        options.reserve_files(linked.transpose()?.map_or(0, |files| files.len()))?;
+        let linked = linked.transpose()?.unwrap_or_default();
+        let segments = linked.iter().filter(|file| file.segment.is_some());
+        let lengths: Vec<u64> = segments.map(|file| file.len).collect();
+        options.reserve_files(&lengths)?;
         let named = snapshot.map(|snapshot| dir.open_snapshot(snapshot.number));
         let (named, last_id) = named.transpose()?.unwrap_or_default();
 
@@ -550,16 +558,37 @@ mod tests {
         }
     }
 
-    /// With the files that are linked in several places once, as on a disk that
-    /// is pulled, and no file shared with the tier's own.
-    fn image(path: &Path, options: &str) -> tempfile::TempDir {
+    /// A copy of a tier's directory, which shares no file with it. With `linked`, a
+    /// file that is linked in several places is one in the copy too, and otherwise
+    /// each link has its own.
+    fn image(path: &Path, linked: bool) -> tempfile::TempDir {
         let image = tempfile::tempdir().unwrap();
-        let copied = Command::new("cp")
-            .args(["-r", options])
-            .arg(path.join("."))
-            .arg(image.path())
-            .status();
-        assert!(copied.unwrap().success());
+        let mut copied = BTreeMap::new();
+        let mut dirs = vec![(path.to_owned(), image.path().to_owned())];
+        while let Some((from, to)) = dirs.pop() {
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let to = to.join(entry.file_name());
+                let found = match entry.metadata() {
+                    Ok(found) => found,
+                    // The store's own thread may have removed it since.
+                    Err(e) if e.kind() == NotFound => continue,
+                    Err(e) => panic!("{e}"),
+                };
+                if found.is_dir() {
+                    fs::create_dir(&to).unwrap();
+                    dirs.push((entry.path(), to));
+                } else if let Some(first) = copied.get(&found.ino()).filter(|_| linked) {
+                    fs::hard_link(first, &to).unwrap();
+                } else {
+                    match fs::copy(entry.path(), &to) {
+                        Ok(_) => drop(copied.insert(found.ino(), to)),
+                        Err(e) if e.kind() == NotFound => {}
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+        }
         image
     }
 
@@ -580,8 +609,7 @@ mod tests {
         let (take, of) = (images.clone(), path.path().to_owned());
         let hook = move |step| {
             // The other threads may be at work: what they remove is no one's.
-            take.borrow_mut()
-                .push((step, image(&of, "--preserve=links")));
+            take.borrow_mut().push((step, image(&of, true)));
         };
         let (second, at) = at_each_step(hook, || {
             let (second, at) = publish(&store, &[b, c]);
@@ -648,7 +676,7 @@ mod tests {
         let newest = dirs(path.path()).pop().unwrap();
         assert_eq!(dirs(path.path()).len(), 2);
 
-        let undone = image(path.path(), "--preserve=links");
+        let undone = image(path.path(), true);
         let (name, temp) = (
             undone.path().join(&newest),
             undone.path().join("capture-9.tmp"),
@@ -736,7 +764,7 @@ mod tests {
             until("its own name goes", || {
                 !name.exists() && store.stats().disk_bytes == file_bytes(path.path())
             });
-            let image = image(path.path(), "--preserve=links");
+            let image = image(path.path(), true);
             let store_of_first = start(image.path(), Some(first)).unwrap();
             bind_all(&store_of_first, &[(a, at[0], 1, ALONE)]);
             let (third, _) = publish(&store, &[a]);
@@ -790,8 +818,20 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .status();
         assert!(child.unwrap().success());
-        assert_eq!(SMALL.open_files(0), 1024 + 32);
-        assert_eq!(SMALL.open_files(2000), 2032);
+    }
+
+    #[test]
+    fn short_segments_and_new_ones_are_open_together() {
+        let most = |found: &[u64]| SMALL.open_files(found) - 32;
+        assert_eq!(most(&[]), 1024);
+        // Each has the room of a new one.
+        assert_eq!(most(&[1024; 100]), 1024);
+        assert_eq!(most(&[1 << 20; 100]), 1024);
+        // 100 of a sixteenth leave room for 1,017.
+        assert_eq!(most(&[64; 100]), 100 + 1017);
+        assert_eq!(most(&[&[64; 100][..], &[1024; 50]].concat()), 100 + 1017);
+        // More than there is room for.
+        assert_eq!(most(&[1000; 3000]), 3000);
     }
 
     #[test]
@@ -815,6 +855,41 @@ mod tests {
             assert_eq!(*read.wait().unwrap(), payload(1, ALONE));
             assert_eq!(append(&store, 3, 5), b);
         }
+    }
+
+    /// A link that is there though making it gave an error takes room until it is gone,
+    /// whatever becomes of the segment.
+    #[test]
+    fn a_link_that_may_be_there_keeps_the_room_of_its_file() {
+        let path = tempfile::tempdir().unwrap();
+        let store = create(path.path());
+        let a = append(&store, 1, ALONE);
+        let capture = store.capture(CaptureKind::FullSync).unwrap();
+        let failed = with_failing(["after capture link"; 2], || store.resolve(&capture, a));
+        assert_eq!(failed.unwrap_err().to_string(), "capture link");
+        // The directory cannot go while it holds this.
+        let dir = path.path().join(dirs(path.path()).pop().unwrap());
+        let unknown = dir.join("unknown");
+        fs::write(&unknown, "").unwrap();
+        drop(capture);
+        store.release(a, ALONE);
+        append(&store, 2, ALONE);
+        let link = names(&dir)
+            .into_iter()
+            .find(|name| name.starts_with("seg-"));
+        let link = link.expect("it was made");
+        until("its own name goes", || !path.path().join(&link).exists());
+        assert!(dir.join(&link).exists());
+        until("the next segment is made", || {
+            store.stats().disk_bytes == file_bytes(path.path())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(store.stats().disk_bytes, file_bytes(path.path()));
+        fs::remove_file(unknown).unwrap();
+        until("the directory goes", || !dir.exists());
+        until("its room is given back", || {
+            store.stats().disk_bytes == file_bytes(path.path())
+        });
     }
 
     /// A snapshot that could not be removed is tried again, and has lost its name
@@ -889,7 +964,7 @@ mod tests {
         let len = Manifest::len(2);
         changes.extend((0..len).map(|at| -> Change { ("manifest", Box::new(flip(at))) }));
         for (name, change) in changes {
-            let image = image(path.path(), "--preserve=links");
+            let image = image(path.path(), true);
             change(&image.path().join(&snap).join(name));
             let before = names(image.path());
             let e = refused(start(image.path(), Some(snapshot)));
@@ -902,11 +977,11 @@ mod tests {
             );
         }
         // The tier's own links do not matter, also where they are other files.
-        let other = image(path.path(), "--preserve=links");
+        let other = image(path.path(), true);
         fs::remove_file(other.path().join(segments[0])).unwrap();
         fs::remove_file(other.path().join(segments[1])).unwrap();
         fs::write(other.path().join(segments[1]), "another's").unwrap();
-        for image in [other, image(path.path(), "--no-preserve=links")] {
+        for image in [other, image(path.path(), false)] {
             let store = start(image.path(), Some(snapshot)).unwrap();
             let at = segments.iter().map(|name| Location {
                 segment: name[4..name.len() - 4].parse().unwrap(),
@@ -1046,7 +1121,7 @@ mod tests {
         let (_sync, _) = resolve(&store, CaptureKind::FullSync, &[a, b]);
         let resolving = store.capture(CaptureKind::Backup).unwrap();
         store.resolve(&resolving, b).unwrap();
-        let image = image(path.path(), "--preserve=links");
+        let image = image(path.path(), true);
         assert_eq!(dirs(image.path()).len(), 3);
         let store = start(image.path(), Some(snapshot)).unwrap();
         assert_eq!(dirs(image.path()).len(), 3, "not yet");
@@ -1070,7 +1145,7 @@ mod tests {
             let [a, b] = [1, 2].map(|key| append(&store, key, ALONE));
             let (snapshot, at) = publish(&store, &[a]);
             let _backup = resolve(&store, CaptureKind::Backup, &[b]);
-            let image = image(path.path(), "--preserve=links");
+            let image = image(path.path(), true);
             let store = start(image.path(), Some(snapshot)).unwrap();
             with_failing([step; 2], || bind_all(&store, &[(a, at[0], 1, ALONE)]));
             until(step, || {
@@ -1187,7 +1262,7 @@ mod tests {
         store.installed(first);
         assert!(store.stats().demotion_stopped, "a publication is no retry");
         {
-            let image = image(path.path(), "--preserve=links");
+            let image = image(path.path(), true);
             let store = start(image.path(), Some(first)).unwrap();
             bind_all(
                 &store,
@@ -1214,7 +1289,7 @@ mod tests {
         assert_ne!(of_third[0].segment, of_third[1].segment);
         check(&store, retry, 4, 100);
         drop(store);
-        let other = image(path.path(), "--preserve=links");
+        let other = image(path.path(), true);
         bind_all(
             &start(other.path(), Some(second)).unwrap(),
             &[(a, at[0], 1, 100), (b, at[1], 2, 100)],
@@ -1406,7 +1481,7 @@ mod tests {
         });
         let (snapshot, named) = last;
         assert_eq!(store.stats().records, keys.read().len() as u64);
-        let image = image(path.path(), "--preserve=links");
+        let image = image(path.path(), true);
         bind_all(&start(image.path(), Some(snapshot)).unwrap(), &named);
     }
 }

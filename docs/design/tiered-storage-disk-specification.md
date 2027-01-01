@@ -239,7 +239,7 @@ Append alignment is a checked common multiple of the read and write requirements
 **Other rules.**
 - Metadata may use buffered I/O on separate files. Overlapping buffered and direct data I/O needs an explicit coherence protocol.
 - Handle EINTR, and short or zero reads and writes, explicitly. Direct-I/O retries keep alignment, or fail or quarantine.
-- File handles are bounded, and handles used by in-flight operations are kept (§5). Every segment in use has its file open, so a tier has as many as `maxdisk` has segments, or as the snapshot of a start links if those are more, and 32 for the rest. They are kept apart from those of clients: the open-file limit is raised for them, or `maxclients` is lowered to what fits beside them, and a start that leaves no room for a client fails with an error that says so. A load that goes past `maxdisk` can need more: an `append` that cannot make its segment then fails, and the value stays in memory.
+- File handles are bounded, and handles used by in-flight operations are kept (§5). Every segment in use has its file open, so a tier has as many as `maxdisk` has segments, and 32 for the rest. The segments of a start that are shorter than a new one count beside those that `maxdisk` still has room for. They are kept apart from those of clients: the open-file limit is raised for them, or `maxclients` is lowered to what fits beside them, and a start that leaves no room for a client fails with an error that says so. A load that goes past `maxdisk` can need more: an `append` that cannot make its segment then fails, and the value stays in memory.
 
 ## 3. Lifecycles
 
