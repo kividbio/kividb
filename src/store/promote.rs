@@ -57,6 +57,31 @@ pub fn swap_identities(a: usize, b: usize) {
     identities.swap(a, b);
 }
 
+/// Give the databases the identities they had when a dump was written, before any
+/// record is appended: whether they can be, each a database's and no other's.
+pub fn restore_identities(of: Vec<u16>) -> bool {
+    let mut seen = vec![false; of.len()];
+    let each_once = of.iter().all(|id| {
+        seen.get_mut(*id as usize)
+            .is_some_and(|was| !std::mem::replace(was, true))
+    });
+    if each_once {
+        *IDENTITIES.write() = of;
+    }
+    each_once
+}
+
+/// There is a store from now on: values may be on disk.
+pub fn tier_opened() {
+    static OPENED: std::sync::Once = std::sync::Once::new();
+    // Done before it returns to anyone.
+    OPENED.call_once(|| {
+        crate::keyspace_events::tier_is_on();
+        // Keys' use is recorded from now on, whatever the policy.
+        crate::eviction::set_policy(crate::eviction::policy());
+    });
+}
+
 /// What the entry of a key and its database keeps of a record that was
 /// another's, whether the other was the key it was written for or had it
 /// from one before.
@@ -923,7 +948,6 @@ fn goes_to_disk(value: super::ValueRef<'_>) -> bool {
 /// a new directory of the data directory.
 #[cfg(any(test, debug_assertions))]
 pub fn open_for_test() -> &'static crate::tier::Store {
-    static OPENED: std::sync::Once = std::sync::Once::new();
     let tier = crate::tier::open(|| {
         #[cfg(unix)]
         if std::env::var_os("KIVIDB_TEST_TIER").is_some_and(|tier| tier == "disk") {
@@ -931,12 +955,7 @@ pub fn open_for_test() -> &'static crate::tier::Store {
         }
         crate::tier::memory::MemoryStore::new(rand::random::<u64>(), u64::MAX).into()
     });
-    // Done before it returns to anyone.
-    OPENED.call_once(|| {
-        crate::keyspace_events::tier_is_on();
-        // Keys' use is recorded from now on, whatever the policy.
-        crate::eviction::set_policy(crate::eviction::policy());
-    });
+    tier_opened();
     tier
 }
 

@@ -52,6 +52,26 @@ pub fn open(make: impl FnOnce() -> Store) -> &'static Store {
     STORE.get_or_init(make)
 }
 
+static PLACE: parking_lot::Mutex<Option<store::Place>> = parking_lot::Mutex::new(None);
+
+/// Where the process's store is to be: for [`start`], which comes after.
+pub fn keep_at(place: store::Place) {
+    *PLACE.lock() = Some(place);
+}
+
+/// Opens the process's store where it was said to be ([`keep_at`]), from the snapshot
+/// the dump to be loaded names. `None` if it was not said: there is no store.
+pub fn start(snapshot: Option<capture::SnapshotId>) -> io::Result<Option<&'static Store>> {
+    let Some(place) = PLACE.lock().take() else {
+        return Ok(None);
+    };
+    let opened = <Store as capture::Restart>::recover(place, snapshot)?;
+    if STORE.set(opened).is_err() {
+        return Err(io::Error::other("the store is open already"));
+    }
+    Ok(store())
+}
+
 /// A record's name while the server runs. It stays the same when compaction
 /// moves the record, and is given to another record once this one is
 /// released.

@@ -4,12 +4,16 @@
 //! another length, or pinned or awaited after its release. Ids are used
 //! again at once, the last one released first, so that an id kept too long
 //! names another record.
+//!
+//! With a directory ([`MemoryStore::at`]) it writes what it publishes there, a
+//! file for each snapshot, and a start of another process finds it.
 
 use super::capture::{CaptureKind, Captures, Location, Restart, SnapshotId};
 use super::{Buf, Completion, Expect, ExtentId, Record, SegmentStore, TierStats};
 use parking_lot::{Condvar, Mutex};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -33,6 +37,8 @@ struct Table {
     released: Option<HashSet<u32>>,
     published: BTreeMap<u64, Held>,
     last_published: u64,
+    /// Those of `published` whose file cannot be read.
+    damaged: BTreeSet<u64>,
     /// Of a start: ids are being bound.
     binding: Option<Held>,
     /// A start or the load of a full sync, which may go past the bound.
@@ -62,6 +68,7 @@ pub struct MemoryStore {
     seed: u64,
     /// The bytes of payloads it takes: past them, an append finds it full.
     most_bytes: u64,
+    dir: Option<PathBuf>,
     shared: Arc<Shared>,
 }
 
@@ -78,9 +85,138 @@ impl MemoryStore {
             tier: rand::random(),
             seed,
             most_bytes,
+            dir: None,
             shared: Arc::default(),
         }
     }
+
+    /// What a process left in `dir`, a new one if there is nothing: for
+    /// [`Restart::recover`].
+    pub fn at(dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let mut numbers = BTreeSet::new();
+        for file in std::fs::read_dir(dir)? {
+            let name = file?.file_name();
+            let number = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("snapshot-"));
+            numbers.extend(number.and_then(|number| number.parse::<u64>().ok()));
+        }
+        let mut store = MemoryStore::new(rand::random(), u64::MAX);
+        match std::fs::read(dir.join("tier")) {
+            Ok(id) if id.len() == 24 => {
+                store.tier.copy_from_slice(&id[..16]);
+                store.seed = u64::from_le_bytes(id[16..].try_into().expect("8 bytes"));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && numbers.is_empty() => {
+                let mut id = store.tier.to_vec();
+                id.extend_from_slice(&store.seed.to_le_bytes());
+                write_whole(dir, "tier", &id)?;
+            }
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(e) => return Err(e),
+        }
+        let mut table = Table::default();
+        for number in numbers {
+            let (held, appended) = read_snapshot(dir, store.tier, number).unwrap_or_else(|_| {
+                table.damaged.insert(number);
+                Default::default()
+            });
+            table.published.insert(number, held);
+            table.last_published = number;
+            table.appended = table.appended.max(appended);
+        }
+        store.shared = Arc::new(Shared {
+            table: Mutex::new(table),
+            turn: Condvar::new(),
+        });
+        store.dir = Some(dir.to_path_buf());
+        Ok(store)
+    }
+
+    /// Whether a start of another process finds what it publishes.
+    pub fn keeps_snapshots(&self) -> bool {
+        self.dir.is_some()
+    }
+}
+
+/// Write a file that is there whole or not at all, and on disk once this returns.
+fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, dir.join(name))?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// A snapshot's file: the tier's id, its number, how many records were appended by
+/// then, its records, and the XXH3-64 of all that.
+fn write_snapshot(
+    dir: &Path,
+    tier: [u8; 16],
+    number: u64,
+    held: &Held,
+    appended: u64,
+) -> io::Result<()> {
+    let mut out = tier.to_vec();
+    for n in [number, appended, held.len() as u64] {
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+    for (at, record) in held {
+        out.extend_from_slice(&record.id.0.to_le_bytes());
+        out.extend_from_slice(&at.segment.to_le_bytes());
+        out.extend_from_slice(&at.offset.to_le_bytes());
+        out.extend_from_slice(&record.key_hash.to_le_bytes());
+        out.extend_from_slice(&record.db.to_le_bytes());
+        out.extend_from_slice(&(record.payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&record.payload);
+    }
+    let hash = xxhash_rust::xxh3::xxh3_64(&out);
+    out.extend_from_slice(&hash.to_le_bytes());
+    write_whole(dir, &format!("snapshot-{number}"), &out)
+}
+
+fn read_snapshot(dir: &Path, tier: [u8; 16], number: u64) -> io::Result<(Held, u64)> {
+    fn take<const N: usize>(from: &mut &[u8]) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        from.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+    let all = std::fs::read(dir.join(format!("snapshot-{number}")))?;
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let (mut from, hash) = all.split_last_chunk::<8>().ok_or_else(invalid)?;
+    let from = &mut from;
+    if xxhash_rust::xxh3::xxh3_64(from) != u64::from_le_bytes(*hash)
+        || take::<16>(from)? != tier
+        || u64::from_le_bytes(take(from)?) != number
+    {
+        return Err(invalid());
+    }
+    let appended = u64::from_le_bytes(take(from)?);
+    let mut held = Held::new();
+    for _ in 0..u64::from_le_bytes(take(from)?) {
+        let id = ExtentId(u32::from_le_bytes(take(from)?));
+        let at = Location {
+            segment: u64::from_le_bytes(take(from)?),
+            offset: u32::from_le_bytes(take(from)?),
+        };
+        let key_hash = u64::from_le_bytes(take(from)?);
+        let db = u16::from_le_bytes(take(from)?);
+        let len = u32::from_le_bytes(take(from)?) as usize;
+        let payload = from.split_off(..len).ok_or_else(invalid)?.to_vec();
+        let kept = Kept {
+            id,
+            key_hash,
+            db,
+            payload,
+            at,
+        };
+        held.insert(at, Arc::new(kept));
+    }
+    Ok((held, appended))
 }
 
 impl SegmentStore for MemoryStore {
@@ -301,9 +437,15 @@ impl Captures for MemoryStore {
         if capture.kind != CaptureKind::Checkpoint {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let (number, appended) = {
+            let mut table = self.shared.table.lock();
+            table.last_published += 1;
+            (table.last_published, table.appended)
+        };
+        if let Some(dir) = &self.dir {
+            write_snapshot(dir, self.tier, number, &capture.held, appended)?;
+        }
         let mut table = self.shared.table.lock();
-        table.last_published += 1;
-        let number = table.last_published;
         table.published.insert(number, capture.held);
         Ok(SnapshotId {
             tier: self.tier,
@@ -319,8 +461,14 @@ impl Captures for MemoryStore {
         // Let go of with the table free.
         let kept = table.published.split_off(&number);
         let gone = std::mem::replace(&mut table.published, kept);
+        table.damaged = table.damaged.split_off(&number);
         drop(table);
-        drop(gone);
+        // One that stays is found again by the next start, and goes then.
+        for number in gone.keys() {
+            if let Some(dir) = &self.dir {
+                let _ = std::fs::remove_file(dir.join(format!("snapshot-{number}")));
+            }
+        }
     }
 }
 
@@ -329,15 +477,19 @@ impl Restart for MemoryStore {
     type Place = MemoryStore;
 
     fn recover(place: MemoryStore, snapshot: Option<SnapshotId>) -> io::Result<Self> {
-        let (published, last_published, appended) = {
+        let (published, damaged, last_published, appended) = {
             let mut table = place.shared.table.lock();
             crate::memory_use::counted_again(table.live_bytes as usize);
             table.live_bytes = 0;
             let published = std::mem::take(&mut table.published);
-            (published, table.last_published, table.appended)
+            let damaged = std::mem::take(&mut table.damaged);
+            (published, damaged, table.last_published, table.appended)
         };
         let binding = match snapshot {
             Some(SnapshotId { tier, number }) => {
+                if tier == place.tier && damaged.contains(&number) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 let held = published.get(&number).filter(|_| tier == place.tier);
                 held.ok_or(io::ErrorKind::NotFound)?.clone()
             }
@@ -347,6 +499,7 @@ impl Restart for MemoryStore {
             binding: Some(binding),
             loading: true,
             published,
+            damaged,
             last_published,
             appended,
             ..Table::default()

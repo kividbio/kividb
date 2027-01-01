@@ -552,3 +552,407 @@ fn empty_lines_are_for_those_that_take_them() {
         }
     }
 }
+
+// ── A tier that outlasts the process ─────────────────────────────────────────
+// The stand-in keeps what it publishes in the directory `tier`, whatever
+// `KIVIDB_TEST_TIER` says: the dump of a checkpoint names the records, and a start
+// finds them.
+
+const KEPT: (&str, &str) = ("KIVIDB_TEST_TIER_AT", "tier");
+
+type Dir = std::sync::Arc<tempfile::TempDir>;
+
+fn new_dir() -> Dir {
+    std::sync::Arc::new(tempfile::tempdir().unwrap())
+}
+
+fn kept(dir: &Dir, io: &str, extra: &[&str]) -> Server {
+    Server::start_with(dir.clone(), io, extra, &[KEPT])
+}
+
+fn kill(mut server: Server) {
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+}
+
+/// The snapshots the tier has.
+fn snapshots(dir: &Dir) -> Vec<String> {
+    let files = std::fs::read_dir(dir.path().join("tier")).unwrap();
+    let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<String> = names
+        .filter(|name| name.starts_with("snapshot-") && !name.ends_with(".tmp"))
+        .collect();
+    names.sort();
+    names
+}
+
+fn dump_of(dir: &Dir) -> Vec<u8> {
+    std::fs::read(dir.path().join("dump.kdb")).unwrap()
+}
+
+/// What there is, with all of it on disk again after it was read.
+fn dataset_on_disk(conn: &mut Conn) -> Vec<String> {
+    let all = dataset(conn);
+    for db in [1, 0] {
+        conn.cmd(&format!("SELECT {db}"));
+        let keys = conn.cmd("KEYS *");
+        let keys = keys[1..keys.len() - 1].trim();
+        if !keys.is_empty() {
+            conn.cmd(&format!("DEBUG TIER DEMOTE {keys}"));
+        }
+    }
+    all
+}
+
+fn checkpoint(dir: &Dir, conn: &mut Conn, aof: &str) {
+    if aof == "yes" {
+        let number = || std::fs::read(dir.path().join("dump.kdb.gen")).ok();
+        let before = number();
+        conn.cmd("BGREWRITEAOF");
+        wait_until("the rewrite", || {
+            number() != before && info(conn, "aof_rewrite_in_progress:") == 0
+        });
+    } else {
+        assert_eq!(conn.cmd("SAVE"), "OK");
+    }
+}
+
+/// A start puts the keys back without their values: none is read but the series, for
+/// their labels. Again after a second save, with the databases swapped between.
+#[test]
+fn a_start_takes_what_is_on_disk_by_where_it_is() {
+    for io in io_models() {
+        for (aof, compressed) in [("no", "no"), ("no", "yes"), ("yes", "no")] {
+            let case = format!("{io}, AOF {aof}, compressed {compressed}");
+            let extra = ["--appendonly", aof, "--rdbcompression", compressed];
+            let dir = new_dir();
+            let server = kept(&dir, io, &extra);
+            let mut conn = server.conn();
+            fill(&mut conn);
+            conn.cmd("SET in-memory v");
+            assert_eq!(conn.cmd("SWAPDB 0 1"), "OK");
+            let mut all = dataset_on_disk(&mut conn);
+            conn.cmd("SELECT 1");
+            conn.cmd("SET in-memory v");
+            // Its record is one written for another key.
+            assert_eq!(conn.cmd("RENAME timed timer"), "OK");
+            let renamed = all.iter_mut().find(|key| key.starts_with("1 timed "));
+            let renamed = renamed.unwrap();
+            *renamed = renamed.replace(" timed ", " timer ");
+            let records = number(&mut conn, "DEBUG TIER RECORDS");
+            assert_eq!(records, all.len() as i64 - 1, "{case}");
+            let read = number(&mut conn, "DEBUG TIER READS");
+            checkpoint(&dir, &mut conn, aof);
+            assert_eq!(number(&mut conn, "DEBUG TIER READS"), read, "{case}");
+            assert!(dump_of(&dir).starts_with(b"KIVIDBT1"), "{case}");
+            let dump = dump_of(&dir);
+            assert!(!dump.windows(50).any(|some| some == [b'v'; 50]), "{case}");
+            kill(server);
+
+            let server = kept(&dir, io, &extra);
+            let mut conn = server.conn();
+            assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), records, "{case}");
+            assert_eq!(number(&mut conn, "DEBUG TIER READS"), 1, "{case}");
+            conn.cmd("SELECT 1");
+            assert_eq!(conn.cmd("TS.QUERYINDEX k=v"), "[series]", "{case}");
+            // New records take no id, nor place, of those.
+            for i in 0..50 {
+                conn.cmd(&format!("SET new{i} {}", value(i)));
+                assert_eq!(number(&mut conn, &format!("DEBUG TIER DEMOTE new{i}")), 1);
+            }
+            for i in 0..50 {
+                assert_eq!(conn.cmd(&format!("GET new{i}")), value(i), "{case}");
+                conn.cmd(&format!("DEL new{i}"));
+            }
+            assert_eq!(dataset_on_disk(&mut conn), all, "{case}");
+            // A full sync has the values.
+            let copy = Server::start(io, &[]);
+            let mut replica = copy.conn();
+            replica.cmd(&format!("REPLICAOF 127.0.0.1 {}", server.port));
+            in_step(&mut replica);
+            assert_eq!(dataset(&mut replica), all, "{case}");
+            drop(copy);
+            conn.cmd("SWAPDB 0 1");
+            checkpoint(&dir, &mut conn, aof);
+            conn.cmd("SWAPDB 0 1");
+            conn.cmd("SELECT 1");
+            conn.cmd("RPUSH list since");
+            conn.cmd("RENAME hash moved");
+            let all = match aof {
+                "yes" => dataset(&mut conn),
+                _ => all,
+            };
+            kill(server);
+
+            let server = kept(&dir, io, &extra);
+            let mut conn = server.conn();
+            if aof == "no" {
+                // As it was when saved.
+                conn.cmd("SWAPDB 0 1");
+            }
+            assert_eq!(dataset(&mut conn), all, "{case}");
+            assert_eq!(snapshots(&dir).len(), 1, "{case}");
+        }
+    }
+}
+
+/// Killed at any step of a checkpoint, the next start has the dataset: all of it with a
+/// log, and without one what the last dump in its place has.
+#[test]
+fn a_checkpoint_killed_at_any_step_leaves_one_to_start_from() {
+    let steps = [
+        ("snapshot-resolved", false, 1),
+        ("snapshot-published", false, 2),
+        ("dump-installing", false, 2),
+        ("dump-installed", true, 2),
+    ];
+    for io in io_models() {
+        for aof in ["no", "yes"] {
+            for (step, installed, left) in steps {
+                let case = format!("{io}, AOF {aof}, {step}");
+                let extra = ["--appendonly", aof];
+                let dir = new_dir();
+                let env = [KEPT, ("KIVIDB_TEST_FAILPOINTS", step)];
+                let server = Server::start_with(dir.clone(), io, &extra, &env);
+                let mut conn = server.conn();
+                fill(&mut conn);
+                let first = dataset_on_disk(&mut conn);
+                let at = |n: u32| dir.path().join(format!("failpoint.{step}.{n}"));
+                let ask = if aof == "yes" {
+                    "BGREWRITEAOF"
+                } else {
+                    "BGSAVE"
+                };
+                conn.cmd(ask);
+                wait_until(&case, || at(1).exists());
+                std::fs::remove_file(at(1)).unwrap();
+                wait_until(&case, || {
+                    info(&mut conn, "aof_rewrite_in_progress:") == 0
+                        && info(&mut conn, "rdb_bgsave_in_progress:") == 0
+                });
+                assert_eq!(snapshots(&dir), ["snapshot-1"], "{case}");
+                // Written over, gone, changed, new: and their ids other keys'.
+                conn.cmd(&format!("SET timed {}", value(9)));
+                conn.cmd("DEL set zset");
+                conn.cmd("HSET hash f 2");
+                conn.cmd(&format!("SET later {}", value(8)));
+                let second = dataset_on_disk(&mut conn);
+                conn.cmd(ask);
+                wait_until(&case, || at(2).exists());
+                kill(server);
+                std::fs::remove_file(at(2)).unwrap();
+                assert_eq!(snapshots(&dir).len(), left, "{case}");
+
+                let server = kept(&dir, io, &extra);
+                let mut conn = server.conn();
+                let now = dataset_on_disk(&mut conn);
+                let wanted = if aof == "yes" || installed {
+                    second
+                } else {
+                    first
+                };
+                assert_eq!(now, wanted, "{case}");
+                if aof == "yes" && left > 1 {
+                    // It takes the checkpoint that settles it by itself.
+                    wait_until(&case, || snapshots(&dir).len() == 1);
+                } else {
+                    assert_eq!(snapshots(&dir).len(), left, "{case}");
+                    checkpoint(&dir, &mut conn, aof);
+                    assert_eq!(snapshots(&dir).len(), 1, "{case}");
+                }
+                kill(server);
+                let server = kept(&dir, io, &extra);
+                assert_eq!(dataset(&mut server.conn()), now, "{case}");
+            }
+        }
+    }
+}
+
+/// The dump names the records the keys had at the cut, whatever they have since.
+#[test]
+fn a_dump_names_the_records_of_its_cut() {
+    for io in io_models() {
+        for aof in ["no", "yes"] {
+            let case = format!("{io}, AOF {aof}");
+            let extra = ["--appendonly", aof];
+            let dir = new_dir();
+            let env = [KEPT, ("KIVIDB_TEST_FAILPOINTS", "snapshot-writing")];
+            let server = Server::start_with(dir.clone(), io, &extra, &env);
+            let mut conn = server.conn();
+            fill(&mut conn);
+            let at_cut = dataset_on_disk(&mut conn);
+            conn.cmd(if aof == "yes" {
+                "BGREWRITEAOF"
+            } else {
+                "BGSAVE"
+            });
+            let held = dir.path().join("failpoint.snapshot-writing.1");
+            wait_until(&case, || held.exists());
+            conn.cmd(&format!("SET timed {}", value(5)));
+            conn.cmd("DEL list set zset hash");
+            conn.cmd("SWAPDB 0 1");
+            conn.cmd(&format!("SET list {}", value(6)));
+            let since = dataset_on_disk(&mut conn);
+            std::fs::remove_file(held).unwrap();
+            wait_until(&case, || {
+                info(&mut conn, "aof_rewrite_in_progress:") == 0
+                    && info(&mut conn, "rdb_bgsave_in_progress:") == 0
+            });
+            kill(server);
+            let server = kept(&dir, io, &extra);
+            let wanted = if aof == "yes" { since } else { at_cut };
+            assert_eq!(dataset(&mut server.conn()), wanted, "{case}");
+        }
+    }
+}
+
+/// A checkpoint that fails removes nothing, whether the tier or the dump could not be
+/// written; the next that does not takes its place. Without a value on disk, the dump
+/// is as any other.
+#[test]
+fn a_checkpoint_that_fails_leaves_the_one_before() {
+    for io in io_models() {
+        let dir = new_dir();
+        let server = kept(&dir, io, &[]);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        let all = dataset_on_disk(&mut conn);
+        assert_eq!(conn.cmd("SAVE"), "OK", "{io}");
+        let dump = dump_of(&dir);
+        conn.cmd("DEL timed");
+        let tmp = dir.path().join("tier/snapshot-2.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(conn.cmd("SAVE").starts_with('-'), "{io}");
+        std::fs::remove_dir(&tmp).unwrap();
+        assert_eq!(snapshots(&dir), ["snapshot-1"], "{io}");
+        // The save that failed wrote no dump: this is the second's name.
+        let tmp = format!("dump.kdb.{}.2.tmp", server.child.id());
+        let tmp = dir.path().join(tmp);
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(conn.cmd("SAVE").starts_with('-'), "{io}");
+        std::fs::remove_dir(&tmp).unwrap();
+        assert_eq!(snapshots(&dir), ["snapshot-1", "snapshot-3"], "{io}");
+        assert!(dump_of(&dir) == dump, "{io}");
+        kill(server);
+
+        let server = kept(&dir, io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(dataset(&mut conn), all, "{io}");
+        conn.cmd("FLUSHALL");
+        conn.cmd("SET a b");
+        assert_eq!(conn.cmd("SAVE"), "OK", "{io}");
+        assert_eq!(snapshots(&dir), ["snapshot-4"], "{io}");
+        assert!(dump_of(&dir).starts_with(b"KIVIDB01"), "{io}");
+        kill(server);
+        let plain = Server::start_in(dir, io, &[]);
+        assert_eq!(plain.conn().cmd("GET a"), "b", "{io}");
+    }
+}
+
+/// What a server that does not start says.
+fn refusal(dir: &Dir, extra: &[&str], env: &[(&str, &str)]) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kividb"))
+        .args(["--port", &common::free_port().to_string()])
+        .args(["--bind", "127.0.0.1"])
+        .args(extra)
+        .envs(env.iter().copied())
+        .current_dir(dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > until {
+            child.kill().unwrap();
+            panic!("it started");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+}
+
+/// A dump whose places are damaged, or whose records are not all there, is not loaded:
+/// nor is one without its tier. Each says what is not there.
+#[test]
+fn a_start_refuses_places_it_cannot_go_by() {
+    let dir = new_dir();
+    let server = kept(&dir, io_models()[0], &[]);
+    let mut conn = server.conn();
+    fill(&mut conn);
+    // More than one part of them.
+    let long = "k".repeat(1000);
+    for from in (0..1500).step_by(100) {
+        let keys: Vec<String> = (from..from + 100).map(|i| format!("{i}{long}")).collect();
+        let pairs: Vec<String> = keys.iter().map(|key| format!("{key} v")).collect();
+        conn.cmd(&format!("MSET {}", pairs.join(" ")));
+        conn.cmd(&format!("DEBUG TIER DEMOTE {}", keys.join(" ")));
+    }
+    let all = dataset_on_disk(&mut conn);
+    assert_eq!(conn.cmd("SAVE"), "OK");
+    kill(server);
+    let dump = dump_of(&dir);
+    let path = dir.path().join("dump.kdb");
+
+    // Where each part begins, its header included, and the image after the last.
+    let mut parts = vec![8];
+    loop {
+        let at = *parts.last().unwrap();
+        let len = u32::from_le_bytes(dump[at..at + 4].try_into().unwrap()) as usize;
+        parts.push(at + 12 + len);
+        if len == 0 {
+            break;
+        }
+    }
+    assert!(parts.len() >= 4, "{parts:?}");
+    let image = *parts.last().unwrap();
+    assert!(dump[image..].starts_with(b"KIVIDB01"));
+    let (one, two, three) = (parts[0], parts[1], parts[2]);
+    for (what, at) in [
+        ("the tier's id", one + 12),
+        ("a count", one + 12 + 30),
+        ("a hash", one + 4),
+        ("the first part", two - 1),
+        ("the second part", two + 500),
+        ("the end", image - 1),
+    ] {
+        let mut bad = dump.clone();
+        bad[at] ^= 1;
+        std::fs::write(&path, bad).unwrap();
+        let said = refusal(&dir, &[], &[KEPT]);
+        assert!(said.contains("are damaged"), "{what}: {said}");
+    }
+    for cut in [9, two - 1, two, two + 5, image - 1] {
+        std::fs::write(&path, &dump[..cut]).unwrap();
+        let said = refusal(&dir, &[], &[KEPT]);
+        assert!(said.contains("cut short"), "{cut}: {said}");
+    }
+    std::fs::write(&path, &dump[..image]).unwrap();
+    assert!(refusal(&dir, &[], &[KEPT]).contains("dump.kdb cannot be loaded"));
+    // One part left out.
+    std::fs::write(&path, [&dump[..two], &dump[three..]].concat()).unwrap();
+    assert!(refusal(&dir, &[], &[KEPT]).contains("are damaged"));
+    std::fs::write(&path, &dump).unwrap();
+
+    assert!(refusal(&dir, &[], &[]).contains("this server has none"));
+    let few = ["--databases", "1"];
+    assert!(refusal(&dir, &few, &[KEPT]).contains("values on disk in database 1"));
+    let preload = ["--preload-file", "rdb:dump.kdb"];
+    assert!(refusal(&dir, &preload, &[]).contains("storage tier of the server that wrote it"));
+    // The snapshot: damaged, not there, and another tier's.
+    let snapshot = dir.path().join("tier/snapshot-1");
+    let records = std::fs::read(&snapshot).unwrap();
+    std::fs::write(&snapshot, &records[..records.len() - 1]).unwrap();
+    assert!(refusal(&dir, &[], &[KEPT]).contains("does not open from snapshot 1"));
+    std::fs::remove_file(&snapshot).unwrap();
+    assert!(refusal(&dir, &[], &[KEPT]).contains("does not open from snapshot 1"));
+    std::fs::write(&snapshot, &records).unwrap();
+    let other = [("KIVIDB_TEST_TIER_AT", "another")];
+    assert!(refusal(&dir, &[], &other).contains("does not open from snapshot 1"));
+
+    // None of that changed anything.
+    let server = kept(&dir, io_models()[0], &[]);
+    assert_eq!(dataset(&mut server.conn()), all);
+}

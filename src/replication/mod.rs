@@ -2955,7 +2955,8 @@ impl<R: std::io::Read> std::io::Read for FingerprintReader<R> {
 }
 
 /// Load the dump at `path`, as `snapshot::load_snapshot` does, with the
-/// fingerprint of the bytes that were loaded.
+/// fingerprint of the bytes that were loaded. What it names of values on disk is not
+/// loaded here but before, by `snapshot::on_disk::restore_places`.
 pub fn load_dump(
     path: &str,
 ) -> std::io::Result<(crate::snapshot::LoadedSnapshot, DumpFingerprint)> {
@@ -2963,7 +2964,9 @@ pub fn load_dump(
     // fingerprint is of the reading that loaded it.
     let (loaded, reader) = crate::snapshot::load_snapshot_with(|| {
         let file = std::fs::File::open(path)?;
-        Ok(std::io::BufReader::new(FingerprintReader::new(file)))
+        let mut reader = std::io::BufReader::new(FingerprintReader::new(file));
+        crate::snapshot::on_disk::skip_places(&mut reader)?;
+        Ok(reader)
     })
     .map_err(|e| crate::snapshot::refusal_of_file(e, path))?;
     // What the buffer holds beyond what was parsed has been fingerprinted.
@@ -3062,18 +3065,11 @@ fn save_dataset_with(
             }
             crate::snapshot::freeze_disk_at_cut(&mut turn, store, Some(index_store), cut.as_ref())
         }?;
-        let tmp = crate::aof::temp_dump_name();
         // With a save number of its own, as a checkpoint's: put in place
         // without one, the dump kept the number of the log beside it, and a
         // start with the AOF on replayed that log over it (#354).
         let generation = crate::aof::next_generation();
-        if let Err(e) = frozen
-            .write_file(&tmp)
-            .and_then(|()| crate::aof::install_dump(&tmp, generation, true))
-        {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        crate::aof::write_and_install(frozen, generation, true)?;
         // The open log no longer goes on from it (#350); none on disk goes
         // with it (#354).
         crate::aof::dump_saved_without_log();

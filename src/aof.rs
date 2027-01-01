@@ -3677,12 +3677,7 @@ fn checkpoint_inner(
 
     let workers = frozen.worker_times.len();
     let (worker_median, worker_max) = worker_times(&mut frozen.worker_times);
-    let tmp_path = temp_dump_name();
-    let written = frozen
-        .write_file(&tmp_path)
-        .and_then(|()| install_dump(&tmp_path, generation, !aof_on));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp_path);
+    if let Err(e) = write_and_install(frozen, generation, !aof_on) {
         log_warn!(
             "AOF: the snapshot of the checkpoint could not be written: {e} — {AOF_PREV_PATH} is \
              kept and replayed before the log on the next start"
@@ -3891,6 +3886,31 @@ pub fn remove_cut_short_dumps() {
     }
 }
 
+/// Write `frozen` and put it in place ([`install_dump`]). Only once that is done
+/// without an error do the snapshots before it go from the storage tier: after any
+/// other outcome, a start may find the dump before this one.
+pub(crate) fn write_and_install(
+    frozen: crate::snapshot::FrozenDataset,
+    generation: u64,
+    alone: bool,
+) -> std::io::Result<()> {
+    let tmp = temp_dump_name();
+    let snapshot = frozen
+        .write_file(&tmp)
+        .and_then(|snapshot| {
+            install_dump(&tmp, generation, alone)?;
+            Ok(snapshot)
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+    if let Some(snapshot) = snapshot {
+        failpoint("dump-installed");
+        crate::snapshot::on_disk::installed(snapshot);
+    }
+    Ok(())
+}
+
 /// Put the dump written to `tmp` in place as save number `generation`, with
 /// the checkpoint's turn held. The save number, and which dump it is the
 /// number of, take their name before the dump takes its own: a crash between
@@ -3902,7 +3922,7 @@ pub fn remove_cut_short_dumps() {
 /// could otherwise keep the dump's rename and lose the number's: an old
 /// number beside a new dump, which recovery reads as a dump replaced since,
 /// and leaves out the logs that go on from it.
-pub(crate) fn install_dump(tmp: &str, generation: u64, alone: bool) -> std::io::Result<()> {
+fn install_dump(tmp: &str, generation: u64, alone: bool) -> std::io::Result<()> {
     let logs = if alone { Some(logs_as_saved()?) } else { None };
     write_saved(generation, file_fingerprint(tmp)?, logs)?;
     // The replication point beside the dump there now is that dump's: gone, on
@@ -4328,6 +4348,15 @@ pub fn spawn_auto_rewrite_thread(
     crate::cpus::spawn(move || {
         loop {
             std::thread::sleep(AUTO_REWRITE_CHECK);
+            if CHECKPOINT_TO_SETTLE.swap(false, Ordering::Relaxed)
+                && AOF_ENABLED.load(Ordering::Relaxed)
+            {
+                log_info!("AOF: a checkpoint, as the start found more than one tier snapshot");
+                if let Err(e) = checkpoint(&store, &index_store) {
+                    log_warn!("AOF: that checkpoint failed: {e}");
+                }
+                continue;
+            }
             let percentage = AUTO_REWRITE_PERCENTAGE.load(Ordering::Relaxed);
             let min_size = AUTO_REWRITE_MIN_SIZE.load(Ordering::Relaxed);
             if !should_auto_rewrite(percentage, min_size) {
@@ -5209,10 +5238,16 @@ pub fn recover_local(
         dump_fingerprint: None,
     };
 
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("KIVIDB_TEST_TIER_AT") {
+        crate::tier::keep_at(crate::tier::store::Place::Memory(dir.into()));
+    }
+
     // `preload-file`: load exactly this, and nothing else. An operator who
     // names a file to restore from must not come up on some other dataset —
     // or an empty one — because the file was missing or damaged.
     if !config.preload_file.is_empty() {
+        open_tier_without_places(store);
         match preload(
             &config.preload_file,
             store,
@@ -5226,6 +5261,7 @@ pub fn recover_local(
         ) {
             Ok(names) => {
                 recovery.index_names = names;
+                tier_started(aof_enabled);
                 return recovery;
             }
             Err(e) => {
@@ -5249,8 +5285,13 @@ pub fn recover_local(
 
     if kdb_path.exists() {
         log_info!("Found dump.kdb — loading native snapshot");
-        match crate::replication::load_dump("dump.kdb") {
-            Ok((loaded, fingerprint)) => {
+        let loaded =
+            crate::snapshot::on_disk::restore_places(Some("dump.kdb"), store).and_then(|on_disk| {
+                let (loaded, fingerprint) = crate::replication::load_dump("dump.kdb")?;
+                Ok((loaded, fingerprint, on_disk))
+            });
+        match loaded {
+            Ok((loaded, fingerprint, on_disk)) => {
                 kdb_loaded = true;
                 recovery.exact_dump = true;
                 recovery.dump_fingerprint = Some(fingerprint);
@@ -5275,6 +5316,9 @@ pub fn recover_local(
                     let with_ttl = crate::snapshot::restore_expiries_into_store(expiries, store);
                     crate::snapshot::restore_blessed_into_store(blessed, store);
                     log_info!("Loaded {total} keys from snapshot ({with_ttl} with a TTL)");
+                    if on_disk > 0 {
+                        log_info!("{on_disk} more have their values in the storage tier");
+                    }
                     dump_loaded = true;
                 }
                 if !index_schemas.is_empty() {
@@ -5295,6 +5339,7 @@ pub fn recover_local(
         }
     } else if rdb_path.exists() {
         log_info!("Found dump.rdb — loading Redis RDB snapshot");
+        open_tier_without_places(store);
         let loaded = std::fs::File::open("dump.rdb")
             .and_then(|file| crate::snapshot::load_redis_rdb_marked(std::io::BufReader::new(file)));
         match loaded {
@@ -5311,6 +5356,8 @@ pub fn recover_local(
             Ok(_) => {}
             Err(e) => fatal_persistence(&format!("dump.rdb cannot be loaded: {e}")),
         }
+    } else {
+        open_tier_without_places(store);
     }
 
     if aof_enabled {
@@ -5598,8 +5645,29 @@ pub fn recover_local(
     // The commands of a log put their series in the index of labels; a snapshot
     // does not hold it, so those of the dump are put in here.
     crate::store::rebuild_ts_label_index(store, ts_index);
+    tier_started(aof_enabled);
     recovery
 }
+
+/// Open the storage tier, if there is to be one, for a start without a dump that
+/// names values in it.
+fn open_tier_without_places(store: &crate::store::Store) {
+    if let Err(e) = crate::snapshot::on_disk::restore_places(None, store) {
+        fatal_persistence(&format!("the storage tier cannot be opened: {e}"));
+    }
+}
+
+/// Everything is loaded, and no client is served yet.
+fn tier_started(aof_enabled: bool) {
+    if crate::snapshot::on_disk::started() && aof_enabled {
+        CHECKPOINT_TO_SETTLE.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The start found a snapshot in the storage tier besides the one it loaded: a
+/// checkpoint is due, after which only its own is kept ([`spawn_auto_rewrite_thread`]).
+static CHECKPOINT_TO_SETTLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Load a `preload-file` target: `aof:<manifest>` (a sealed backup: its base
 /// snapshot, then its incremental file replayed on top) or `rdb:<file>` (one

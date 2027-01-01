@@ -724,20 +724,24 @@ pub fn clear_ts_label_index(ts: &SharedTsIndex) {
 /// themselves were all present.
 pub fn rebuild_ts_label_index(store: &Store, ts: &SharedTsIndex) {
     let mut index = TsLabelIndex::new();
+    let mut add = |key: &[u8], series: &crate::types::TsInner| {
+        for (label, label_value) in series.labels.iter() {
+            index
+                .entry(format!("{label}={label_value}"))
+                .or_default()
+                .insert(crate::key_bytes::text_of(key).into_owned());
+        }
+    };
     for db in store.iter() {
         for shard in db.iter() {
             for (key, value) in shard.read().iter() {
                 if let ValueRef::TimeSeries(series) = value {
-                    for (label, label_value) in series.read().labels.iter() {
-                        index
-                            .entry(format!("{label}={label_value}"))
-                            .or_default()
-                            .insert(crate::key_bytes::text_of(key).into_owned());
-                    }
+                    add(key, &series.read());
                 }
             }
         }
     }
+    crate::snapshot::on_disk::series_on_disk(store, add);
     *ts.write() = index;
 }
 

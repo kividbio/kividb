@@ -1,7 +1,7 @@
 //! The store the process uses: on disk, or the stand-in in memory. What tests
 //! ask of the disk (that it is slow, fails or refuses) is done here, above both.
 
-use super::capture::{CaptureKind, Captures, Location, SnapshotId};
+use super::capture::{CaptureKind, Captures, Location, Restart, SnapshotId};
 #[cfg(unix)]
 use super::disk::{self, DiskStore};
 use super::memory::{self, MemoryStore};
@@ -133,6 +133,11 @@ impl Store {
         self.captures().is_ok()
     }
 
+    /// Whether what it publishes outlasts the process, so that a dump may name it.
+    pub fn keeps_snapshots(&self) -> bool {
+        self.captures().is_ok_and(MemoryStore::keeps_snapshots)
+    }
+
     fn captures(&self) -> io::Result<&MemoryStore> {
         match &self.kept {
             Kept::Memory(store) => Ok(store),
@@ -192,6 +197,43 @@ impl Captures for Store {
     fn installed(&self, snapshot: SnapshotId) {
         if let Ok(store) = self.captures() {
             store.installed(snapshot);
+        }
+    }
+}
+
+/// Where a store of either kind is.
+pub enum Place {
+    /// The directory of a stand-in ([`MemoryStore::at`]).
+    Memory(std::path::PathBuf),
+}
+
+impl Restart for Store {
+    type Place = Place;
+
+    fn recover(place: Place, snapshot: Option<SnapshotId>) -> io::Result<Self> {
+        let Place::Memory(dir) = place;
+        MemoryStore::recover(MemoryStore::at(&dir)?, snapshot).map(Store::from)
+    }
+
+    fn bind(&self, extent: ExtentId, at: Location, len: u32) -> io::Result<()> {
+        self.captures()?.bind(extent, at, len)
+    }
+
+    fn bound(&self) {
+        if let Ok(store) = self.captures() {
+            store.bound();
+        }
+    }
+
+    fn loading(&self) {
+        if let Ok(store) = self.captures() {
+            store.loading();
+        }
+    }
+
+    fn started(&self) {
+        if let Ok(store) = self.captures() {
+            store.started();
         }
     }
 }
