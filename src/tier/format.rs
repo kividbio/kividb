@@ -113,6 +113,89 @@ impl SegmentHeader {
     }
 }
 
+const MANIFEST_MAGIC: [u8; 8] = *b"KIVMAN01";
+const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_SEGMENTS_AT: usize = 48;
+const MANIFEST_SEGMENT_LEN: usize = 16;
+
+/// What a snapshot's directory holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub tier_id: [u8; 16],
+    /// Of the hashes of keys in the tier's records.
+    pub seed: u64,
+    /// The snapshot's own.
+    pub number: u64,
+    /// The segments it names, by their numbers from the lowest, each with the end
+    /// of its synced records. What the file has after that is not the snapshot's.
+    pub segments: Vec<(u64, u32)>,
+}
+
+impl Manifest {
+    /// The bytes of one that names so many segments.
+    pub fn len(segments: usize) -> usize {
+        MANIFEST_SEGMENTS_AT + segments * MANIFEST_SEGMENT_LEN + CHECKSUM_LEN
+    }
+
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let count = u32::try_from(self.segments.len()).map_err(io::Error::other)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(Self::len(self.segments.len()))?;
+        out.extend_from_slice(&MANIFEST_MAGIC);
+        out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&self.tier_id);
+        out.extend_from_slice(&self.seed.to_le_bytes());
+        out.extend_from_slice(&self.number.to_le_bytes());
+        for (number, end) in &self.segments {
+            out.extend_from_slice(&number.to_le_bytes());
+            out.extend_from_slice(&end.to_le_bytes());
+            out.extend_from_slice(&[0; 4]);
+        }
+        out.extend_from_slice(&crc32c::crc32c(&out).to_le_bytes());
+        Ok(out)
+    }
+
+    /// `InvalidData` when it is damaged or names a segment twice, `Unsupported`
+    /// when it is whole and of a format this version does not know.
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() < Self::len(0) || bytes[..8] != MANIFEST_MAGIC {
+            return Err(invalid("it is not a manifest"));
+        }
+        let (body, checksum) = bytes.split_at(bytes.len() - CHECKSUM_LEN);
+        if u32::from_le_bytes(field(checksum, 0)) != crc32c::crc32c(body) {
+            return Err(invalid("its checksum does not match"));
+        }
+        if u32::from_le_bytes(field(body, 8)) != MANIFEST_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "it is of a format this version does not know",
+            ));
+        }
+        let segments = body[MANIFEST_SEGMENTS_AT..].as_chunks::<MANIFEST_SEGMENT_LEN>();
+        let count = u32::from_le_bytes(field(body, 12)) as usize;
+        if (segments.0.len(), segments.1.len()) != (count, 0) {
+            return Err(invalid("it has another length than it says"));
+        }
+        let segments = segments.0.iter();
+        let segments: Vec<(u64, u32)> = segments
+            .map(|segment| {
+                let number = u64::from_le_bytes(field(segment, 0));
+                (number, u32::from_le_bytes(field(segment, 8)))
+            })
+            .collect();
+        if !segments.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(invalid("its segments are not in order"));
+        }
+        Ok(Manifest {
+            tier_id: field(body, 16),
+            seed: u64::from_le_bytes(field(body, 32)),
+            number: u64::from_le_bytes(field(body, 40)),
+            segments,
+        })
+    }
+}
+
 /// The bytes of a record with a payload this long, or `None` past `u32::MAX`.
 pub fn record_len(payload_len: u32) -> Option<u32> {
     payload_len.checked_add(RECORD_OVERHEAD)
@@ -247,6 +330,56 @@ mod tests {
         b'v', b'a', b'l', b'u', b'e',
         0xf1, 0x57, 0xcc, 0x0a,
     ];
+
+    // Made by a separate encoder written from the specification.
+    #[rustfmt::skip]
+    const MANIFEST_BYTES: [u8; 84] = [
+        0x4b, 0x49, 0x56, 0x4d, 0x41, 0x4e, 0x30, 0x31,
+        0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+        0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+        0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        0x00, 0xf0, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        0xfb, 0xa7, 0x9f, 0xe1,
+    ];
+
+    #[test]
+    fn a_manifest_has_the_specified_bytes() {
+        let manifest = Manifest {
+            tier_id: HEADER.tier_id,
+            seed: EXPECT.key_hash,
+            number: SEGMENT,
+            segments: vec![(3, 0x2000), (0x1122_3344_5566_7788, 0xffff_f000)],
+        };
+        assert_eq!(manifest.encode().unwrap(), MANIFEST_BYTES);
+        assert_eq!(Manifest::decode(&MANIFEST_BYTES).unwrap(), manifest);
+        assert_eq!(Manifest::len(2), MANIFEST_BYTES.len());
+        let kind = |bytes: &[u8]| Manifest::decode(bytes).unwrap_err().kind();
+        for len in 0..MANIFEST_BYTES.len() {
+            assert_eq!(kind(&MANIFEST_BYTES[..len]), InvalidData, "{len}");
+        }
+        for bit in 0..MANIFEST_BYTES.len() * 8 {
+            let mut bytes = MANIFEST_BYTES;
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(kind(&bytes), InvalidData, "bit {bit}");
+        }
+        // Whole, and not one that this version writes.
+        let changed = |at: usize, byte| {
+            let mut bytes = MANIFEST_BYTES;
+            bytes[at] = byte;
+            let end = bytes.len() - 4;
+            let checksum = crc32c::crc32c(&bytes[..end]);
+            bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+            kind(&bytes)
+        };
+        assert_eq!(changed(8, 2), Unsupported);
+        assert_eq!(changed(12, 1), InvalidData, "a segment too many");
+        assert_eq!(changed(55, 0xff), InvalidData, "not in order");
+    }
 
     fn encode(segment: u64, payload: &[u8]) -> Vec<u8> {
         // Not zeros: a pooled buffer holds what was in it before.

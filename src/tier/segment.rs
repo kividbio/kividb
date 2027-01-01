@@ -8,7 +8,7 @@
 //! in memory.
 
 use super::extent::Place;
-use super::format::{SegmentHeader, encode_record, invalid, record_len};
+use super::format::{RECORD_OVERHEAD, SegmentHeader, encode_record, invalid, record_len};
 use super::identity::step;
 use super::room::Charge;
 use super::sync::{
@@ -30,16 +30,40 @@ pub enum Synced {
     Never,
 }
 
-pub struct Segment {
-    index: u32,
+/// A segment's file, open. A capture that links it has it too.
+pub struct SegmentFile {
     header: SegmentHeader,
-    /// Where its last batch may end.
-    len: u32,
     /// Everything is written and synced through this one: a failed writeback
     /// is reported to a file that was open then, and once.
     file: File,
     /// Declared after `file`, so that its room comes back once that is closed.
-    _charge: Charge,
+    /// Each directory that links the file has it too.
+    charge: Arc<Charge>,
+}
+
+impl SegmentFile {
+    pub fn new(header: SegmentHeader, file: File, charge: Arc<Charge>) -> Self {
+        SegmentFile {
+            header,
+            file,
+            charge,
+        }
+    }
+}
+
+impl std::ops::Deref for SegmentFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+pub struct Segment {
+    index: u32,
+    /// Where its last batch may end.
+    len: u32,
+    file: Arc<SegmentFile>,
     /// Held during a sync, so that one that failed is known before another
     /// begins.
     syncing: Mutex<()>,
@@ -69,6 +93,9 @@ struct State {
     /// The records that slots point to, and the bytes of their payloads.
     records: u32,
     live_bytes: u32,
+    /// Records released while a capture had the turn, whose slots still point
+    /// here: it may be yet to link the file.
+    marked: u32,
     /// It gives out no more batches.
     sealed: bool,
     /// Why a write or a sync failed, the first that did: `synced` stays as it
@@ -80,6 +107,20 @@ impl State {
     fn fail(&mut self, e: io::Error) {
         self.sealed = true;
         self.failed.get_or_insert(e);
+    }
+
+    /// Nothing will be put in it any more, and no slot points to it.
+    fn is_empty(&self) -> bool {
+        self.sealed && self.records == 0 && self.marked == 0
+    }
+
+    fn count_out(&mut self, payload_len: u32) {
+        debug_assert!(
+            self.records > 0 && self.live_bytes >= payload_len,
+            "a record was released twice, or with another length"
+        );
+        self.records = self.records.saturating_sub(1);
+        self.live_bytes = self.live_bytes.saturating_sub(payload_len);
     }
 
     fn check(&self) -> io::Result<()> {
@@ -96,13 +137,12 @@ fn again(e: &io::Error) -> io::Error {
 }
 
 impl Segment {
-    fn new(index: u32, header: SegmentHeader, file: File, charge: Charge) -> Self {
+    fn new(index: u32, file: Arc<SegmentFile>) -> Self {
+        let (header, room) = (file.header, file.charge.bytes());
         Segment {
             index,
-            header,
-            len: charge.bytes() - charge.bytes() % header.align,
+            len: room - room % header.align,
             file,
-            _charge: charge,
             syncing: Mutex::new(()),
             state: Mutex::new(State {
                 end: header.region,
@@ -113,14 +153,41 @@ impl Segment {
                 synced: header.region,
                 records: 0,
                 live_bytes: 0,
+                marked: 0,
                 sealed: false,
                 failed: None,
             }),
         }
     }
 
+    /// One whose records end at `end`, all of them synced. It takes no more.
+    fn ended(index: u32, file: Arc<SegmentFile>, end: u32) -> Self {
+        let segment = Segment::new(index, file);
+        segment.state(|state| {
+            (state.end, state.written, state.synced) = (end, end, end);
+            state.sealed = true;
+        });
+        segment
+    }
+
+    /// The same file for a capture, as far as it is synced now: no entry names a
+    /// record after that. The segment can go meanwhile.
+    pub fn captured(&self) -> Self {
+        Segment::ended(self.index, self.file.clone(), self.synced_end())
+    }
+
     pub fn header(&self) -> &SegmentHeader {
-        &self.header
+        &self.file.header
+    }
+
+    /// The room of its file.
+    pub fn charge(&self) -> &Arc<Charge> {
+        &self.file.charge
+    }
+
+    fn set_file_len(&self, state: &mut State, len: u32) {
+        state.file_len = len;
+        self.file.charge.set_len(len);
     }
 
     /// The location of the record at `offset`.
@@ -138,18 +205,50 @@ impl Segment {
     /// [`Segments::remove_empty`] has work then.
     pub fn remove_record(&self, payload_len: u32) -> bool {
         self.state(|state| {
-            debug_assert!(
-                state.records > 0 && state.live_bytes >= payload_len,
-                "a record was released twice, or with another length"
-            );
-            state.records = state.records.saturating_sub(1);
-            state.live_bytes = state.live_bytes.saturating_sub(payload_len);
-            state.sealed && state.records == 0
+            state.count_out(payload_len);
+            state.is_empty()
         })
     }
 
+    /// The same for a record whose slot is marked: the segment stays until
+    /// [`Segment::remove_marked`].
+    pub fn mark_record(&self, payload_len: u32) {
+        self.state(|state| {
+            state.count_out(payload_len);
+            state.marked += 1;
+        });
+    }
+
+    /// A marked slot no longer points here. Answers as
+    /// [`Segment::remove_record`] does.
+    pub fn remove_marked(&self) -> bool {
+        self.state(|state| {
+            debug_assert!(state.marked > 0, "no slot was marked");
+            state.marked = state.marked.saturating_sub(1);
+            state.is_empty()
+        })
+    }
+
+    /// Counts in a record that a start binds. `InvalidData` when the segment has
+    /// none as long there, or all together are longer than it is.
+    pub fn bind_record(&self, offset: u32, payload_len: u32) -> io::Result<()> {
+        self.state(|state| {
+            let header = self.header();
+            header.record_range(offset, payload_len, state.end)?;
+            let records = u64::from(state.records) + 1;
+            let live = u64::from(state.live_bytes) + u64::from(payload_len);
+            if records * u64::from(RECORD_OVERHEAD) + live > u64::from(state.end - header.region) {
+                return Err(invalid("a segment has less than what is named in it"));
+            }
+            state.records += 1;
+            state.live_bytes += payload_len;
+            Ok(())
+        })
+    }
+
+    /// Whether a slot points to it.
     pub fn has_records(&self) -> bool {
-        self.state(|state| state.records > 0)
+        self.state(|state| state.records > 0 || state.marked > 0)
     }
 
     /// The bytes of the record at `offset`, whole and not checked: from
@@ -158,7 +257,7 @@ impl Segment {
     pub fn read(&self, offset: u32, payload_len: u32) -> io::Result<Vec<u8>> {
         assert_unlocked();
         let (range, unwritten) = self.state(|state| {
-            let range = self.header.record_range(offset, payload_len, state.end)?;
+            let range = self.header().record_range(offset, payload_len, state.end)?;
             let mut batches = state.unwritten.iter();
             let unwritten = batches.find(|(range, _)| range.contains(&offset)).cloned();
             io::Result::Ok((range, unwritten))
@@ -253,7 +352,7 @@ impl Segment {
     }
 
     fn is_empty(&self) -> bool {
-        self.state(|state| state.sealed && state.records == 0)
+        self.state(|state| state.is_empty())
     }
 
     fn file_len(&self) -> io::Result<u32> {
@@ -279,8 +378,8 @@ impl Batch {
     /// there is no room or the segment is sealed. `InvalidInput` when no
     /// segment as long as this one has room.
     pub fn new(segment: &Arc<Segment>, least: u32, most: u32) -> io::Result<Option<Self>> {
-        let room = segment.len.saturating_sub(segment.header.region);
-        let round = |len: u32| len.checked_next_multiple_of(segment.header.align);
+        let room = segment.len.saturating_sub(segment.header().region);
+        let round = |len: u32| len.checked_next_multiple_of(segment.header().align);
         let least = round(least)
             .filter(|len| (1..=room).contains(len))
             .ok_or(io::ErrorKind::InvalidInput)?;
@@ -342,7 +441,12 @@ impl Batch {
                 return Ok(None);
             }
             bytes.resize(at + len, 0);
-            encode_record(&mut bytes[at..], self.segment.header.number, extent, record)?;
+            encode_record(
+                &mut bytes[at..],
+                self.segment.header().number,
+                extent,
+                record,
+            )?;
             at as u32
         };
         let counted = self.add_record(payload_len);
@@ -370,7 +474,7 @@ impl Batch {
     /// segment's alignment. Nothing, when a batch was given out after this.
     fn cut(&mut self, len: u32) {
         let end = len
-            .checked_next_multiple_of(self.segment.header.align)
+            .checked_next_multiple_of(self.segment.header().align)
             .and_then(|len| self.range.start.checked_add(len));
         let Some(end) = end.filter(|&end| end < self.range.end) else {
             return;
@@ -439,7 +543,8 @@ impl Drop for Batch {
                 return;
             }
             // Other writes may have made it longer since it was asked for.
-            state.file_len = state.file_len.max(file_len);
+            self.segment
+                .set_file_len(state, state.file_len.max(file_len));
             let written =
                 written.unwrap_or_else(|| Err(io::Error::other("a batch was not written")));
             if let Err(e) = written {
@@ -459,9 +564,6 @@ pub struct Totals {
     pub records: u64,
     /// The bytes of their payloads.
     pub live_bytes: u64,
-    /// The lengths of the files. Admission counts more: each file at the most
-    /// it may grow to.
-    pub file_bytes: u64,
 }
 
 /// The segments in use, by the index that slots hold.
@@ -472,8 +574,8 @@ pub struct Segments {
     table: boxcar::Vec<Mutex<Option<Arc<Segment>>>>,
     /// The indexes of segments that went.
     free: Mutex<Vec<u32>>,
-    /// What there is a file for and no segment.
-    leftovers: Mutex<Vec<(SegmentHeader, Charge)>>,
+    /// The numbers of what there is a file for and no segment.
+    leftovers: Mutex<Vec<(u64, Arc<Charge>)>>,
 }
 
 impl Segments {
@@ -487,6 +589,19 @@ impl Segments {
         file: File,
         charge: Charge,
     ) -> io::Result<Arc<Segment>> {
+        charge.set_len(header.region);
+        let file = SegmentFile::new(header, file, Arc::new(charge));
+        self.add_with(|index| Segment::new(index, Arc::new(file)))
+    }
+
+    /// Puts in one that a snapshot names, whose records end at `end`. It is
+    /// removed as any other once no slot points to it: who binds them keeps it
+    /// until that is done.
+    pub fn add_recovered(&self, file: SegmentFile, end: u32) -> io::Result<Arc<Segment>> {
+        self.add_with(|index| Segment::ended(index, Arc::new(file), end))
+    }
+
+    fn add_with(&self, make: impl FnOnce(u32) -> Segment) -> io::Result<Arc<Segment>> {
         let free = self.free.lock().pop();
         let index = match free {
             Some(index) => index,
@@ -495,7 +610,7 @@ impl Segments {
                 .filter(|&index| index <= Place::MAX_SEGMENT)
                 .ok_or_else(|| io::Error::other("the tier has too many segments"))?,
         };
-        let segment = Arc::new(Segment::new(index, header, file, charge));
+        let segment = Arc::new(make(index));
         let _order = Order::enter(Level::Index);
         *self.table[index as usize].lock() = Some(segment.clone());
         Ok(segment)
@@ -512,7 +627,13 @@ impl Segments {
     /// Keeps the file of a segment that was not made, and its room, until it is
     /// removed.
     pub fn add_leftover(&self, header: SegmentHeader, charge: Charge) {
-        self.leftovers.lock().push((header, charge));
+        charge.set_len(header.region);
+        self.leave(header.number, Arc::new(charge));
+    }
+
+    /// The same for a file that a start found and nothing names.
+    pub fn leave(&self, number: u64, charge: Arc<Charge>) {
+        self.leftovers.lock().push((number, charge));
     }
 
     pub fn has_leftovers(&self) -> bool {
@@ -529,16 +650,12 @@ impl Segments {
 
     pub fn totals(&self) -> Totals {
         let mut totals = Totals::default();
-        for (leftover, _) in &*self.leftovers.lock() {
-            totals.file_bytes += u64::from(leftover.region);
-        }
         for (_, entry) in &self.table {
             let _order = Order::enter(Level::Index);
             if let Some(segment) = &*entry.lock() {
                 segment.state(|state| {
                     totals.records += u64::from(state.records);
                     totals.live_bytes += u64::from(state.live_bytes);
-                    totals.file_bytes += u64::from(state.file_len);
                 });
             }
         }
@@ -563,7 +680,7 @@ impl Segments {
                 }
                 Some(Ok(segment)) => segment,
             };
-            if let Err(e) = unlink(segment.header.number) {
+            if let Err(e) = unlink(segment.header().number) {
                 let _order = Order::enter(Level::Index);
                 *entry.lock() = Some(Arc::new(segment));
                 result = Err(e);
@@ -574,14 +691,11 @@ impl Segments {
             drop(segment);
         }
         let leftovers = self.leftovers.lock();
-        let numbers: Vec<_> = leftovers.iter().map(|(header, _)| header.number).collect();
+        let numbers: Vec<_> = leftovers.iter().map(|(number, _)| *number).collect();
         drop(leftovers);
         for number in numbers {
             match unlink(number) {
-                Ok(()) => self
-                    .leftovers
-                    .lock()
-                    .retain(|(kept, _)| kept.number != number),
+                Ok(()) => self.leftovers.lock().retain(|(kept, _)| *kept != number),
                 Err(e) => result = Err(e),
             }
         }
@@ -912,7 +1026,7 @@ mod tests {
             let segment = tier.add(6);
             write_part(batch(&segment, 2), len);
             assert_eq!(file_len(&segment), u64::from(BLOCK + len));
-            assert_eq!(tier.segments.totals().file_bytes, file_len(&segment));
+            assert_eq!(tier.room.lengths(), file_len(&segment));
         }
     }
 
@@ -936,7 +1050,7 @@ mod tests {
                     };
                     other.write_with(during).unwrap();
                 }
-                assert_eq!(tier.segments.totals().file_bytes, file_len(&segment));
+                assert_eq!(tier.room.lengths(), file_len(&segment));
             }
         }
     }
@@ -949,7 +1063,7 @@ mod tests {
         let failing = batch(&segment, 2);
         with_failing(["segment length"; 2], || write_part(failing, 1));
         assert_eq!(segment.check().unwrap_err().to_string(), "lost");
-        assert_eq!(tier.segments.totals().file_bytes, u64::from(3 * BLOCK));
+        assert_eq!(tier.room.lengths(), u64::from(3 * BLOCK));
     }
 
     /// Each record is as durable as its own segment made it, whatever became
@@ -1498,7 +1612,7 @@ mod loom_tests {
             assert!(failing.write_with(part).is_err());
             writer.join().unwrap();
             let len = segment.file.metadata().unwrap().len();
-            assert_eq!(segments.totals().file_bytes, len);
+            assert_eq!(segment.file.charge.room().lengths(), len);
         });
     }
 
