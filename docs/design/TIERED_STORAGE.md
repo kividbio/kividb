@@ -433,7 +433,9 @@ move is decided from Linux RSS measurements, not ahead of them.
   most 1 MiB, each with its length and the XXH3-64 of its bytes seeded with
   its number, up to a part of no bytes. The first part begins with the
   snapshot's id (the tier's and its number), then each database's identity
-  and how many of its keys follow. The image with the keys in memory comes
+  and how many of its keys follow. Databases that the server does not have,
+  but the one that saved the dump it started from had, are among them: an
+  identity stays taken. The image with the keys in memory comes
   after that, as in a file without the tier, compressed or not. A release
   before 1.4 refuses the file by its first bytes, and so does a server
   without that tier, a `preload-file` and the tools that compress a

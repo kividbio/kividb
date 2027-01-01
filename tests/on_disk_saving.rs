@@ -1216,6 +1216,53 @@ fn a_snapshot_that_nothing_names_goes() {
     assert!(!log_says(&dir, "the values of saves that did not end"));
 }
 
+/// The databases keep the identities their records carry through starts with fewer
+/// databases and with more, and `SWAPDB`s between: each such start's dump is taken by
+/// the next, and every value is its key's.
+#[test]
+fn databases_come_and_go_between_saves() {
+    let io = io_models()[0];
+    for aof in ["no", "yes"] {
+        let dir = new_dir();
+        let start = |databases: &str| {
+            let extra = ["--appendonly", aof, "--databases", databases];
+            kept(&dir, io, &extra)
+        };
+        let server = start("2");
+        let mut conn = server.conn();
+        conn.cmd("DEBUG TIER KEEP -1");
+        conn.cmd("SELECT 1");
+        conn.cmd(&format!("SET k0 {}", value(0)));
+        assert_eq!(number(&mut conn, "DEBUG TIER DEMOTE k0"), 1);
+        conn.cmd("SWAPDB 0 1");
+        checkpoint(&dir, &mut conn, aof);
+        kill(server);
+        // The one that is swapped away is empty.
+        for (n, databases) in ["1", "1", "2", "4", "1", "3"].into_iter().enumerate() {
+            let case = format!("AOF {aof}, start {n}, {databases} databases");
+            let server = start(databases);
+            let mut conn = server.conn();
+            conn.cmd("DEBUG TIER KEEP -1");
+            let most: usize = databases.parse().unwrap();
+            if most > 2 {
+                // Through one that is new.
+                assert_eq!(conn.cmd("SWAPDB 0 2"), "OK", "{case}");
+                assert_eq!(conn.cmd("SWAPDB 2 1"), "OK", "{case}");
+                assert_eq!(conn.cmd("SWAPDB 1 0"), "OK", "{case}");
+            }
+            let key = n + 1;
+            conn.cmd(&format!("SET k{key} {}", value(key)));
+            assert_eq!(number(&mut conn, &format!("DEBUG TIER DEMOTE k{key}")), 1);
+            checkpoint(&dir, &mut conn, aof);
+            assert_eq!(number(&mut conn, "DBSIZE"), key as i64 + 1, "{case}");
+            for i in 0..=key {
+                assert_eq!(conn.cmd(&format!("GET k{i}")), value(i), "{case}");
+            }
+            kill(server);
+        }
+    }
+}
+
 /// The files of a tier, and what is in them: names alone for a segment's.
 fn files_of(dir: &std::path::Path) -> Vec<(String, u64)> {
     let mut all = Vec::new();

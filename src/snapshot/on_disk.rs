@@ -434,10 +434,15 @@ impl Resolved {
         let mut out = PartWriter::new(out);
         out.write_all(&snapshot.tier)?;
         out.write_all(&snapshot.number.to_le_bytes())?;
-        out.write_all(&(self.dbs.len() as u32).to_le_bytes())?;
-        for db in &self.dbs {
-            out.write_all(&db.identity.to_le_bytes())?;
-            out.write_all(&(db.count as u64).to_le_bytes())?;
+        // With those this server does not have, or a start could not tell whose the
+        // identities are that are missing. They do not change while it runs.
+        let here = self.dbs.iter().map(|db| (db.identity, db.count));
+        let gone = promote::identities_past(self.dbs.len());
+        let all: Vec<_> = here.chain(gone.into_iter().map(|id| (id, 0))).collect();
+        out.write_all(&(all.len() as u32).to_le_bytes())?;
+        for (identity, count) in all {
+            out.write_all(&identity.to_le_bytes())?;
+            out.write_all(&(count as u64).to_le_bytes())?;
         }
         for db in &mut self.dbs {
             let located = std::mem::take(&mut db.located);

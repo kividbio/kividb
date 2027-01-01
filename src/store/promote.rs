@@ -73,6 +73,14 @@ pub fn restore_identities(of: Vec<u16>) -> bool {
     each_once
 }
 
+/// The identities of the databases after the first `databases`, which this server does
+/// not have: one with more saved the dump it started from. No key has them, and they
+/// stay taken: `SWAPDB` had given theirs to some that are here.
+pub fn identities_past(databases: usize) -> Vec<u16> {
+    let identities = IDENTITIES.read();
+    identities.get(databases..).unwrap_or_default().to_vec()
+}
+
 /// There is a store from now on: values may be on disk.
 pub fn tier_opened() {
     static OPENED: std::sync::Once = std::sync::Once::new();
