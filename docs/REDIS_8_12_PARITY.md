@@ -144,6 +144,17 @@ test suite in `ci.yml` stays at Redis 8.10.2 (see
   a!=1`) is taken, and a compaction writes a bucket whose samples are all NaN.
 * `FT.HYBRID` and `FT.SEARCH` refuse `EXPLAINSCORE`. `FT.HYBRID` orders by a
   `SORTABLE` field as by any other, and shows it.
+* `FT.AGGREGATE` takes a step that names a field not loaded, and a property of
+  `GROUPBY` without its `@`; Redis refuses both. In dialect 3, a text field of a
+  JSON document compares with a text as in dialect 2 (`FILTER "@name=='x'"`);
+  Redis finds no row. `COLLECT ... FIELDS *` over JSON gives every field of the
+  schema, and Redis those loaded.
+* A group by a JSON field with several values (`$.tags[*]`) goes by the first of
+  them, as in Redis, and in dialect 3 shows the array of its first document.
+* In a cluster with 1.3 and 1.4 nodes, each node reads its own documents. A 1.3
+  node leaves out a value that is not text, gives a JSON boolean as `true`, joins
+  several values with commas, and does not read a path the schema lacks. Rows
+  from both versions in one reply show JSON values plain in every dialect.
 * Scripts run on Lua 5.4: whole numbers are 64-bit integers, which wrap where
   Redis's doubles round (see [SCRIPTS.md](SCRIPTS.md)).
 * Every KiviDB node behind a Redis 8.12 master needs a release with this

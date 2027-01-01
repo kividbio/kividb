@@ -854,7 +854,9 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
         .collect();
     let tail: Vec<&[u8]> = q.tail.iter().map(Vec::as_slice).collect();
     let wanted = crate::commands::aggregate_pipeline::Wanted::of(&tail, 0);
-    let dialect = crate::commands::search_tools::dialect_or_default(0);
+    // Its values are those of dialect 2 whatever `search-default-dialect` is,
+    // as in Redis.
+    let dialect = 2;
     let mut rows: Vec<Row> = Vec::with_capacity(fused.len());
     for (key, score) in fused {
         let mut row: Row = AHashMap::new();
@@ -1032,7 +1034,8 @@ fn row_reply(
         pairs.extend(fields.into_iter().map(|(k, v)| (k.as_str(), v.as_str())));
     } else {
         for (field, name) in shown {
-            if let Some(value) = row.get(field) {
+            // A field loaded under another name is in the row by it.
+            if let Some(value) = row.get(name).or_else(|| row.get(field)) {
                 pairs.push((name.as_str(), value.as_str()));
             }
         }

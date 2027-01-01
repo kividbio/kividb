@@ -104,3 +104,102 @@
 < *2 :1 *4 $1 t $1 a $1 s $1 3
 > FT.AGGREGATE i * LOAD 1 @n APPLY "@n * 2" AS m SORTBY 2 @m DESC
 < *3 :2 *4 $1 n $1 2 $1 m $1 4 *4 $1 n $1 1 $1 m $1 2
+
+# Steps compute with the first value a path finds, and show the array of them
+# from dialect 3 on.
+> FT.CREATE i ON JSON PREFIX 1 d: SCHEMA $.price AS price NUMERIC $.cost AS cost NUMERIC $.name AS name TEXT $.tags[*] AS tags TAG $.srt AS srt NUMERIC SORTABLE $.a.b AS a-b NUMERIC SORTABLE
+< +OK
+> JSON.SET d:1 $ "{\x22price\x22:10,\x22cost\x22:1,\x22name\x22:\x22n0\x22,\x22tags\x22:[\x22x\x22,\x22y\x22],\x22srt\x22:1,\x22a\x22:{\x22b\x22:5}}"
+< +OK
+> JSON.SET d:2 $ "{\x22price\x22:9,\x22cost\x22:2.5,\x22name\x22:\x22n1\x22,\x22tags\x22:[\x22x\x22],\x22srt\x22:2,\x22a\x22:{\x22b\x22:6}}"
+< +OK
+> JSON.SET d:3 $ "{\x22price\x22:100,\x22cost\x22:1,\x22name\x22:\x22n0\x22,\x22tags\x22:[\x22x\x22,\x22z\x22],\x22srt\x22:3,\x22a\x22:{\x22b\x22:7}}"
+< +OK
+> FT.AGGREGATE i * LOAD 2 @price @cost APPLY "@price-@cost" AS m DIALECT 2
+< *4 :3 *6 $5 price $2 10 $4 cost $1 1 $1 m $1 9 *6 $5 price $1 9 $4 cost $3 2.5 $1 m $3 6.5 *6 $5 price $3 100 $4 cost $1 1 $1 m $2 99
+> FT.AGGREGATE i * LOAD 1 @price FILTER "@price>12" DIALECT 2
+< *2 :1 *2 $5 price $3 100
+> FT.AGGREGATE i * LOAD 2 @name @price GROUPBY 1 @name REDUCE SUM 1 @price AS s REDUCE MAX 1 @price AS x REDUCE AVG 1 @price AS a SORTBY 2 @name ASC DIALECT 2
+< *3 :2 *8 $4 name $2 n0 $1 s $3 110 $1 x $3 100 $1 a $2 55 *8 $4 name $2 n1 $1 s $1 9 $1 x $1 9 $1 a $1 9
+> FT.AGGREGATE i * LOAD 1 @price SORTBY 2 @price ASC DIALECT 2
+< *4 :3 *2 $5 price $1 9 *2 $5 price $2 10 *2 $5 price $3 100
+> FT.AGGREGATE i * LOAD 1 @name APPLY "upper(@name)" AS u DIALECT 2
+< *4 :3 *4 $4 name $2 n0 $1 u $2 N0 *4 $4 name $2 n1 $1 u $2 N1 *4 $4 name $2 n0 $1 u $2 N0
+> FT.AGGREGATE i * LOAD 3 $.price AS pp APPLY "@pp*2" AS z DIALECT 2
+< *4 :3 *4 $2 pp $2 10 $1 z $2 20 *4 $2 pp $1 9 $1 z $2 18 *4 $2 pp $3 100 $1 z $3 200
+> FT.AGGREGATE i * LOAD 1 @price APPLY @price AS m APPLY "@m*2" AS z DIALECT 2
+< *4 :3 *6 $5 price $2 10 $1 m $2 10 $1 z $2 20 *6 $5 price $1 9 $1 m $1 9 $1 z $2 18 *6 $5 price $3 100 $1 m $3 100 $1 z $3 200
+> FT.AGGREGATE i * LOAD 1 @price GROUPBY 1 @price APPLY "@price*2" AS z SORTBY 2 @price ASC DIALECT 2
+< *4 :3 *4 $5 price $1 9 $1 z $2 18 *4 $5 price $2 10 $1 z $2 20 *4 $5 price $3 100 $1 z $3 200
+> FT.AGGREGATE i * LOAD 3 @name @price @srt SORTBY 2 @srt ASC GROUPBY 1 @name REDUCE FIRST_VALUE 4 @price BY @srt DESC AS f REDUCE COUNT_DISTINCT 1 @price AS n REDUCE COLLECT 4 FIELDS 2 @price @srt AS c SORTBY 2 @name ASC DIALECT 2
+< *3 :2 *8 $4 name $2 n0 $1 f $3 100 $1 n $1 2 $1 c *2 *4 $5 price $2 10 $3 srt $1 1 *4 $5 price $3 100 $3 srt $1 3 *8 $4 name $2 n1 $1 f $1 9 $1 n $1 1 $1 c *1 *4 $5 price $1 9 $3 srt $1 2
+> FT.AGGREGATE i * LOAD 1 @tags GROUPBY 1 @tags REDUCE COUNT 0 AS c DIALECT 2
+< *2 :1 *4 $4 tags $1 x $1 c $1 3
+> FT.AGGREGATE i * LOAD 2 @srt @price APPLY "@srt- 1" AS m APPLY "@price-@srt" AS n DIALECT 2
+< *4 :3 *8 $3 srt $1 1 $5 price $2 10 $1 m $1 0 $1 n $1 9 *8 $3 srt $1 2 $5 price $1 9 $1 m $1 1 $1 n $1 7 *8 $3 srt $1 3 $5 price $3 100 $1 m $1 2 $1 n $2 97
+> FT.AGGREGATE i * LOAD 1 @srt APPLY "@srt-@srt" AS m SORTBY 2 @m ASC LIMIT 0 1 DIALECT 2
+< *2 :3 *4 $3 srt $1 1 $1 m $1 0
+> FT.AGGREGATE i * LOAD 2 @price @cost APPLY "@price-@cost" AS m DIALECT 3
+< *4 :3 *6 $5 price $4 [10] $4 cost $3 [1] $1 m $1 9 *6 $5 price $3 [9] $4 cost $5 [2.5] $1 m $3 6.5 *6 $5 price $5 [100] $4 cost $3 [1] $1 m $2 99
+> FT.AGGREGATE i * LOAD 1 @price FILTER "@price>12" DIALECT 3
+< *2 :1 *2 $5 price $5 [100]
+> FT.AGGREGATE i * LOAD 2 @name @price GROUPBY 1 @name REDUCE SUM 1 @price AS s REDUCE MAX 1 @price AS x REDUCE AVG 1 @price AS a SORTBY 2 @name ASC DIALECT 3
+< *3 :2 *8 $4 name $6 ["n0"] $1 s $3 110 $1 x $3 100 $1 a $2 55 *8 $4 name $6 ["n1"] $1 s $1 9 $1 x $1 9 $1 a $1 9
+> FT.AGGREGATE i * LOAD 1 @price SORTBY 2 @price ASC DIALECT 3
+< *4 :3 *2 $5 price $3 [9] *2 $5 price $4 [10] *2 $5 price $5 [100]
+> FT.AGGREGATE i * LOAD 1 @name APPLY "upper(@name)" AS u DIALECT 3
+< *4 :3 *4 $4 name $6 ["n0"] $1 u $2 N0 *4 $4 name $6 ["n1"] $1 u $2 N1 *4 $4 name $6 ["n0"] $1 u $2 N0
+> FT.AGGREGATE i * LOAD 3 $.price AS pp APPLY "@pp*2" AS z DIALECT 3
+< *4 :3 *4 $2 pp $4 [10] $1 z $2 20 *4 $2 pp $3 [9] $1 z $2 18 *4 $2 pp $5 [100] $1 z $3 200
+> FT.AGGREGATE i * LOAD 1 @price APPLY @price AS m APPLY "@m*2" AS z DIALECT 3
+< *4 :3 *6 $5 price $4 [10] $1 m $4 [10] $1 z $2 20 *6 $5 price $3 [9] $1 m $3 [9] $1 z $2 18 *6 $5 price $5 [100] $1 m $5 [100] $1 z $3 200
+> FT.AGGREGATE i * LOAD 1 @price GROUPBY 1 @price APPLY "@price*2" AS z SORTBY 2 @price ASC DIALECT 3
+< *4 :3 *4 $5 price $3 [9] $1 z $2 18 *4 $5 price $4 [10] $1 z $2 20 *4 $5 price $5 [100] $1 z $3 200
+> FT.AGGREGATE i * LOAD 3 @name @price @srt SORTBY 2 @srt ASC GROUPBY 1 @name REDUCE FIRST_VALUE 4 @price BY @srt DESC AS f REDUCE COUNT_DISTINCT 1 @price AS n REDUCE COLLECT 4 FIELDS 2 @price @srt AS c SORTBY 2 @name ASC DIALECT 3
+< *3 :2 *8 $4 name $6 ["n0"] $1 f $5 [100] $1 n $1 2 $1 c *2 *4 $5 price $4 [10] $3 srt $1 1 *4 $5 price $5 [100] $3 srt $1 3 *8 $4 name $6 ["n1"] $1 f $3 [9] $1 n $1 1 $1 c *1 *4 $5 price $3 [9] $3 srt $1 2
+> FT.AGGREGATE i * LOAD 1 @tags GROUPBY 1 @tags REDUCE COUNT 0 AS c DIALECT 3
+< *2 :1 *4 $4 tags $9 ["x","y"] $1 c $1 3
+> FT.AGGREGATE i * LOAD 2 @srt @price APPLY "@srt- 1" AS m APPLY "@price-@srt" AS n DIALECT 3
+< *4 :3 *8 $3 srt $1 1 $5 price $4 [10] $1 m $1 0 $1 n $1 9 *8 $3 srt $1 2 $5 price $3 [9] $1 m $1 1 $1 n $1 7 *8 $3 srt $1 3 $5 price $5 [100] $1 m $1 2 $1 n $2 97
+> FT.AGGREGATE i * LOAD 1 @srt APPLY "@srt-@srt" AS m SORTBY 2 @m ASC LIMIT 0 1 DIALECT 3
+< *2 :3 *4 $3 srt $1 1 $1 m $1 0
+> FT.AGGREGATE i * LOAD 2 @price @cost APPLY "@price-@cost" AS m DIALECT 4
+< *4 :3 *6 $5 price $4 [10] $4 cost $3 [1] $1 m $1 9 *6 $5 price $3 [9] $4 cost $5 [2.5] $1 m $3 6.5 *6 $5 price $5 [100] $4 cost $3 [1] $1 m $2 99
+> FT.AGGREGATE i * LOAD 1 @price FILTER "@price>12" DIALECT 4
+< *2 :1 *2 $5 price $5 [100]
+> FT.AGGREGATE i * LOAD 2 @name @price GROUPBY 1 @name REDUCE SUM 1 @price AS s REDUCE MAX 1 @price AS x REDUCE AVG 1 @price AS a SORTBY 2 @name ASC DIALECT 4
+< *3 :2 *8 $4 name $6 ["n0"] $1 s $3 110 $1 x $3 100 $1 a $2 55 *8 $4 name $6 ["n1"] $1 s $1 9 $1 x $1 9 $1 a $1 9
+> FT.AGGREGATE i * LOAD 1 @price SORTBY 2 @price ASC DIALECT 4
+< *4 :3 *2 $5 price $3 [9] *2 $5 price $4 [10] *2 $5 price $5 [100]
+> FT.AGGREGATE i * LOAD 1 @name APPLY "upper(@name)" AS u DIALECT 4
+< *4 :3 *4 $4 name $6 ["n0"] $1 u $2 N0 *4 $4 name $6 ["n1"] $1 u $2 N1 *4 $4 name $6 ["n0"] $1 u $2 N0
+> FT.AGGREGATE i * LOAD 3 $.price AS pp APPLY "@pp*2" AS z DIALECT 4
+< *4 :3 *4 $2 pp $4 [10] $1 z $2 20 *4 $2 pp $3 [9] $1 z $2 18 *4 $2 pp $5 [100] $1 z $3 200
+> FT.AGGREGATE i * LOAD 1 @price APPLY @price AS m APPLY "@m*2" AS z DIALECT 4
+< *4 :3 *6 $5 price $4 [10] $1 m $4 [10] $1 z $2 20 *6 $5 price $3 [9] $1 m $3 [9] $1 z $2 18 *6 $5 price $5 [100] $1 m $5 [100] $1 z $3 200
+> FT.AGGREGATE i * LOAD 1 @price GROUPBY 1 @price APPLY "@price*2" AS z SORTBY 2 @price ASC DIALECT 4
+< *4 :3 *4 $5 price $3 [9] $1 z $2 18 *4 $5 price $4 [10] $1 z $2 20 *4 $5 price $5 [100] $1 z $3 200
+> FT.AGGREGATE i * LOAD 3 @name @price @srt SORTBY 2 @srt ASC GROUPBY 1 @name REDUCE FIRST_VALUE 4 @price BY @srt DESC AS f REDUCE COUNT_DISTINCT 1 @price AS n REDUCE COLLECT 4 FIELDS 2 @price @srt AS c SORTBY 2 @name ASC DIALECT 4
+< *3 :2 *8 $4 name $6 ["n0"] $1 f $5 [100] $1 n $1 2 $1 c *2 *4 $5 price $4 [10] $3 srt $1 1 *4 $5 price $5 [100] $3 srt $1 3 *8 $4 name $6 ["n1"] $1 f $3 [9] $1 n $1 1 $1 c *1 *4 $5 price $3 [9] $3 srt $1 2
+> FT.AGGREGATE i * LOAD 1 @tags GROUPBY 1 @tags REDUCE COUNT 0 AS c DIALECT 4
+< *2 :1 *4 $4 tags $9 ["x","y"] $1 c $1 3
+> FT.AGGREGATE i * LOAD 2 @srt @price APPLY "@srt- 1" AS m APPLY "@price-@srt" AS n DIALECT 4
+< *4 :3 *8 $3 srt $1 1 $5 price $4 [10] $1 m $1 0 $1 n $1 9 *8 $3 srt $1 2 $5 price $3 [9] $1 m $1 1 $1 n $1 7 *8 $3 srt $1 3 $5 price $5 [100] $1 m $1 2 $1 n $2 97
+> FT.AGGREGATE i * LOAD 1 @srt APPLY "@srt-@srt" AS m SORTBY 2 @m ASC LIMIT 0 1 DIALECT 4
+< *2 :3 *4 $3 srt $1 1 $1 m $1 0
+
+# FT.HYBRID gives the values of dialect 2 whatever the default is.
+> FT.CREATE i ON JSON PREFIX 1 d: SCHEMA $.p AS p NUMERIC $.t AS t TEXT $.v AS v VECTOR FLAT 6 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2
+< +OK
+> JSON.SET d:1 $ "{\x22p\x22:9,\x22t\x22:\x22hi\x22,\x22v\x22:[1,1]}"
+< +OK
+> JSON.SET d:2 $ "{\x22p\x22:10,\x22t\x22:\x22hi\x22,\x22v\x22:[1,2]}"
+< +OK
+> CONFIG SET search-default-dialect 3
+< +OK
+> FT.HYBRID i SEARCH hi VSIM @v $q LOAD 1 @p APPLY "@p*2" AS z SORTBY 2 @z ASC PARAMS 2 q \x00\x00\x80\x3f\x00\x00\x80\x3f
+< *8 +total_results :2 +results *2 *4 $1 p $1 9 $1 z $2 18 *4 $1 p $2 10 $1 z $2 20 +warnings *0 +execution_time ? ?
+> FT.HYBRID i SEARCH hi VSIM @v $q LOAD 3 @p AS pp APPLY "@pp*2" AS z SORTBY 2 @z ASC PARAMS 2 q \x00\x00\x80\x3f\x00\x00\x80\x3f
+< *8 +total_results :2 +results *2 *4 $2 pp $1 9 $1 z $2 18 *4 $2 pp $2 10 $1 z $2 20 +warnings *0 +execution_time ? ?
+> CONFIG SET search-default-dialect 1
+< +OK

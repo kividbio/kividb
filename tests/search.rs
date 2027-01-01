@@ -7909,3 +7909,39 @@ fn a_value_that_is_no_vector_takes_the_place_of_one() {
         assert_eq!(found(&mut c), [one.as_str(), two.as_str()], "{kind}");
     }
 }
+
+/// What the steps of an aggregation read of a JSON document is what their
+/// expressions name, however it is written: a minus that ends a name, an
+/// escaped dot, a name next to an operator, and a property without its `@`.
+/// Redis refuses a field that is not loaded, and the property without `@`.
+#[test]
+fn steps_over_json_read_every_field_they_name() {
+    let mut c = conn();
+    let create = "FT.CREATE jread ON JSON PREFIX 1 jread: SCHEMA $.p AS p NUMERIC $.q AS q NUMERIC $.o.b AS o.b NUMERIC $.name AS name TAG";
+    assert!(c.cmd(&create.split(' ').collect::<Vec<_>>()).ok());
+    for (key, doc) in [
+        ("jread:1", r#"{"p":10,"q":1,"o":{"b":5},"name":"x"}"#),
+        ("jread:2", r#"{"p":9,"q":2,"o":{"b":6},"name":"x"}"#),
+    ] {
+        assert!(c.cmd(&["JSON.SET", key, "$", doc]).ok());
+    }
+    for dialect in ["2", "3"] {
+        let mut last = |steps: &[&str]| -> Vec<String> {
+            let mut args = vec!["FT.AGGREGATE", "jread", "*"];
+            args.extend(steps);
+            args.extend(["DIALECT", dialect]);
+            let reply = c.cmd(&args);
+            reply.arr()[1..]
+                .iter()
+                .map(|row| row.arr().last().unwrap().s().to_string())
+                .collect()
+        };
+        assert_eq!(last(&["APPLY", "@p- 1", "AS", "m"]), ["9", "8"]);
+        assert_eq!(last(&["APPLY", "@o\\.b*2", "AS", "m"]), ["10", "12"]);
+        assert_eq!(last(&["APPLY", "@p-@q", "AS", "m"]), ["9", "7"]);
+        assert_eq!(
+            last(&["GROUPBY", "1", "name", "REDUCE", "SUM", "1", "p", "AS", "s"]),
+            ["19"]
+        );
+    }
+}

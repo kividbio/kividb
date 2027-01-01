@@ -77,9 +77,74 @@ pub(crate) fn document_value(raw: &[u8]) -> String {
     escaped(&crate::key_bytes::text_of(raw)).into_owned()
 }
 
-/// What the steps of a command read of each document, by the words of its
-/// clauses: a row holds no more of what is costly to hold (bytes that are not
-/// text, such as a vector's, and the values of a JSON document).
+// ── A value and the form it is shown in ──────────────────────────────────────
+//
+// From dialect 3 on a value of a JSON document is shown as the array of what
+// its path finds (`[10]`), while every step reads the first of them (`10`), as
+// in Redis. The row holds what the steps read under the field's name, and the
+// form beside it under a name of its own, which begins with `__` as the names
+// no reply shows do (a coordinator of an earlier version leaves it out too). A
+// value that is passed on whole (`APPLY "@price" AS p`, a property grouped by,
+// `FIRST_VALUE`, `TOLIST`, ...) takes its form along.
+
+const SHOWN: &str = "__\u{4}";
+
+/// The name a row holds the shown form of its value `name` under.
+fn shown_key(name: &str) -> String {
+    format!("{SHOWN}{name}")
+}
+
+/// A row's value `name` as it is shown: its form, if it has one.
+fn shown_value<'a>(row: &'a Row, name: &str, shown: &str) -> Option<&'a String> {
+    let value = row.get(name)?;
+    Some(row.get(shown).unwrap_or(value))
+}
+
+/// `value` into the row as `name`, in place of one there and of its form.
+pub(crate) fn set_value(row: &mut Row, name: String, value: String) {
+    row.remove(&shown_key(&name));
+    row.insert(name, value);
+}
+
+/// Each value of a row that has a form of its own, in that form: for the
+/// reply, when no step is left to read it.
+pub(crate) fn show_forms(row: &mut Row) {
+    let forms: Vec<String> = row
+        .keys()
+        .filter(|name| name.starts_with(SHOWN))
+        .cloned()
+        .collect();
+    for held in forms {
+        if let Some(form) = row.remove(&held) {
+            row.insert(held[SHOWN.len()..].to_string(), form);
+        }
+    }
+}
+
+/// The rows of a cluster's masters, all in one form: those of a master of an
+/// earlier version come with no form of their own, and then none is shown,
+/// as that version shows them.
+pub(crate) fn level_forms(rows: &mut [Row], schema: &[crate::vector::SchemaField]) {
+    let fields: Vec<(&str, String)> = schema
+        .iter()
+        .filter(|f| !f.options.sortable)
+        .map(|f| (f.attribute(), shown_key(f.attribute())))
+        .collect();
+    let plain = |row: &Row| {
+        fields
+            .iter()
+            .any(|(name, shown)| row.contains_key(*name) && !row.contains_key(shown))
+    };
+    if rows.iter().any(plain) {
+        for row in rows {
+            row.retain(|name, _| !name.starts_with(SHOWN));
+        }
+    }
+}
+
+/// What the steps of a command read of each document: a row holds no more of
+/// what is costly to hold (bytes that are not text, such as a vector's, and
+/// the values of a JSON document).
 pub(crate) struct Wanted {
     names: ahash::AHashSet<String>,
     /// JSONPaths a `LOAD` names.
@@ -88,64 +153,101 @@ pub(crate) struct Wanted {
     pub all: bool,
     /// `FIELDS *` of a `COLLECT`: every field the schema names.
     every: bool,
+    /// An expression did not parse: what it reads is not known.
+    unknown: bool,
 }
 
 impl Wanted {
-    /// Of the clauses from `cmd[start]` on.
+    /// Of the clauses from `cmd[start]` on, each read as the step it is runs
+    /// it.
     pub fn of(cmd: &[&[u8]], start: usize) -> Self {
         let mut wanted = Wanted {
             names: ahash::AHashSet::new(),
             paths: Vec::new(),
             all: false,
             every: false,
+            unknown: false,
         };
-        let clauses = cmd.get(start..).unwrap_or_default();
-        for (i, raw) in clauses.iter().enumerate() {
-            let Ok(text) = std::str::from_utf8(raw) else {
-                continue;
-            };
-            // `@name` in a clause or an expression.
-            for (at, _) in text.match_indices('@') {
-                let rest = &text[at + 1..];
-                let end = rest
-                    .find(|c: char| {
-                        c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' && c != '-'
-                    })
-                    .unwrap_or(rest.len());
-                wanted.names.insert(rest[..end].to_string());
-                wanted.names.insert(rest.to_string());
-            }
-            if text.eq_ignore_ascii_case("FIELDS") {
-                wanted.every |= clauses.get(i + 1).is_some_and(|a| *a == b"*");
-            }
-            if text.eq_ignore_ascii_case("LOAD") {
-                if clauses.get(i + 1).is_some_and(|a| *a == b"*") {
-                    wanted.all = true;
-                }
-                for raw in clauses.iter().skip(i + 2).take(count_at(clauses, i + 1)) {
-                    let name = String::from_utf8_lossy(raw);
-                    let name = name.trim_start_matches('@');
-                    if name.starts_with('$') {
-                        wanted.paths.push(name.to_string());
+        let mut i = start;
+        while i < cmd.len() {
+            match cmd[i].to_ascii_uppercase().as_slice() {
+                b"LOAD" if cmd.get(i + 1).is_some_and(|a| *a == b"*") => wanted.all = true,
+                b"LOAD" => {
+                    for (name, _) in loaded(cmd, i) {
+                        if name.starts_with('$') {
+                            wanted.paths.push(name.clone());
+                        }
+                        wanted.names.insert(name);
                     }
-                    wanted.names.insert(name.to_string());
                 }
+                b"GROUPBY" => {
+                    let (_, props, reducers) = parse_groupby(cmd, i);
+                    wanted.names.extend(props);
+                    for reducer in reducers {
+                        wanted.every |= reducer
+                            .args
+                            .windows(2)
+                            .any(|w| w[0].eq_ignore_ascii_case("FIELDS") && w[1] == "*");
+                        wanted.names.extend(reducer.args);
+                    }
+                }
+                b"SORTBY" => {
+                    let from = step(cmd, i, 2);
+                    for raw in &cmd[from..step(cmd, from, count_at(cmd, i + 1))] {
+                        let name = String::from_utf8_lossy(raw);
+                        wanted
+                            .names
+                            .insert(name.trim_start_matches('@').to_string());
+                    }
+                }
+                b"APPLY" | b"FILTER" => match cmd.get(i + 1).map(|expr| parse_step(expr)) {
+                    Some(Ok(expr)) => expr.each_field(&mut |name| {
+                        wanted.names.insert(name.to_string());
+                    }),
+                    _ => wanted.unknown = true,
+                },
+                _ => {}
             }
+            i = clause_end(cmd, i);
         }
         wanted
     }
 
     pub fn names(&self, name: &str) -> bool {
-        self.names.contains(name)
+        self.unknown || self.names.contains(name)
     }
+}
+
+/// What the `LOAD n ...` at `cmd[at]` names: each field or path, and the name
+/// it is given (`AS`), its own if none.
+fn loaded(cmd: &[&[u8]], at: usize) -> Vec<(String, String)> {
+    let name = |raw: &[u8]| {
+        String::from_utf8_lossy(raw)
+            .trim_start_matches('@')
+            .to_string()
+    };
+    let mut i = step(cmd, at, 2);
+    let end = step(cmd, i, count_at(cmd, at + 1));
+    let mut out = Vec::new();
+    while i < end {
+        let field = name(cmd[i]);
+        i += 1;
+        let mut label = field.clone();
+        if i + 1 < end && cmd[i].eq_ignore_ascii_case(b"AS") {
+            label = name(cmd[i + 1]);
+            i += 2;
+        }
+        out.push((field, label));
+    }
+    out
 }
 
 /// The fields of a document into its row: of a hash, its fields, by their
 /// names; of a JSON document (`doc`), the values of the schema's fields, by
-/// their attributes, and of the paths a `LOAD` names, as `FT.SEARCH` returns
-/// them, and the document itself as `$` with `LOAD *`. A NUMERIC field's
-/// value is a number in the row (`numeric` has the names of those), and
-/// written as Redis writes one.
+/// their attributes, and of the paths a `LOAD` names, and the document itself
+/// as `$` with `LOAD *`; from dialect 3 on with the form `FT.SEARCH` returns
+/// each in beside it. A NUMERIC field's value is a number in the row
+/// (`numeric` has the names of those), and written as Redis writes one.
 pub(crate) fn load_document(
     row: &mut Row,
     def: &crate::vector::IndexDef,
@@ -175,32 +277,49 @@ pub(crate) fn load_document(
         }
         return;
     };
+    // The dialect whose values the steps read, whatever is shown.
+    const READ: u8 = 2;
+    let forms = dialect > READ;
     for field in &def.fields {
         let name = field.attribute();
         if !wanted.every && !wanted.names(name) {
             continue;
         }
-        let Some(value) =
-            crate::vector::json_return_value(doc, &field.name, dialect, field.options.sortable)
-        else {
+        let sortable = field.options.sortable;
+        let value = |dialect| crate::vector::json_return_value(doc, &field.name, dialect, sortable);
+        let Some(read) = value(READ) else {
             continue;
         };
-        let held = std::str::from_utf8(&value)
+        if forms
+            && !sortable
+            && let Some(form) = value(dialect)
+        {
+            row.insert(shown_key(name), document_value(&form));
+        }
+        let held = std::str::from_utf8(&read)
             .ok()
             .and_then(|text| number(name, text))
-            .unwrap_or_else(|| document_value(&value));
+            .unwrap_or_else(|| document_value(&read));
         row.insert(name.to_string(), held);
     }
     for path in &wanted.paths {
+        let value = |dialect| crate::vector::json_return_value(doc, path, dialect, false);
         if !row.contains_key(path)
-            && let Some(value) = crate::vector::json_return_value(doc, path, dialect, false)
+            && let Some(read) = value(READ)
         {
-            row.insert(path.clone(), document_value(&value));
+            row.insert(path.clone(), document_value(&read));
+            if forms && let Some(form) = value(dialect) {
+                row.insert(shown_key(path), document_value(&form));
+            }
         }
     }
     if wanted.all {
-        let whole = crate::vector::json_whole(doc, dialect);
+        let whole = crate::vector::json_whole(doc, READ);
         row.insert("$".to_string(), document_value(&whole));
+        if forms {
+            let form = crate::vector::json_whole(doc, dialect);
+            row.insert(shown_key("$"), document_value(&form));
+        }
     }
 }
 
@@ -783,7 +902,7 @@ pub fn run_from(
     mut cut: bool,
     mut groups: Option<usize>,
 ) -> (Vec<Row>, bool, Option<usize>) {
-    use crate::commands::expr::{Limits, Stop, TOO_LARGE, eval_row};
+    use crate::commands::expr::{Expr, Limits, Stop, TOO_LARGE, eval_row};
     use crate::commands::search::{deadline_due, no_time_for};
     REFUSED.set(None);
     let limits = Limits::new(deadline);
@@ -815,15 +934,20 @@ pub fn run_from(
 
         match clause.as_str() {
             "LOAD" => {
-                // LOAD count @field [@field ...] | LOAD *
+                // LOAD count @field [AS name] ... | LOAD *
                 // Every field is in the row already; which of them the reply
-                // shows is decided where the reply is written.
-                i += 1;
-                if cmd.get(i).is_some_and(|a| *a == b"*") {
-                    i += 1;
-                    continue;
+                // shows is decided where the reply is written. One loaded
+                // under another name is there by that name too.
+                if !is(i + 1, "*") {
+                    let mut named = loaded(cmd, i);
+                    named.retain(|(field, label)| field != label);
+                    if !named.is_empty() {
+                        for row in &mut rows {
+                            load_as(row, &named);
+                        }
+                    }
                 }
-                i = step(cmd, step(cmd, i, 1), count_at(cmd, i));
+                i = clause_end(cmd, i);
             }
 
             "GROUPBY" => {
@@ -860,6 +984,12 @@ pub fn run_from(
                             String::from_utf8_lossy(expr_bytes).into_owned()
                         };
 
+                        // A value passed on as it is keeps its form.
+                        let form_of = match &ast {
+                            Expr::Field(name) => Some(shown_key(name)),
+                            _ => None,
+                        };
+                        let shown = shown_key(&alias);
                         let mut seen = 0u32;
                         let mut done = rows.len();
                         for (at, row) in rows.iter_mut().enumerate() {
@@ -872,6 +1002,10 @@ pub fn run_from(
                                 done = at;
                                 cut = true;
                                 break;
+                            };
+                            match form_of.as_ref().and_then(|form| row.get(form)).cloned() {
+                                Some(form) => row.insert(shown.clone(), form),
+                                None => row.remove(&shown),
                             };
                             row.insert(alias.clone(), value.row_string());
                         }
@@ -1045,6 +1179,24 @@ pub fn run_from(
     (rows, cut, groups)
 }
 
+/// The values of a row a `LOAD` gives other names, by those names: all read
+/// before any is put there, so that two may trade names. One the row does not
+/// have takes what was there by its new name away.
+fn load_as(row: &mut Row, named: &[(String, String)]) {
+    let values: Vec<(Option<String>, Option<String>)> = named
+        .iter()
+        .map(|(field, _)| (row.get(field).cloned(), row.get(&shown_key(field)).cloned()))
+        .collect();
+    for ((_, label), (value, form)) in named.iter().zip(values) {
+        for (name, value) in [(label.clone(), value), (shown_key(label), form)] {
+            match value {
+                Some(value) => row.insert(name, value),
+                None => row.remove(&name),
+            };
+        }
+    }
+}
+
 // ── GROUPBY + REDUCE ────────────────────────────────────────────────────────
 //
 // Extracted as its own function to keep `run` readable. Returns the
@@ -1155,6 +1307,7 @@ fn run_groupby(
 ) -> (usize, Vec<Row>) {
     use crate::commands::search::{DEADLINE_EVERY, deadline_due, past_deadline};
     let (i, group_props, reducers) = parse_groupby(cmd, start);
+    let shown: Vec<String> = group_props.iter().map(|p| shown_key(p)).collect();
 
     // The rows of each group, groups in the order they first appear.
     let mut index: ahash::AHashMap<Vec<String>, usize> = ahash::AHashMap::new();
@@ -1195,11 +1348,24 @@ fn run_groupby(
         for (prop, val) in group_props.iter().zip(group_key.iter()) {
             row.insert(prop.clone(), val.clone());
         }
+        // A group shows the form its first row has.
+        for shown in &shown {
+            if let Some(form) = members.first().and_then(|first| first.get(shown)) {
+                row.insert(shown.clone(), form.clone());
+            }
+        }
         for reducer in &reducers {
-            row.insert(
+            set_value(
+                &mut row,
                 reducer.alias.clone(),
                 reduce(&reducer.func, &reducer.args, members),
             );
+            if reducer.func == "FIRST_VALUE"
+                && let Some(first) = first_valued(&reducer.args, members)
+                && let Some(form) = first.get(&shown_key(reducer.field()))
+            {
+                row.insert(shown_key(&reducer.alias), form.clone());
+            }
         }
         new_rows.push(row);
     }
@@ -1386,6 +1552,8 @@ impl StreamGroups {
     /// the query's options), and only reducers that keep a running value.
     pub fn plan(cmd: &[&[u8]], start: usize) -> Option<Self> {
         let mut i = start;
+        // Names a `LOAD` gives: only a row has its values by them.
+        let mut given: Vec<String> = Vec::new();
         while i < cmd.len() {
             let word = cmd[i].to_ascii_uppercase();
             match word.as_slice() {
@@ -1395,6 +1563,9 @@ impl StreamGroups {
                     if props.is_empty()
                         || props.len() > MAX_KEYS
                         || reducers.iter().any(|r| Running::new(&r.func).is_none())
+                        || given.iter().any(|name| {
+                            props.contains(name) || reducers.iter().any(|r| r.args.contains(name))
+                        })
                     {
                         return None;
                     }
@@ -1410,6 +1581,11 @@ impl StreamGroups {
                     });
                 }
                 b"APPLY" | b"FILTER" | b"SORTBY" | b"LIMIT" => return None,
+                b"LOAD" => {
+                    let named = loaded(cmd, i).into_iter();
+                    given.extend(named.filter(|(f, l)| f != l).map(|(_, label)| label));
+                    i = clause_end(cmd, i);
+                }
                 _ => i = clause_end(cmd, i),
             }
         }
@@ -1619,6 +1795,22 @@ fn average_of(sum: f64, count: usize) -> f64 {
     }
 }
 
+/// The row whose value `FIRST_VALUE field [BY other [ASC | DESC]]` gives:
+/// the group's first that has the field, or the one of them first by `other`.
+fn first_valued<'a>(args: &[String], members: &[&'a Row]) -> Option<&'a Row> {
+    let field = args.first()?;
+    let mut having = members
+        .iter()
+        .copied()
+        .filter(|row| row.contains_key(field));
+    if args.get(1).is_some_and(|by| by.eq_ignore_ascii_case("BY")) {
+        let keys = parse_sort_keys(&args[2..]);
+        having.min_by(|a, b| compare_rows(a, b, &keys))
+    } else {
+        having.next()
+    }
+}
+
 /// One reducer over the rows of one group.
 fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
     use serde_json::Value;
@@ -1626,10 +1818,12 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
     let field = args.first().map(String::as_str).unwrap_or("");
     let values = || members.iter().filter_map(|row| row.get(field));
     let numbers = || values().filter_map(|v| as_number(v));
-    // In the order they first appear.
-    let distinct = || {
-        let mut seen: ahash::AHashSet<&String> = ahash::AHashSet::new();
-        values().filter(move |v| seen.insert(*v))
+    let shown = shown_key(field);
+    // What the members hold, each as it is read and as it is shown.
+    let forms = || {
+        members
+            .iter()
+            .filter_map(|row| Some((row.get(field)?, shown_value(row, field, &shown)?)))
     };
 
     match func {
@@ -1690,11 +1884,16 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
             number_value(all[rank.saturating_sub(1).min(all.len() - 1)])
         }
         // Every distinct value, as a list.
-        "TOLIST" => nested(&Value::Array(
-            distinct()
-                .map(|v| Value::String(text_of(v).into_owned()))
-                .collect(),
-        )),
+        // In the order they first appear.
+        "TOLIST" => {
+            let mut seen: ahash::AHashSet<&String> = ahash::AHashSet::new();
+            nested(&Value::Array(
+                forms()
+                    .filter(|(value, _)| seen.insert(*value))
+                    .map(|(_, form)| Value::String(text_of(form).into_owned()))
+                    .collect(),
+            ))
+        }
         // RANDOM_SAMPLE field n — n of the values, picked at random.
         "RANDOM_SAMPLE" => {
             use rand::seq::SliceRandom;
@@ -1702,7 +1901,7 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
                 .get(1)
                 .and_then(|n| n.parse::<usize>().ok())
                 .unwrap_or(1);
-            let all: Vec<&String> = values().collect();
+            let all: Vec<&String> = forms().map(|(_, form)| form).collect();
             nested(&Value::Array(
                 all.choose_multiple(&mut rand::thread_rng(), n)
                     .map(|v| Value::String(text_of(v).into_owned()))
@@ -1711,21 +1910,10 @@ fn reduce(func: &str, args: &[String], members: &[&Row]) -> String {
         }
         // FIRST_VALUE field [BY other [ASC | DESC]] — the group's first row's
         // value, or that of the row first by `other`.
-        "FIRST_VALUE" => {
-            let first = if args.get(1).is_some_and(|by| by.eq_ignore_ascii_case("BY")) {
-                let keys = parse_sort_keys(&args[2..]);
-                members
-                    .iter()
-                    .filter(|row| row.contains_key(field))
-                    .min_by(|a, b| compare_rows(a, b, &keys))
-            } else {
-                members.iter().find(|row| row.contains_key(field))
-            };
-            first
-                .and_then(|row| row.get(field))
-                .cloned()
-                .unwrap_or_default()
-        }
+        "FIRST_VALUE" => first_valued(args, members)
+            .and_then(|row| row.get(field))
+            .cloned()
+            .unwrap_or_default(),
         "COLLECT" => collect(args, members),
         _ => String::new(),
     }
@@ -1790,7 +1978,7 @@ fn collect(args: &[String], members: &[&Row]) -> String {
         match &fields {
             Some(fields) => {
                 for field in fields {
-                    if let Some(value) = row.get(field) {
+                    if let Some(value) = shown_value(row, field, &shown_key(field)) {
                         entry.insert(field.clone(), Value::String(text_of(value).into_owned()));
                     }
                 }
@@ -1802,6 +1990,7 @@ fn collect(args: &[String], members: &[&Row]) -> String {
                     .collect();
                 all.sort();
                 for (name, value) in all {
+                    let value = row.get(&shown_key(name)).unwrap_or(value);
                     entry.insert(name.clone(), Value::String(text_of(value).into_owned()));
                 }
             }
@@ -1823,6 +2012,89 @@ fn collect(args: &[String], members: &[&Row]) -> String {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    fn row_of(pairs: &[(&str, &str)]) -> Row {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// The names a command's steps read are those its expressions parse to,
+    /// and the words of its other clauses, with an `@` or without.
+    #[test]
+    fn what_the_steps_read_is_what_they_parse_to() {
+        let wanted = |steps: &[&str]| {
+            let cmd: Vec<&[u8]> = steps.iter().map(|word| word.as_bytes()).collect();
+            Wanted::of(&cmd, 0)
+        };
+        for (expr, names) in [
+            ("@srt- 1", &["srt"][..]),
+            ("@a\\.b*2", &["a.b"]),
+            ("@a-@b", &["a", "b"]),
+            ("@a-b", &["a-b"]),
+            ("!exists(@a) || upper(@b) == '@c'", &["a", "b"]),
+        ] {
+            for clause in ["APPLY", "FILTER"] {
+                let wanted = wanted(&[clause, expr]);
+                let mut found: Vec<&str> = wanted.names.iter().map(String::as_str).collect();
+                found.sort_unstable();
+                assert_eq!(found, names, "{clause} {expr}");
+                assert!(!wanted.unknown && !wanted.every, "{clause} {expr}");
+            }
+        }
+        assert!(wanted(&["APPLY", "@a +"]).names("anything"));
+        let steps = "GROUPBY 1 name REDUCE SUM 1 price AS s SORTBY 2 srt ASC LOAD 4 $.x AS y @z";
+        let wanted = wanted(&steps.split(' ').collect::<Vec<_>>());
+        for name in ["name", "price", "srt", "$.x", "z"] {
+            assert!(wanted.names(name), "{name}");
+        }
+        assert!(!wanted.names("s") && !wanted.names("y"));
+        assert_eq!(wanted.paths, ["$.x"]);
+    }
+
+    /// Rows of masters of two versions are shown in one form, whichever of
+    /// them has rows, and in the array form where every master gives it.
+    #[test]
+    fn rows_of_two_versions_are_shown_in_one_form() {
+        use crate::vector::{FieldOptions, FieldType, SchemaField};
+        let field = |name: &str, sortable| SchemaField {
+            name: format!("$.{name}"),
+            field_type: FieldType::Tag,
+            options: FieldOptions {
+                alias: Some(name.to_string()),
+                sortable,
+                ..FieldOptions::default()
+            },
+        };
+        let schema = [field("price", false), field("srt", true)];
+        let shown = shown_key("price");
+        let new = row_of(&[("price", "10"), (&shown, "[10]"), ("srt", "1")]);
+        let old = row_of(&[("price", "9"), ("srt", "2")]);
+        let none = row_of(&[("srt", "3")]);
+        let prices = |mut rows: Vec<Row>| -> Vec<Option<String>> {
+            level_forms(&mut rows, &schema);
+            rows.iter_mut().for_each(show_forms);
+            assert!(rows.iter().all(|row| !row.contains_key(&shown)));
+            rows.iter().map(|row| row.get("price").cloned()).collect()
+        };
+        let text = |s: &str| Some(s.to_string());
+        assert_eq!(
+            prices(vec![new.clone(), old, none.clone()]),
+            [text("10"), text("9"), None]
+        );
+        assert_eq!(prices(vec![new, none]), [text("[10]"), None]);
+    }
+
+    /// `LOAD ... AS`: two fields may trade names, and a field the row does
+    /// not have leaves nothing under the name it is given.
+    #[test]
+    fn a_field_is_loaded_under_another_name() {
+        let cmd = words("LOAD 9 @a AS b @b AS a @none AS c");
+        let rows = vec![row_of(&[("a", "1"), ("b", "2"), ("c", "3")])];
+        let (rows, _) = run_within(rows, &cmd, 0, None);
+        assert_eq!(rows, [row_of(&[("a", "2"), ("b", "1")])]);
+    }
 
     /// A double as Redis 8.10.2 writes it in an FT.AGGREGATE reply (what
     /// `APPLY "<x>*1"` replied for each): an integer when it is one that fits

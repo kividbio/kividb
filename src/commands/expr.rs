@@ -522,6 +522,35 @@ pub enum Expr {
     Call(String, Vec<Expr>),
 }
 
+impl Expr {
+    /// Every field the expression names, as a row is asked for it.
+    pub fn each_field(&self, found: &mut impl FnMut(&str)) {
+        match self {
+            Expr::Literal(_) => {}
+            Expr::Field(name) => found(name),
+            Expr::Neg(a) | Expr::Not(a) => a.each_field(found),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Mod(a, b)
+            | Expr::Pow(a, b)
+            | Expr::Compare(_, a, b)
+            | Expr::CompareLoosely(_, a, b)
+            | Expr::And(a, b)
+            | Expr::Or(a, b) => {
+                a.each_field(found);
+                b.each_field(found);
+            }
+            Expr::Call(_, args) => {
+                for arg in args {
+                    arg.each_field(found);
+                }
+            }
+        }
+    }
+}
+
 // ── Parser ────────────────────────────────────────────────────────────────────
 //
 // Recursive descent parser. Operator precedence is encoded in the call chain:

@@ -150,6 +150,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   files, full syncs and `DUMP` payloads. 1.3.x reads neither a sketch whose
   counters are not of 4 bytes, in a snapshot or a stream, nor a negative
   increment in a stream or a log: use them once every node runs this release.
+  The items a `CMS.INCRBY` adds go to replicas apart from those it takes away,
+  in one step, so a 1.3.x replica applies the additions.
 - **`TS.INFO` says what Redis's says**: `chunkCount`, `chunkType`, and with `DEBUG`
   `keySelfName` and `Chunks`. Numbers are integers, and RESP3 gets maps. The
   `ENCODING` a series is made with is kept in snapshots, in a bit of the chunk
@@ -255,7 +257,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `HSETEX` and an empty `SORT ... STORE`.
 - **`CMS.INCRBY` of an item that does not fit changes nothing**, and the
   highest count is 2^32 − 1 itself, as in Redis 8.12. Only the items that were
-  added go to replicas and the AOF.
+  added go to replicas and the AOF. `CMS.MERGE` answers an overflow where a
+  weighted count, or a sum on the way, passes a signed 64-bit number.
 - **`TS.MGET` lists the series by key, and a selected label a series does not
   have as null**; in RESP3 it answers a map. `SELECTED_LABELS` with no label,
   both label options, and a filter that cannot be read are errors.
@@ -276,10 +279,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`FT.AGGREGATE` and `FT.HYBRID` over JSON load what the path finds**, as
   `FT.SEARCH` returns it: an array as JSON, and the first of several values.
   `LOAD` takes a path the schema does not have, and `LOAD *` gives the document
-  under `$`.
+  under `$`. A group by a field with several values goes by the first of them;
+  1.3.x grouped by all of them, joined by commas.
+- **The steps of `FT.AGGREGATE` and `FT.HYBRID` read a field by the name `LOAD
+  ... AS` gives it**, as in Redis: `LOAD 3 $.price AS pp APPLY "@pp*2" AS d`.
 - **`DIALECT 3` and 4 give every value a path finds, as a JSON array**, in
   `RETURN`, `LOAD` and the document under `$`; a `SORTABLE` field stays the value
-  it is sorted by. A JSON boolean is `1` or `0` in the other dialects.
+  it is sorted by. A JSON boolean is `1` or `0` in the other dialects. The steps
+  of an aggregation compute with the first value in every dialect, as in Redis:
+  `@price * 2` is `20` where `price` shows as `[10]`. `FT.HYBRID` gives the
+  values of dialect 2 whatever `search-default-dialect` says.
 - **Expressions pass over a `:` between tokens**, as in Redis: `@score: > 3` is
   `@score > 3`.
 - **A node's part of a clustered search is counted in `INFO commandstats` as

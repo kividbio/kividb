@@ -19673,6 +19673,56 @@ fn aggregate_pages_beside_a_sort_are_the_clusters() {
     }
 }
 
+/// From dialect 3 on, the steps of an aggregation over the JSON documents of
+/// every master compute with the values, and its rows show the arrays.
+#[test]
+fn json_values_are_computed_with_and_shown_as_arrays_across_masters() {
+    let (nodes, ranges) = form_cluster(3);
+    let create = "FT.CREATE js ON JSON PREFIX 1 js: SCHEMA $.p AS p NUMERIC $.t AS t TAG";
+    let r = nodes[0].conn().cmd(&create.split(' ').collect::<Vec<_>>());
+    assert!(r.is_ok(), "{r:?}");
+    for i in 1..=30 {
+        let key = format!("js:{i}");
+        let slot = slot_of(&key);
+        let node = ranges
+            .iter()
+            .position(|(a, b)| (*a..=*b).contains(&slot))
+            .unwrap();
+        let doc = format!(r#"{{"p":{i},"t":"{}"}}"#, if i > 20 { "b" } else { "a" });
+        let r = nodes[node].conn().cmd(&["JSON.SET", &key, "$", &doc]);
+        assert!(r.is_ok(), "{r:?}");
+    }
+    for (steps, rows) in [
+        (
+            "LOAD 1 @p APPLY @p*2 AS d SORTBY 2 @p DESC LIMIT 0 2",
+            &[["p", "[30]", "d", "60"], ["p", "[29]", "d", "58"]][..],
+        ),
+        (
+            "LOAD 1 @p FILTER @p>28 SORTBY 2 @p ASC APPLY @p AS q",
+            &[["p", "[29]", "q", "[29]"], ["p", "[30]", "q", "[30]"]],
+        ),
+        (
+            "LOAD 2 @p @t GROUPBY 1 @t REDUCE SUM 1 @p AS s SORTBY 2 @t ASC",
+            &[
+                [r"t", r#"["a"]"#, "s", "210"],
+                ["t", r#"["b"]"#, "s", "255"],
+            ],
+        ),
+    ] {
+        let mut args = vec!["FT.AGGREGATE", "js", "*"];
+        args.extend(steps.split(' '));
+        args.extend(["DIALECT", "3"]);
+        for node in &nodes {
+            let reply = node.conn().cmd(&args);
+            let got: Vec<Vec<String>> = reply.array()[1..]
+                .iter()
+                .map(|row| row.array().iter().map(Resp::text).collect())
+                .collect();
+            assert_eq!(got, rows, "{steps} on port {}", node.port);
+        }
+    }
+}
+
 /// An index of 60 documents over the masters of `nodes`, `d:0` to `d:59`,
 /// those of `apart` with a tag value of their own; how many of them are in
 /// `apart`.

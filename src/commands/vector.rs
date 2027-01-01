@@ -81,6 +81,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
         return None;
     }
     let reply = handle_ft(ctx, name)?;
+    // This node's part of a search another node coordinates: counted apart.
+    if ctx.cluster.enabled
+        && matches!(name, "FT.SEARCH" | "FT.AGGREGATE")
+        && !crate::pause::is_held(&reply)
+        && crate::cluster::search::is_forwarded(ctx)
+    {
+        crate::cmdstats::note_part_of_search();
+    }
     // valkey-search names a missing index in its own words (the clients that
     // look for `not found in database` read them); Redis's are the default.
     if reply.starts_with(b"-SEARCH_INDEX_NOT_FOUND ")
@@ -993,6 +1001,8 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // `COUNT_DISTINCT`), reads them in any (by id): its groups come out in
     // the order of their first documents written all the same.
     let wanted = crate::commands::aggregate_pipeline::Wanted::of(cmd, 3);
+    // Whether a row's values are shown in a form of their own.
+    let shows_forms = json && dialect > 2;
     let in_order = !stream.as_ref().is_some_and(|stream| stream.order_free());
     let numbered = stream.is_some();
     // Counts by a NUMERIC field, where postings know the matches: from the
@@ -1056,7 +1066,8 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         );
         if !range_yields.is_empty() {
             for (name, distance) in crate::vector::filter::yielded(&filter, inner) {
-                row.insert(
+                crate::commands::aggregate_pipeline::set_value(
+                    &mut row,
                     name,
                     crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
                 );
@@ -1170,7 +1181,8 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         rows.retain(|row| row.get("__key").is_some_and(|key| rank.contains_key(key)));
         for row in &mut rows {
             let (_, distance) = rank[&row["__key"]];
-            row.insert(
+            crate::commands::aggregate_pipeline::set_value(
+                row,
                 knn.alias.clone(),
                 crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
             );
@@ -1205,6 +1217,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 }
                 placed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| row_key(&a.1).cmp(row_key(&b.1))));
                 rows = placed.into_iter().map(|(_, row)| row).collect();
+                if shows_forms {
+                    crate::commands::aggregate_pipeline::level_forms(&mut rows, &def.fields);
+                }
             }
             Err(e) => return Some(crate::cluster::search::refused(&e)),
         }
@@ -1362,6 +1377,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let rows_out: Vec<crate::commands::search_tools::ShownRow> = rows
         .into_iter()
         .map(|mut row| {
+            if shows_forms {
+                crate::commands::aggregate_pipeline::show_forms(&mut row);
+            }
             let mut pairs: Vec<(String, String)> = Vec::with_capacity(row.len());
             if everything || grouped {
                 // A group is not a document: it has no score, and what it
@@ -1399,9 +1417,17 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                     if seen.contains(&label.as_str()) {
                         continue;
                     }
+                    // A field loaded under another name is in the row by it.
+                    let field = if row.contains_key(label) {
+                        label
+                    } else {
+                        field
+                    };
                     // A field shown once is moved out of the row, one shown
                     // under more than one name is copied.
-                    let again = shown[at + 1..].iter().any(|(f, _)| f == field);
+                    let again = shown[at + 1..]
+                        .iter()
+                        .any(|(f, l)| f == field || l == field);
                     if again {
                         if let Some(value) = row.get(field) {
                             seen.push(label);
