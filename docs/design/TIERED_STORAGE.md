@@ -428,12 +428,67 @@ move is decided from Linux RSS measurements, not ahead of them.
   cannot take an id that is still to be bound. The locations are
   checksummed, each part with XXH3-64 as the parts of a spill file are
   today, and a mismatch stops the load.
+
+  Such a file starts with `KIVIDBT1`, then the keys on disk in parts of at
+  most 1 MiB, each with its length and the XXH3-64 of its bytes seeded with
+  its number, up to a part of no bytes. The first part begins with the
+  snapshot's id (the tier's and its number), then each database's identity
+  and how many of its keys follow. Databases that the server does not have,
+  but the one that saved the dump it started from had, are among them: an
+  identity stays taken. The image with the keys in memory comes
+  after that, as in a file without the tier, compressed or not. A release
+  before 1.4 refuses the file by its first bytes, and so does a server
+  without that tier, a `preload-file` and the tools that compress a
+  snapshot. With no value on disk, the file is the image alone, which any
+  release reads.
+
+  A start reads the time series on disk, for the labels they are found by;
+  they stay on disk. One that cannot be read, after a few times, fails the
+  start. A master also reads the values on disk for the fingerprint of its
+  dataset (`src/replication/digest.rs`), by which a replica that holds the
+  same is continued, if they are at most 1 GiB (4 KiB added for each) and
+  read within two seconds. Otherwise it has no fingerprint, and replicas
+  are sent the dataset.
+
+  A save that is installed removes the snapshots before it, so a start goes
+  ahead only if every snapshot with values in the tier is known for what it
+  is:
+
+  - the one the dump names, or an older one of that tier; or
+  - one of a save that did not end. Before a save publishes a snapshot with
+    values, it writes and syncs `dump.kdb.saving` in the data directory, with
+    the tier's id and the newest snapshot there is: later ones of that tier
+    are its own. A mark that is there stays, and explains those of the saves
+    after it too; it goes once a dump is installed and synced. Before a dump
+    takes its place, the mark is written again with the snapshot's number and
+    the dump's temporary name. That name is there until the dump has its
+    place, in one step, so the mark says for itself whether the save got as
+    far: if it did, neither that snapshot nor an earlier one is of a save
+    that did not end, also when the dump is gone by the next start and the
+    mark is still there. A start settles this before it removes temporary
+    files.
+
+  Any other belongs to a dump that is not here: there is none, as with a
+  volume that is not mounted, or it names no values, or those of another
+  tier or of an earlier save. The start is refused before anything is
+  removed or written, with an error that names what was found, the tier's
+  directory and the ways out. A file named by `preload-file` is refused
+  with any tier that holds values: it is to be given an empty one. A
+  snapshot that cannot be read counts as one with values.
+
+  While the tier has values of an earlier snapshot, a dump with every value
+  in it names its snapshot all the same, so that a start between its rename
+  and the removal of the earlier ones knows that they are older. The next
+  save without a value on disk writes the plain file again.
   `save`/`BGSAVE` to a single portable file (`dump.kdb` for another
   machine, a backup) writes the values out in full, streamed from the
   segments, in the existing format: such a file loads on a node with the
   tier off, memory permitting.
 - **AOF.** Commands are logged as today. The base of a rewrite is a
-  snapshot as above. Replay promotes what it must, in place.
+  snapshot as above. Replay promotes what it must, in place. It asks a busy
+  disk again for up to a minute; any other failed read stops the start, with
+  the dump and the logs as they were, since a write that is left out makes
+  another dataset.
 - **Loading with less memory than data.** Every loader (snapshot, AOF
   base, full sync, `RESTORE`, slot import) demotes as it goes once memory
   reaches the limit, so a dataset larger than memory loads in bounded
@@ -703,6 +758,13 @@ pub trait SegmentStore: Send + Sync {
     /// and its directory synced, without an error: every snapshot directory
     /// before it goes.
     fn installed(&self, snapshot: SnapshotId);
+
+    /// The tier's id, and the snapshots that are there, each with its number and
+    /// whether it holds records (one that is damaged counts as one that does).
+    /// One that is to go is listed until its files have gone. Asked at a start
+    /// before `bound()`, with nothing removed until then.
+    fn tier_id(&self) -> [u8; 16];
+    fn published(&self) -> Vec<Published>;
 
     /// Opens a directory after a restart, from the snapshot that the loaded
     /// dump names, by the manifest in that snapshot's directory. Every

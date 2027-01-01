@@ -407,6 +407,16 @@ fn a_start_finds_what_the_snapshot_names<S: Captures + Restart>(store: S, start:
     assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     // By the ids they had, in any order, with one between them that is free.
     store.bind(b, at[1], b_is.len).unwrap();
+    // Not by another id, however large, nor once more.
+    for (id, at, len) in [
+        (ExtentId(u32::MAX), at[0], a_is.len),
+        (between, at[0], a_is.len),
+        (a, at[0], a_is.len + 1),
+        (b, at[1], b_is.len),
+    ] {
+        let refused = store.bind(id, at, len).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData, "{id:?}");
+    }
     store.bind(a, at[0], a_is.len).unwrap();
     store.bound();
     store.started();

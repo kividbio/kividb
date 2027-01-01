@@ -106,6 +106,11 @@ impl Drop for ScriptCall {
     }
 }
 
+/// Whether the running command was called by a script.
+pub(crate) fn in_script_call() -> bool {
+    IN_SCRIPT_CALL.get()
+}
+
 /// Record one replayable command as an effect of the running command.
 pub(crate) fn effect(parts: Vec<Vec<u8>>) {
     CHANGED.set(true);

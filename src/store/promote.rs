@@ -34,6 +34,8 @@ static PROMOTED: AtomicU64 = AtomicU64::new(0);
 
 /// A record longer than this is decoded on a thread of its own.
 const LONG: u32 = 256 << 10;
+/// How long a replay asks for a value that the disk has no time for.
+const REPLAY_REFUSED: Duration = Duration::from_secs(60);
 /// How long a read may wait to be admitted.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -55,6 +57,39 @@ pub fn swap_identities(a: usize, b: usize) {
         identities.push(db as u16);
     }
     identities.swap(a, b);
+}
+
+/// Give the databases the identities they had when a dump was written, before any
+/// record is appended: whether they can be, each a database's and no other's.
+pub fn restore_identities(of: Vec<u16>) -> bool {
+    let mut seen = vec![false; of.len()];
+    let each_once = of.iter().all(|id| {
+        seen.get_mut(*id as usize)
+            .is_some_and(|was| !std::mem::replace(was, true))
+    });
+    if each_once {
+        *IDENTITIES.write() = of;
+    }
+    each_once
+}
+
+/// The identities of the databases after the first `databases`, which this server does
+/// not have: one with more saved the dump it started from. No key has them, and they
+/// stay taken: `SWAPDB` had given theirs to some that are here.
+pub fn identities_past(databases: usize) -> Vec<u16> {
+    let identities = IDENTITIES.read();
+    identities.get(databases..).unwrap_or_default().to_vec()
+}
+
+/// There is a store from now on: values may be on disk.
+pub fn tier_opened() {
+    static OPENED: std::sync::Once = std::sync::Once::new();
+    // Done before it returns to anyone.
+    OPENED.call_once(|| {
+        crate::keyspace_events::tier_is_on();
+        // Keys' use is recorded from now on, whatever the policy.
+        crate::eviction::set_policy(crate::eviction::policy());
+    });
 }
 
 /// What the entry of a key and its database keeps of a record that was
@@ -333,12 +368,34 @@ pub fn promoted() -> u64 {
 /// Any other's are [`begin`]'s.
 ///
 /// What it gives is to be kept until the command has run.
+///
+/// A replay of the log asks a busy disk again: its commands are not to be left out,
+/// and nothing else is held up by it.
 pub fn promote_met(store: &Store) -> std::io::Result<Pins> {
     let mut pins = Pins::default();
+    let insists = crate::expiry::replaying();
     for held in MET.take().into_values() {
-        if let Ok(read) = Read::begin(store, held) {
-            let payload = read.payload.wait();
-            pins.hold(install(store, read.held, read.db, payload).0?);
+        let Ok(mut read) = Read::begin(store, held) else {
+            continue;
+        };
+        let (began, mut pause) = (Instant::now(), CAPTURE_PAUSE);
+        let payload = loop {
+            match read.payload.wait() {
+                Err(e)
+                    if insists
+                        && e.kind() == std::io::ErrorKind::WouldBlock
+                        && began.elapsed() < REPLAY_REFUSED => {}
+                answer => break Some((answer, read.held, read.db)),
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_secs(1));
+            match Read::begin(store, read.held) {
+                Ok(again) => read = again,
+                Err(_) => break None,
+            }
+        };
+        if let Some((payload, held, db)) = payload {
+            pins.hold(install(store, held, db, payload).0?);
         }
     }
     Ok(pins)
@@ -452,6 +509,79 @@ pub fn wait_for_capture(
         wanted()?;
         pause = (pause * 2).min(Duration::from_secs(1));
         read = again();
+    }
+}
+
+/// How often a record is read that [`read_each`] could not have, and the pause before
+/// the second time: each is twice the one before.
+const EACH_TRIES: u32 = 4;
+const EACH_PAUSE: Duration = Duration::from_millis(50);
+/// How many records it reads at once, and about how many bytes.
+const EACH_AT_ONCE: usize = 32;
+const EACH_BYTES: usize = 8 << 20;
+
+/// Give `each` the values of `keys`, which stay on disk, until it fails. For what has to
+/// have every one of them: one that cannot be read is asked for again, and is the end
+/// of this if it still cannot. Not past `until`, also where the disk is busy.
+pub fn read_each<'a>(
+    keys: &'a [Captured],
+    until: Option<Instant>,
+    mut each: impl FnMut(&'a Captured, KiviDBValue) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let in_time = || match until {
+        Some(until) if Instant::now() > until => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the values on disk take too long to read",
+        )),
+        _ => Ok(()),
+    };
+    let mut left = keys.iter();
+    let mut reading = std::collections::VecDeque::new();
+    let mut bytes = 0;
+    loop {
+        while reading.len() < EACH_AT_ONCE
+            && bytes < EACH_BYTES
+            && let Some(one) = left.next()
+        {
+            bytes += one.on_disk_len();
+            reading.push_back((one, one.read()));
+        }
+        let Some((one, mut read)) = reading.pop_front() else {
+            return match keys.is_empty() {
+                true => Ok(()),
+                false => in_time(),
+            };
+        };
+        bytes -= one.on_disk_len();
+        let mut tried = 1;
+        let value = loop {
+            let record = wait_for_capture(read, || one.read(), in_time);
+            let value = record.and_then(|record| {
+                crate::snapshot::value_of_record(&record).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "a record that is no value",
+                    )
+                })
+            });
+            match value {
+                Ok(value) => break value,
+                Err(e) if in_time().is_err() => return Err(e),
+                // Damaged, it is so the next time too.
+                Err(e) if tried == EACH_TRIES || e.kind() == std::io::ErrorKind::InvalidData => {
+                    let key = String::from_utf8_lossy(one.entry().key());
+                    let why = format!("the value of '{key}' could not be read from disk: {e}");
+                    return Err(std::io::Error::new(e.kind(), why));
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(EACH_PAUSE * (1 << (tried - 1)));
+            tried += 1;
+            read = one.read();
+        };
+        // A read that was ready did not wait.
+        in_time()?;
+        each(one, value)?;
     }
 }
 
@@ -923,7 +1053,6 @@ fn goes_to_disk(value: super::ValueRef<'_>) -> bool {
 /// a new directory of the data directory.
 #[cfg(any(test, debug_assertions))]
 pub fn open_for_test() -> &'static crate::tier::Store {
-    static OPENED: std::sync::Once = std::sync::Once::new();
     let tier = crate::tier::open(|| {
         #[cfg(unix)]
         if std::env::var_os("KIVIDB_TEST_TIER").is_some_and(|tier| tier == "disk") {
@@ -931,12 +1060,7 @@ pub fn open_for_test() -> &'static crate::tier::Store {
         }
         crate::tier::memory::MemoryStore::new(rand::random::<u64>(), u64::MAX).into()
     });
-    // Done before it returns to anyone.
-    OPENED.call_once(|| {
-        crate::keyspace_events::tier_is_on();
-        // Keys' use is recorded from now on, whatever the policy.
-        crate::eviction::set_policy(crate::eviction::policy());
-    });
+    tier_opened();
     tier
 }
 
@@ -1018,4 +1142,41 @@ fn demote_once(store: &Store, db: usize, key: &[u8]) -> std::io::Result<Option<b
         tier.release(extent, len);
     }
     Ok(went.then_some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Also where no read has to be waited for.
+    #[test]
+    fn no_value_is_given_after_the_time_is_up() {
+        let store = crate::store::new_store(1);
+        let text = vec![b'v'; 1000];
+        let value = KiviDBValue::String(crate::types::SharedBytes::from(&text[..]));
+        crate::write_lock!(get_shard(&store[0], "k")).insert("k", value);
+        assert!(demote_for_test(&store, 0, b"k").unwrap());
+        let mut keys = Vec::new();
+        for entry in crate::read_lock!(get_shard(&store[0], "k")).entries() {
+            keys.push(Captured::new(&entry, 0));
+        }
+        let given = |until: Option<Instant>| {
+            let mut given = 0;
+            let ended = read_each(&keys, until, |_, _| {
+                given += 1;
+                Ok(())
+            });
+            (given, ended.map_err(|e| e.kind()))
+        };
+        assert_eq!(given(None), (1, Ok(())));
+        let past = Instant::now() - Duration::from_millis(1);
+        assert_eq!(given(Some(past)), (0, Err(std::io::ErrorKind::TimedOut)));
+        // Nor is what was given in time enough, if the last took too long.
+        let soon = Instant::now() + Duration::from_millis(300);
+        let ended = read_each(&keys, Some(soon), |_, _| {
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(())
+        });
+        assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
 }

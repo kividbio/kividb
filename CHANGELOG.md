@@ -143,6 +143,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`HSCAN`, `SSCAN` and `ZSCAN` return every member to a client that deletes
+  each page before it asks for the next.** A table that shrinks during the scan
+  keeps its members in the order the cursor follows.
+- **Scripts: `struct.unpack` with `c0` returns the string and not its length
+  before it**, as Redis does: `struct.unpack('Bc0', v)` gives the string and the
+  next position. `math.min` and `math.max` take a string that reads as a number
+  for that number.
+- **`SORT` with `BY` and `ALPHA` orders by the bytes of what the pattern finds.**
+  Without `ALPHA`, equal weights are ordered by the elements, and a weight that
+  is no number is an error, as in Redis. A `BY` pattern without a `*` leaves the
+  order as it is, and `DESC` turns that of a list or a sorted set round; a set
+  that is stored, or sorted by a script, is ordered by its members' bytes.
+  Numbers are read as scores are, in hexadecimal too. A `SORT ... STORE` in a log
+  that 1.3.0 or earlier wrote stores what it stored there.
+- **`CLIENT REPLY` in a transaction is queued, and works from where `EXEC` runs
+  it.** `CLIENT REPLY SKIP` straight after another skips the reply of the
+  command after the second.
+  One that is refused changes nothing, and `RESET` turns replies on.
 - **32-bit builds** (i386 and other 32-bit targets) compile (#1280). CI builds one.
 
 - **A replica waits for a full sync that takes long to make.** The master sends it
@@ -227,6 +245,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   enough, or once a millisecond. On 48 cores of a c7i.metal-24xl, 100-byte values at pipeline 16
   with ten reads for each write: 39.4M operations a second against 35.1M in 1.3.1, and 25.5M
   against 21.9M on 24 cores. 1.3.1 without a limit serves 39.3M and 25.5M there.
+- **`FT.AGGREGATE ... GROUPBY 1 @number REDUCE COUNT 0` counts from the
+  index (part of #1227).** Grouped by one NUMERIC field of an index on
+  hashes, with no reducer but `COUNT`, the documents a query matches are
+  counted from the numbers the index holds, where each one's hash was read.
+  Over #1227's 2,000,000 hashes it takes 13 ms, from 945, and 7 ms, from
+  363, over `@age:[20 40]` (Apple M3 Pro, `--threads 4`); the other clients
+  of its thread wait that much less. Only documents without a number in
+  the field are read. The reply is the same, and so are the other
+  reducers, whose documents are read as before, as they are while a hash
+  of the index has fields with a time to live.
 
 ## [1.3.3] - 2027-01-01
 

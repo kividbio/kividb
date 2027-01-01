@@ -267,7 +267,12 @@ fn digest_value(ctx: &mut Ctx) -> Vec<u8> {
                 let map = crate::read_lock!(shard);
                 map.get(*key).map(crate::replication::digest::value_hex)
             };
-            resp_bulk_str(hex.as_deref().unwrap_or(MISSING))
+            match hex {
+                Some(Ok(hex)) => resp_bulk_str(&hex),
+                None => resp_bulk_str(MISSING),
+                // On disk: read back first; this answer is not sent.
+                Some(Err(e)) => resp_error(&format!("ERR {e}")),
+            }
         })
         .collect();
     resp_array(digests)
