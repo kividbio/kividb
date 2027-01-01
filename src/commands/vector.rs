@@ -993,6 +993,20 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // the order of their first documents written all the same.
     let in_order = !stream.as_ref().is_some_and(|stream| stream.order_free());
     let numbered = stream.is_some();
+    // Counts by a NUMERIC field, where postings know the matches: from the
+    // numbers they hold, not the documents.
+    let counted = match (&plan, stream.as_mut()) {
+        (Some(plan), Some(stream)) => crate::commands::search::count_by_number(
+            ctx,
+            &def,
+            plan,
+            stream,
+            served.as_deref(),
+            deadline,
+            now,
+        ),
+        _ => None,
+    };
     let mut add_row = |key: &str,
                        number: u64,
                        inner: &crate::vector::Fields,
@@ -1000,7 +1014,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         if let Some(stream) = stream.as_mut() {
             // What the row would hold: each field that is text, and the
             // key as `__key` unless the hash has a field of that name.
-            stream.add(number, |name| {
+            stream.add(number, 0, |name| {
                 match inner
                     .get_bytes(name)
                     .and_then(|v| std::str::from_utf8(v).ok())
@@ -1083,8 +1097,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // From postings, if they narrow the filter; else every document, the
     // deadline kept between runs of them (`scan_docs`).
     let mut scanned = false;
-    let timed_out_scan = match plan {
-        Some(plan) => {
+    let timed_out_scan = match (counted, plan) {
+        (Some(cut), _) => cut,
+        (None, Some(plan)) => {
             let mut seen = 0u32;
             // Each document tried against the filter where the ids are not
             // exactly the matches (any more: see `search::plan_keys`). In
@@ -1107,7 +1122,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
             }
             cut
         }
-        None => {
+        (None, None) => {
             scanned = true;
             // The writes queued so far applied: see `IndexDef::lacks`.
             drop(def.postings.read());
@@ -3408,9 +3423,10 @@ mod id_given_back_tests {
     use crate::commands::ctx::{Ctx, NoopAofSender};
     use std::sync::Arc;
 
-    #[test]
-    fn a_document_that_took_a_given_back_id_is_not_a_hit_of_the_filter() {
-        let _pause = crate::pause::TEST_LOCK.lock();
+    type Run = &'static dyn Fn(&[&[u8]]) -> Vec<u8>;
+
+    /// A server's commands, run on this thread, and its indexes.
+    fn server() -> (Run, &'static crate::vector::IndexStore) {
         fn leak<T>(value: T) -> &'static T {
             Box::leak(Box::new(value))
         }
@@ -3436,7 +3452,7 @@ mod id_given_back_tests {
         let client_registry = leak(crate::client_registry::new_client_registry());
         let monitor_registry = leak(crate::monitor::new_monitor_registry());
         let tracking_table = leak(crate::tracking::new_tracking_table());
-        let run: &'static dyn Fn(&[&[u8]]) -> Vec<u8> = leak(move |args: &[&[u8]]| {
+        let run: Run = leak(move |args: &[&[u8]]| {
             let mut selected_db = 0usize;
             crate::commands::execute_command(Ctx {
                 cmd: args.to_vec(),
@@ -3475,6 +3491,66 @@ mod id_given_back_tests {
                 blocking: None,
             })
         });
+        (run, index_store)
+    }
+
+    /// A count by a NUMERIC field is answered by `search::count_by_number`,
+    /// and what it does not answer is read from the documents. Matches
+    /// without a number are counted untried, as where the documents are
+    /// read: the TEXT index leaves stopwords out, which `-th*` tried on a
+    /// document would find.
+    #[test]
+    fn a_count_by_a_number_is_answered_from_the_postings() {
+        let _pause = crate::pause::TEST_LOCK.lock();
+        let (run, _) = server();
+        let words = |line: &str| {
+            let words: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+            String::from_utf8_lossy(&run(&words)).into_owned()
+        };
+        // The reply, and whether the postings answered it.
+        let ask = |line: &str| {
+            let counted = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = std::rc::Rc::clone(&counted);
+            crate::test_hooks::set("count_by_number: counted", move || seen.set(true));
+            let reply = words(line);
+            crate::test_hooks::clear("count_by_number: counted");
+            (reply, counted.get())
+        };
+        words("FT.CREATE gc PREFIX 1 gc: SCHEMA t TEXT o NUMERIC c TAG");
+        words("HSET gc:1 t the");
+        words("HSET gc:2 t the o 5");
+        words("HSET gc:3 t word o 5 c red");
+        for query in ["*", "-th*", "@c:{red}", "word"] {
+            let line = format!("FT.AGGREGATE gc {query} GROUPBY 1 @o REDUCE COUNT 0 AS n");
+            let (reply, counted) = ask(&line);
+            assert!(counted, "{query}");
+            words("FT.DEBUG PAGE gc OFF");
+            assert_eq!(ask(&line), (reply, false), "{query}");
+            words("FT.DEBUG PAGE gc ON");
+        }
+        for steps in [
+            "GROUPBY 1 @o REDUCE MAX 1 @o",
+            "GROUPBY 1 @c REDUCE COUNT 0",
+            "GROUPBY 2 @o @c REDUCE COUNT 0",
+        ] {
+            let (reply, counted) = ask(&format!("FT.AGGREGATE gc * {steps}"));
+            assert!(!counted && reply.starts_with('*'), "{steps}: {reply}");
+        }
+
+        // A document given a number after the walk found none goes into
+        // that number's group.
+        crate::test_hooks::set("count_by_number: counted", move || {
+            run(&[b"HSET", b"gc:1", b"o", b"5"]);
+        });
+        let reply = words("FT.AGGREGATE gc * GROUPBY 1 @o REDUCE COUNT 0 AS n");
+        assert!(reply.starts_with("*2\r\n:1\r\n"), "{reply}");
+        assert!(reply.ends_with("$1\r\n3\r\n"), "{reply}");
+    }
+
+    #[test]
+    fn a_document_that_took_a_given_back_id_is_not_a_hit_of_the_filter() {
+        let _pause = crate::pause::TEST_LOCK.lock();
+        let (run, index_store) = server();
         let blob = |v: [f32; 4]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let ok = run(&[
             b"FT.CREATE",

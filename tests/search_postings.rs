@@ -1536,6 +1536,213 @@ fn a_count_from_postings_leaves_out_what_is_gone() {
     assert_eq!(checked, 20);
 }
 
+/// `GROUPBY` of a NUMERIC field that only counts is counted from the
+/// numbers the postings hold: the groups, their counts and their order are
+/// those of reading every match (`FT.DEBUG PAGE … OFF`) and of trying every
+/// document, over values that are no number, missing, NaN, padded, minus
+/// zero beside zero; and over documents deleted, rewritten, expired, or
+/// with a field that has a time to live.
+#[test]
+fn counts_by_a_number_from_postings_are_those_of_the_documents() {
+    let mut c = conn();
+    let mut rng = Rng(0x3c6e_f372_fe94_f82b);
+    let schema = |index, prefix| {
+        vec![
+            "FT.CREATE",
+            index,
+            "PREFIX",
+            "1",
+            prefix,
+            "SCHEMA",
+            "c",
+            "TAG",
+            "o",
+            "NUMERIC",
+            "m",
+            "NUMERIC",
+            "t",
+            "TEXT",
+        ]
+    };
+    assert!(c.cmd(&schema("gn", "gn:")).ok());
+    let values = [
+        "3", "3.0", " 3", "-0", "0", "x", "nan", "-1.5", "inf", "-inf", "12", "",
+    ];
+    let write = |c: &mut Conn, rng: &mut Rng, key: &str| {
+        c.cmd(&["DEL", key]);
+        let m = rng.below(20).to_string();
+        let mut args = vec!["HSET", key, "m", &m, "c", rng.pick(&["red", "blue"])];
+        args.extend(["t", rng.pick(&["hello", "world", "the"])]);
+        if rng.chance(90) {
+            args.extend(["o", rng.pick(&values)]);
+        }
+        c.cmd(&args);
+    };
+    for i in 0..600 {
+        write(&mut c, &mut rng, &format!("gn:{i}"));
+    }
+    // An index made over documents there already: all numbered alike, so
+    // its groups' order is that of the ids.
+    assert!(c.cmd(&schema("gw", "gn:")).ok());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while c.cmd(&["FT.INFO", "gw"]).get("num_docs").i() < 600 {
+        assert!(Instant::now() < deadline, "the index was not filled");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let count = ["REDUCE", "COUNT", "0", "AS", "n"];
+    for round in 0..12 {
+        for i in 0..12 {
+            let key = format!("gn:{}", rng.below(620));
+            match i % 4 {
+                0 => drop(c.cmd(&["DEL", &key])),
+                1 => drop(c.cmd(&["PEXPIRE", &key, "10"])),
+                _ => write(&mut c, &mut rng, &key),
+            }
+        }
+        // Every third round: a field with a time to live, past it or not.
+        // The documents are read then, so those two are gone by the next.
+        let mut with_ttl = Vec::new();
+        if round % 3 == 2 {
+            for (command, ttl) in [("HPEXPIRE", "5"), ("HEXPIRE", "600")] {
+                let key = format!("gn:{}", rng.below(600));
+                c.cmd(&[command, &key, ttl, "FIELDS", "1", "o"]);
+                with_ttl.push(key);
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+        for query in [
+            "*",
+            "@m:[3 9]",
+            "@c:{red}",
+            "-@o:[0 5]",
+            "hello",
+            "-th*",
+            "@m:[50 60]",
+        ] {
+            for (by, after) in [
+                (vec!["1", "@o"], vec!["LIMIT", "0", "100"]),
+                (vec!["1", "@m"], vec!["LIMIT", "3", "5"]),
+                (vec!["1", "@o"], vec!["SORTBY", "2", "@n", "DESC"]),
+                (vec!["2", "@o", "@m"], vec!["LIMIT", "0", "1000"]),
+                (vec!["1", "@c"], vec![]),
+            ] {
+                for index in ["gn", "gw"] {
+                    let mut cmd = vec!["FT.AGGREGATE", index, query, "GROUPBY"];
+                    cmd.extend(&by);
+                    cmd.extend(count);
+                    cmd.extend(&after);
+                    loop {
+                        // Asked again if an expiry deleted a key meanwhile.
+                        let size = c.cmd(&["DBSIZE"]);
+                        let counted = c.cmd(&cmd);
+                        page(&mut c, index, false);
+                        let read = c.cmd(&cmd);
+                        page(&mut c, index, true);
+                        postings(&mut c, index, false);
+                        let tried = c.cmd(&cmd);
+                        postings(&mut c, index, true);
+                        if c.cmd(&["DBSIZE"]) != size {
+                            continue;
+                        }
+                        assert_eq!(counted, read, "round {round}: {cmd:?}");
+                        // Trying every document meets those numbered alike
+                        // in no order, and a prefix on the stopwords too,
+                        // which the TEXT index leaves out.
+                        if index == "gn" && query != "-th*" {
+                            assert_eq!(counted, tried, "round {round}: {cmd:?}");
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        for key in with_ttl {
+            c.cmd(&["DEL", &key]);
+        }
+    }
+}
+
+/// Sets its flag when dropped, a panic's unwinding too: threads that run
+/// until it is set end with their scope either way.
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Documents moved from group to group while the groups are counted: each
+/// is in one group, so the counts always add up to all of them. Some have
+/// no number, or lose theirs, and are read after the others are counted.
+#[test]
+fn counts_by_a_number_add_up_while_documents_change_groups() {
+    const DOCS: usize = 5000;
+    let mut c = conn();
+    assert!(
+        c.cmd(&[
+            "FT.CREATE",
+            "gm",
+            "PREFIX",
+            "1",
+            "gm:",
+            "SCHEMA",
+            "o",
+            "NUMERIC"
+        ])
+        .ok()
+    );
+    for i in 0..DOCS {
+        // With a field that stays: a hash left with none is deleted.
+        let o = (i % 50).to_string();
+        let key = format!("gm:{i}");
+        let mut args = vec!["HSET", &key, "x", "1"];
+        if i % 10 != 0 {
+            args.extend(["o", &o]);
+        }
+        c.cmd(&args);
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    thread::scope(|s| {
+        for w in 0..2u64 {
+            let stop = &stop;
+            s.spawn(move || {
+                let mut c = conn();
+                let mut rng = Rng(0xa54f_f53a_5f1d_36f1 ^ w);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let key = format!("gm:{}", rng.below(DOCS));
+                    match rng.below(10) {
+                        0 => c.cmd(&["HDEL", &key, "o"]),
+                        1 => c.cmd(&["HSET", &key, "o", "none"]),
+                        _ => c.cmd(&["HSET", &key, "o", &rng.below(50).to_string()]),
+                    };
+                }
+            });
+        }
+        let _stop = StopOnDrop(&stop);
+        for _ in 0..200 {
+            let reply = c.cmd(&[
+                "FT.AGGREGATE",
+                "gm",
+                "*",
+                "GROUPBY",
+                "1",
+                "@o",
+                "REDUCE",
+                "COUNT",
+                "0",
+                "AS",
+                "n",
+                "LIMIT",
+                "0",
+                "100",
+            ]);
+            let total: i64 = reply.arr()[1..].iter().map(|g| g.get("n").i()).sum();
+            assert_eq!(total, DOCS as i64);
+        }
+    });
+}
+
 /// The postings' thread merges while queries read: thousands of documents
 /// written and deleted between queries, so that queries meet waiting ids,
 /// runs, and merges under way, of the key order and of a NUMERIC field. Each

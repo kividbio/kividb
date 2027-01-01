@@ -245,6 +245,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   enough, or once a millisecond. On 48 cores of a c7i.metal-24xl, 100-byte values at pipeline 16
   with ten reads for each write: 39.4M operations a second against 35.1M in 1.3.1, and 25.5M
   against 21.9M on 24 cores. 1.3.1 without a limit serves 39.3M and 25.5M there.
+- **`FT.AGGREGATE ... GROUPBY 1 @number REDUCE COUNT 0` counts from the
+  index (part of #1227).** Grouped by one NUMERIC field of an index on
+  hashes, with no reducer but `COUNT`, the documents a query matches are
+  counted from the numbers the index holds, where each one's hash was read.
+  Over #1227's 2,000,000 hashes it takes 13 ms, from 945, and 7 ms, from
+  363, over `@age:[20 40]` (Apple M3 Pro, `--threads 4`); the other clients
+  of its thread wait that much less. Only documents without a number in
+  the field are read. The reply is the same, and so are the other
+  reducers, whose documents are read as before, as they are while a hash
+  of the index has fields with a time to live.
 
 ## [1.3.3] - 2027-01-01
 
