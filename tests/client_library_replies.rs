@@ -110,13 +110,24 @@ fn client_reply_in_a_transaction() {
                 "+OK +OK +OK +QUEUED *-1 +PONG",
             ),
             ("CLIENT REPLY SKIP|CLIENT REPLY SKIP|PING|PING", "+PONG"),
+            // A command with more than one reply, and messages.
+            (
+                "HELLO 3|MULTI|SUBSCRIBE c d|CLIENT REPLY OFF|LPUSH l x|SUBSCRIBE e|CLIENT REPLY ON|EXEC|PING",
+                "+OK +QUEUED +QUEUED +QUEUED +QUEUED +QUEUED *5 >3 $9 subscribe $1 c :1 >3 $9 subscribe $1 d :2 >3 $9 subscribe $1 e :3 +OK +PONG",
+            ),
             (
                 "DEL l|RPUSH l a b|MULTI|LRANGE l 0 -1|CLIENT REPLY OFF|LRANGE l 0 -1|CLIENT REPLY ON|GET none|EXEC",
                 ":0 :2 +OK +QUEUED +QUEUED +QUEUED +QUEUED +QUEUED *5 *2 $1 a $1 b +OK $-1",
             ),
         ] {
             answers(*port, "DEL l w a");
-            let got = answers(*port, commands);
+            let mut got = answers(*port, commands);
+            if let Some(at) = got
+                .find("+OK +QUEUED")
+                .filter(|_| commands.starts_with("HELLO"))
+            {
+                got.drain(..at);
+            }
             assert_eq!(got, expected, "{commands}");
         }
     }

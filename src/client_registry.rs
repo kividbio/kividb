@@ -173,6 +173,46 @@ pub struct ReplyGate {
     before: ReplyMode,
 }
 
+/// Whether what the command writes is messages, as of `SUBSCRIBE` and the others.
+fn writes_messages(name: &[u8]) -> bool {
+    name.len() >= 9 && name[name.len() - 9..].eq_ignore_ascii_case(b"SUBSCRIBE")
+}
+
+/// The `CLIENT REPLY`s queued for an `EXEC`, for [`ReplyGate::exec`].
+#[derive(Default)]
+pub struct QueuedReplies {
+    /// Each with its place in the queue.
+    words: Vec<(usize, ReplyWord)>,
+    /// Where in the reply that of each command begins, and whether it is
+    /// messages. Kept only when there are `words`.
+    starts: Vec<(usize, bool)>,
+}
+
+impl QueuedReplies {
+    /// `cmd` is queued, as the one of this place.
+    pub fn queued(&mut self, place: usize, cmd: &[&[u8]]) {
+        if place == 0 {
+            *self = Self::default();
+        }
+        if let Some(word) = ReplyWord::of(cmd) {
+            self.words.push((place, word));
+        }
+    }
+
+    /// `EXEC` is about to run the next command, with `written` bytes of its
+    /// reply there.
+    #[inline]
+    pub fn runs(&mut self, name: &[u8], written: usize) {
+        if !self.words.is_empty() {
+            self.starts.push((written, writes_messages(name)));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+}
+
 /// What a `CLIENT REPLY` asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReplyWord {
@@ -247,8 +287,7 @@ impl ReplyGate {
             // What the subscription commands write is not a reply but a
             // message — the first of those the subscription brings — and
             // messages are sent whatever was said about replies.
-            self.keep =
-                cmd[0].len() >= 9 && cmd[0][cmd[0].len() - 9..].eq_ignore_ascii_case(b"SUBSCRIBE");
+            self.keep = writes_messages(cmd[0]);
         }
     }
 
@@ -260,36 +299,30 @@ impl ReplyGate {
         self.keep = false;
     }
 
-    /// The reply of an `EXEC` that ran the `CLIENT REPLY`s in `modes`, each with
-    /// its place in the queue: what of it is sent. As in Redis, they work from
-    /// where they run on, so that the array can have fewer replies than it says.
-    pub fn exec(&mut self, modes: &[(usize, ReplyWord)], reply: Vec<u8>) -> Vec<u8> {
-        // Nothing ran: an error, or a watched key had changed.
-        let Some(header) = reply
-            .strip_prefix(b"*")
-            .filter(|rest| rest.first() != Some(&b'-'))
-            .and_then(|_| memchr::memchr(b'\n', &reply))
-        else {
+    /// The reply of an `EXEC` that ran `replies`: what of it is sent. As in Redis,
+    /// a `CLIENT REPLY` works from where it runs on, so that the array can have
+    /// fewer replies than it says.
+    pub fn exec(&mut self, replies: &QueuedReplies, reply: Vec<u8>) -> Vec<u8> {
+        // None when nothing ran: an error, or a watched key had changed.
+        let Some((first, _)) = replies.starts.first() else {
             return reply;
         };
         let (mut off, mut skip_next) = (self.mode == ReplyMode::Off, false);
         let mut sent = self.mode == ReplyMode::On;
         let mut out = Vec::with_capacity(reply.len());
-        let (head, mut rest) = reply.split_at(header + 1);
         if sent {
-            out.extend_from_slice(head);
+            out.extend_from_slice(&reply[..*first]);
         }
-        let mut modes = modes.iter().peekable();
-        for at in 0.. {
-            let len = crate::resp::write::reply_len(rest);
-            if len == 0 {
-                break;
-            }
-            let (one, after) = rest.split_at(len);
-            rest = after;
+        let mut words = replies.words.iter().peekable();
+        for (at, &(start, keep)) in replies.starts.iter().enumerate() {
+            let end = replies
+                .starts
+                .get(at + 1)
+                .map_or(reply.len(), |next| next.0);
+            let one = &reply[start..end];
             // Refused when it ran: an error as any.
-            let word = modes.next_if(|(place, _)| *place == at);
-            match word.filter(|_| one[0] != b'-') {
+            let word = words.next_if(|(place, _)| *place == at);
+            match word.filter(|_| one.first() != Some(&b'-')) {
                 Some((_, ReplyWord::On)) => (off, sent) = (false, true),
                 Some((_, ReplyWord::Off)) => (off, sent) = (true, false),
                 Some((_, ReplyWord::Skip)) => {
@@ -298,7 +331,8 @@ impl ReplyGate {
                 }
                 None => {}
             }
-            if sent {
+            // Messages are sent whatever was said about replies: see `begin`.
+            if sent || keep || one.first() == Some(&b'>') {
                 out.extend_from_slice(one);
             }
         }

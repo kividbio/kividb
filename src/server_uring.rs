@@ -3949,6 +3949,7 @@ pub async fn handle_client(
                             // in context `multi`, as in Redis.
                             let _context = crate::acl::log_context("multi");
                             for queued_cmd in queued {
+                                tx.replies.runs(&queued_cmd[0], exec_out.len());
                                 let queued_name = queued_cmd
                                     .first()
                                     .map(|name| String::from_utf8_lossy(name).to_ascii_uppercase())
@@ -4679,9 +4680,9 @@ pub async fn handle_client(
                 );
             }
             if matches!(cmd_name.as_str(), "EXEC" | "DISCARD") {
-                let words = std::mem::take(&mut tx.reply_words);
-                if !words.is_empty() && cmd_name == "EXEC" {
-                    response = reply_gate.exec(&words, response);
+                let replies = std::mem::take(&mut tx.replies);
+                if !replies.is_empty() && cmd_name == "EXEC" {
+                    response = reply_gate.exec(&replies, response);
                 }
                 crate::cluster::routing::transaction_ended(
                     &cluster_state,

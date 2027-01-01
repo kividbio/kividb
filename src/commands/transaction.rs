@@ -333,7 +333,7 @@ pub struct TxState {
     /// The `CLIENT REPLY`s in `queue`, by their places. Kept until the
     /// connection loop has the reply of the `EXEC` (`ReplyGate::exec`), or until
     /// the next transaction queues a command.
-    pub reply_words: Vec<(usize, crate::client_registry::ReplyWord)>,
+    pub replies: crate::client_registry::QueuedReplies,
     /// Keys being watched — if any are modified, EXEC returns nil
     pub watched_keys: Vec<(usize, crate::store::Key)>, // (db_index, key)
     /// For each of `watched_keys`, in the same order, whether it had already
@@ -353,7 +353,7 @@ impl TxState {
             active: false,
             queue: Vec::new(),
             queued_bytes: 0,
-            reply_words: Vec::new(),
+            replies: Default::default(),
             watched_keys: Vec::new(),
             watched_expired: Vec::new(),
             dirty: false,
@@ -373,12 +373,7 @@ impl TxState {
     pub fn queue_command(&mut self, cmd: &[&[u8]]) {
         // `EXEC` takes the queue: the count starts again with it.
         let before = self.queued_bytes();
-        if self.queue.is_empty() {
-            self.reply_words.clear();
-        }
-        if let Some(word) = crate::client_registry::ReplyWord::of(cmd) {
-            self.reply_words.push((self.queue.len(), word));
-        }
+        self.replies.queued(self.queue.len(), cmd);
         self.queued_bytes = before + cmd.iter().map(|arg| arg.len()).sum::<usize>();
         self.queue
             .push(cmd.iter().map(|arg| arg.to_vec()).collect());
