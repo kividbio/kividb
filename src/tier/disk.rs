@@ -791,8 +791,10 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             return None;
         }
         let segment = u64::from(self.segment_len);
-        let files = self.room.taken() / segment + 1;
-        let reserve = segment + Manifest::len(files as usize) as u64;
+        // By their number, with the one this is for: those of a start before may be
+        // shorter.
+        let files = self.room.files().saturating_add(1);
+        let reserve = segment.saturating_add(Manifest::longest(files));
         let needed = segment + self.room.to_grow() + reserve;
         let free = (self.free_bytes)().unwrap_or_else(|e| {
             crate::log_throttled!(
@@ -4031,6 +4033,29 @@ mod tests {
         fake.records.room.set_loading(true);
         fake.records.free_bytes = Box::new(|| Err(io::Error::other("not known")));
         assert_eq!(kind(fake.append(6, 700)), StorageFull);
+    }
+
+    /// The manifest that room is kept for names every segment, also those that are
+    /// shorter than a new one.
+    #[test]
+    fn a_load_keeps_room_for_a_manifest_of_many_short_segments() {
+        const SHORT: u32 = 128;
+        let mut fake = Fake::new(at_most(1));
+        let room = fake.records.room.clone();
+        let found = [(); 1000].map(|()| {
+            let charge = Charge::always(&room, SHORT);
+            charge.set_len(SHORT);
+            charge
+        });
+        room.set_loading(true);
+        let free = std::sync::Arc::new(AtomicU64::new(0));
+        let left = free.clone();
+        fake.records.free_bytes = Box::new(move || Ok(left.load(Relaxed)));
+        let needed = 1024 + 1024 + Manifest::len(found.len() + 1) as u64;
+        free.store(needed - 1, Relaxed);
+        assert_eq!(kind(fake.append(1, 700)), StorageFull);
+        free.store(needed, Relaxed);
+        fake.append(1, 700).unwrap();
     }
 }
 

@@ -13,6 +13,8 @@ pub struct Room {
     taken: Mutex<u64>,
     /// How long those files are now.
     lengths: AtomicU64,
+    /// How many there are: each has one [`Charge`].
+    files: AtomicU64,
     /// A start, or the load of a full sync: `most` is no bound.
     loading: AtomicBool,
 }
@@ -23,6 +25,7 @@ impl Room {
             most,
             taken: Mutex::new(0),
             lengths: AtomicU64::new(0),
+            files: AtomicU64::new(0),
             loading: AtomicBool::new(false),
         }
     }
@@ -50,6 +53,13 @@ impl Room {
         self.most
     }
 
+    /// How many files have room: the segments, whatever their lengths, and the
+    /// manifests.
+    pub fn files(&self) -> u64 {
+        self.files.load(Relaxed)
+    }
+
+    #[cfg(test)]
     pub fn taken(&self) -> u64 {
         *self.taken.lock()
     }
@@ -73,11 +83,17 @@ impl Charge {
         let mut taken = room.taken.lock();
         let sum = taken.checked_add(bytes.into());
         *taken = sum.filter(|&sum| sum <= room.most)?;
-        Some(Charge {
+        drop(taken);
+        Some(Self::of(room, bytes))
+    }
+
+    fn of(room: &Arc<Room>, bytes: u32) -> Self {
+        room.files.fetch_add(1, Relaxed);
+        Charge {
             room: room.clone(),
             bytes,
             len: AtomicU32::new(0),
-        })
+        }
     }
 
     /// Takes as many as a file has that is there, or has to be: what a start
@@ -85,11 +101,7 @@ impl Charge {
     /// others.
     pub fn always(room: &Arc<Room>, bytes: u32) -> Self {
         *room.taken.lock() += u64::from(bytes);
-        Charge {
-            room: room.clone(),
-            bytes,
-            len: AtomicU32::new(0),
-        }
+        Self::of(room, bytes)
     }
 
     pub fn bytes(&self) -> u32 {
@@ -120,6 +132,7 @@ impl Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.set_len(0);
+        self.room.files.fetch_sub(1, Relaxed);
         *self.room.taken.lock() -= u64::from(self.bytes);
     }
 }
@@ -146,8 +159,11 @@ mod tests {
         assert!(take(61).is_none());
         let third = take(60).unwrap();
         assert_eq!((second.bytes(), third.bytes(), room.taken()), (40, 60, 100));
-        drop((second, third));
-        assert_eq!(room.taken(), 0);
+        assert_eq!(room.files(), 2);
+        let found = Charge::always(&room, 7);
+        assert_eq!((room.taken(), room.files()), (107, 3));
+        drop((second, third, found));
+        assert_eq!((room.taken(), room.files()), (0, 0));
         assert!(Charge::take(&Arc::new(Room::new(0)), 1).is_none());
     }
 
