@@ -1766,8 +1766,8 @@ fn every_way_of_running_a_script_sends_its_false_in_the_clients_protocol() {
 //
 // Under RESP3 the expected bytes are Redis 8.10's: each library, each function
 // and the stats are maps, a missing value is `_` and `flags` is a set of simple
-// strings. Under RESP2 they are as they were: flat arrays, `$-1` and each flag
-// a bulk string (Redis sends a flag as a simple string under both).
+// strings. Under RESP2 they are flat arrays and `$-1`, and each flag a simple
+// string too.
 
 #[cfg(feature = "lua")]
 #[test]
@@ -1791,7 +1791,7 @@ fn function_list_follows_the_clients_protocol() {
           $9\r\nfunctions\r\n*2\r\n\
           *6\r\n$4\r\nname\r\n$12\r\nfnlist_476_a\r\n$11\r\ndescription\r\n$-1\r\n$5\r\nflags\r\n*0\r\n\
           *6\r\n$4\r\nname\r\n$12\r\nfnlist_476_b\r\n$11\r\ndescription\r\n$7\r\nhas one\r\n\
-          $5\r\nflags\r\n*2\r\n$9\r\nno-writes\r\n$11\r\nallow-stale\r\n",
+          $5\r\nflags\r\n*2\r\n+no-writes\r\n+allow-stale\r\n",
         "RESP2 FUNCTION LIST"
     );
     assert_wire!(

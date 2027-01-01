@@ -3786,9 +3786,10 @@ pub(crate) const ACL_CATEGORIES: &[&str] = &[
 /// not at fixed positions carries the `movablekeys` flag, which tells the
 /// client to ask `COMMAND GETKEYS`.
 ///
-/// The arity is a lower bound (negative, as Redis writes "at least"): KiviDB
-/// has no arity table, and each handler checks its own arguments.
-fn command_table() -> std::collections::BTreeMap<&'static str, Vec<u8>> {
+/// The arity of a command that is not Redis's is a lower bound (negative, as
+/// Redis writes "at least"): each handler checks its own arguments. The key
+/// specs are `key_specs`'s, or the fixed places of the keys.
+fn command_table(resp: u8) -> std::collections::BTreeMap<&'static str, Vec<u8>> {
     use crate::keyspec::Layout;
 
     let mut categories: ahash::AHashMap<&'static str, Vec<&'static str>> = ahash::AHashMap::new();
@@ -3811,7 +3812,7 @@ fn command_table() -> std::collections::BTreeMap<&'static str, Vec<u8>> {
     // does: `@slow`.
     categories.entry("BLESS").or_default().push("slow");
     let status = |words: Vec<String>| -> Vec<u8> {
-        resp_array(words.iter().map(|word| resp_simple(word)).collect())
+        resp_set_for(resp, words.iter().map(|word| resp_simple(word)).collect())
     };
 
     ALL_COMMANDS
@@ -3821,9 +3822,13 @@ fn command_table() -> std::collections::BTreeMap<&'static str, Vec<u8>> {
             let (first, last, step, arity) = match layout {
                 Layout::NoKeys => (0, 0, 0, -1),
                 Layout::Fixed { first, last, step } => (first, last, step, -(first + 1)),
-                // Redis reports the first key where there is one; a client
-                // that honours `movablekeys` does not use these.
-                Layout::Movable => (0, 0, 0, -2),
+                // The first key where there is one; a client that honours
+                // `movablekeys` does not use these.
+                Layout::Movable => {
+                    let (first, last, step) =
+                        crate::commands::key_specs::fixed_keys(name).unwrap_or((0, 0, 0));
+                    (first, last, step, -2)
+                }
             };
             // One of Redis's commands has Redis's arity. The guess above is
             // for the rest.
@@ -3851,8 +3856,21 @@ fn command_table() -> std::collections::BTreeMap<&'static str, Vec<u8>> {
             } else if layout != Layout::NoKeys {
                 flags.push("readonly".into());
             }
+            // What `maxmemory` refuses when nothing can be evicted.
+            let bytes: [&[u8]; 1] = [name.as_bytes()];
+            if is_acl_write(name)
+                && crate::replication::command_mutates_for_replication(name, &bytes)
+                && !crate::eviction::allowed_when_out_of_memory(name)
+            {
+                flags.push("denyoom".into());
+            }
+            // Redis has these in modules, and does not call `CMS.*` fast.
+            let module = of_a_module(name);
+            if module {
+                flags.push("module".into());
+            }
             for flag in ["admin", "pubsub", "blocking", "fast"] {
-                if in_category(flag) {
+                if in_category(flag) && !(flag == "fast" && name.starts_with("CMS.")) {
                     flags.push(flag.into());
                 }
             }
@@ -3871,13 +3889,30 @@ fn command_table() -> std::collections::BTreeMap<&'static str, Vec<u8>> {
                 resp_integer(last),
                 resp_integer(step),
                 status(acl),
-                resp_array(vec![]),
-                resp_array(vec![]),
+                status(Vec::new()),
+                crate::commands::key_specs::reply(
+                    resp,
+                    name,
+                    (first, last, step),
+                    is_acl_write(name),
+                ),
                 resp_array(vec![]),
             ]);
             (*name, entry)
         })
         .collect()
+}
+
+/// Whether Redis has `name` in one of its modules.
+fn of_a_module(name: &str) -> bool {
+    let family = name.split('.').next().unwrap_or_default();
+    (family != name
+        && matches!(
+            family,
+            "JSON" | "TS" | "FT" | "BF" | "CF" | "CMS" | "TOPK" | "TDIGEST"
+        ))
+        // Vector sets.
+        || name.starts_with('V')
 }
 
 /// The arity `COMMAND INFO` reports for a command of a module KiviDB has
@@ -5113,7 +5148,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     )
                 ));
                 out.push_str(&format!("process_id:{}\r\n", std::process::id()));
+                out.push_str("process_supervised:no\r\n");
                 out.push_str(&format!("run_id:{}\r\n", crate::stats::RUN_ID.as_str()));
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                out.push_str(&format!("server_time_usec:{}\r\n", now.as_micros()));
+                // Redis's clock of 24 bits, a second a tick.
+                out.push_str(&format!("lru_clock:{}\r\n", now.as_secs() & 0xff_ffff));
                 let uptime = ctx.started_at.elapsed().as_secs();
                 out.push_str(&format!("uptime_in_seconds:{uptime}\r\n"));
                 out.push_str(&format!("uptime_in_days:{}\r\n", uptime / 86400));
@@ -5383,6 +5425,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
                 // KiviDB does not fork: a save and a rewrite run in this
                 // process, so no fork has taken any time.
+                let (channels, patterns, shard_channels) = ctx.pubsub.totals();
+                out.push_str(&format!(
+                    "pubsub_channels:{channels}\r\npubsub_patterns:{patterns}\r\n\
+                     pubsubshard_channels:{shard_channels}\r\n",
+                ));
+                // Nothing is forked.
+                out.push_str("total_forks:0\r\n");
                 out.push_str("latest_fork_usec:0\r\n");
                 out.push_str(&format!(
                     "total_error_replies:{}\r\n",
@@ -5727,6 +5776,16 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         100.0
                     }
                 ));
+                #[cfg(target_os = "linux")]
+                {
+                    static MACHINE: std::sync::LazyLock<u64> =
+                        std::sync::LazyLock::new(crate::snapshot::machine_memory);
+                    out.push_str(&format!(
+                        "total_system_memory:{}\r\ntotal_system_memory_human:{}\r\n",
+                        *MACHINE,
+                        crate::commands::memory::human_bytes_pub(*MACHINE as usize)
+                    ));
+                }
                 out.push_str(&format!("used_memory_overhead:{overhead}\r\n"));
                 out.push_str(&format!("used_memory_startup:{startup_memory}\r\n"));
                 out.push_str(&format!("used_memory_dataset:{dataset}\r\n"));
@@ -5768,6 +5827,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
                 #[cfg(not(feature = "lua"))]
                 out.push_str("number_of_cached_scripts:0\r\n");
+                #[cfg(feature = "lua")]
+                let (libraries, functions) = crate::commands::lua::function_counts();
+                #[cfg(not(feature = "lua"))]
+                let (libraries, functions) = (0, 0);
+                out.push_str(&format!(
+                    "number_of_functions:{functions}\r\nnumber_of_libraries:{libraries}\r\n"
+                ));
                 out.push_str(&format!("allocator_allocated:{used}\r\n"));
                 out.push_str(&format!("allocator_active:{rss}\r\n"));
                 out.push_str(&format!("allocator_resident:{rss}\r\n"));
@@ -5782,6 +5848,12 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 ));
                 out.push_str(&format!("mem_fragmentation_ratio:{frag_ratio:.4}\r\n"));
                 out.push_str(&format!("mem_fragmentation_bytes:{frag_bytes}\r\n"));
+                // By the three above: the pages are the process's.
+                out.push_str(&format!(
+                    "allocator_frag_ratio:{frag_ratio:.2}\r\nallocator_frag_bytes:{frag_bytes}\r\n\
+                     allocator_rss_ratio:1.00\r\nallocator_rss_bytes:0\r\n\
+                     rss_overhead_ratio:1.00\r\nrss_overhead_bytes:0\r\n"
+                ));
                 // What a snapshot being written keeps alive (#284): in
                 // Redis, the forked child's, outside `used_memory` altogether.
                 out.push_str(&format!("mem_not_counted_for_evict:{not_counted}\r\n"));
@@ -5907,6 +5979,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     }
                 ));
                 out.push_str("rdb_last_cow_size:0\r\n");
+                out.push_str("current_cow_size:0\r\ncurrent_cow_peak:0\r\n");
                 // The last snapshot written to disk (#879): the bytes of its
                 // image, and the bytes on disk, fewer with `rdbcompression
                 // yes`. 0 before the first.
@@ -6342,11 +6415,11 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     "INFO" => {
                         // COMMAND INFO [name ...]: nil for a name that is
                         // not a command.
-                        let table = command_table();
+                        let resp = crate::commands::handler::effective_resp_for_reply(ctx);
+                        let table = command_table(resp);
                         if cmd.len() == 2 {
                             return Some(resp_array(table.into_values().collect()));
                         }
-                        let resp = crate::commands::handler::effective_resp_for_reply(ctx);
                         let entries = cmd[2..]
                             .iter()
                             .map(|name| {
@@ -6480,7 +6553,8 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     }
                 }
             }
-            Some(resp_array(command_table().into_values().collect()))
+            let resp = crate::commands::handler::effective_resp_for_reply(ctx);
+            Some(resp_array(command_table(resp).into_values().collect()))
         }
 
         "REPLICAOF" | "SLAVEOF" => {

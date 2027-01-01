@@ -143,6 +143,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Events of sets name the members they are about.** With the flags `S`, `T`,
   `I` and `V` of `notify-keyspace-events`, `SADDEX`, `SEXPIRE` and its
   siblings, `SPERSIST` and the expiry of members publish on the channels hash fields have, as Redis 8.12 does.
+- **`CELL_SIZE` and negative increments for Count-min sketches**, as in Redis
+  8.12: `CMS.INITBYDIM` and `CMS.INITBYPROB` take `CELL_SIZE 1|2|4|8`, the bytes
+  of a counter, `CMS.INFO` says it, and `CMS.INCRBY` takes an item away with a
+  number below 0. Sketches with any size of counter are read from Redis 8.12's
+  files, full syncs and `DUMP` payloads. 1.3.x reads neither a sketch whose
+  counters are not of 4 bytes, in a snapshot or a stream, nor a negative
+  increment in a stream or a log: use them once every node runs this release.
+- **`TS.INFO` says what Redis's says**: `chunkCount`, `chunkType`, and with `DEBUG`
+  `keySelfName` and `Chunks`. Numbers are integers, and RESP3 gets maps. The
+  `ENCODING` a series is made with is kept in snapshots, in a bit of the chunk
+  size: 1.3.x reads the series whole, and its `TS.INFO` says a `chunkSize` one
+  higher.
+- **`COMMAND INFO` says where a command's keys are**: the key specs, in Redis's
+  form, and the flags `denyoom` and `module`; in RESP3, sets and maps.
+- **`MEMORY STATS` has Redis's fields**, `keys.count` and `peak.allocated` among
+  them, with numbers as integers and a map in RESP3; KiviDB's own follow them.
+  `INFO` has `pubsub_channels`, `pubsub_patterns`, `pubsubshard_channels`,
+  `number_of_functions`, `number_of_libraries`, `total_system_memory`,
+  `server_time_usec`, `lru_clock`, `allocator_frag_ratio` and others.
 
 ### Fixed
 
@@ -234,6 +253,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A command that changes nothing leaves a `WATCH` on its key alone**, for
   `SADDEX`, `SEXPIRE`, `SPERSIST`, `HEXPIRE`, `HPERSIST` and their siblings,
   `HSETEX` and an empty `SORT ... STORE`.
+- **`CMS.INCRBY` of an item that does not fit changes nothing**, and the
+  highest count is 2^32 − 1 itself, as in Redis 8.12. Only the items that were
+  added go to replicas and the AOF.
+- **`TS.MGET` lists the series by key, and a selected label a series does not
+  have as null**; in RESP3 it answers a map. `SELECTED_LABELS` with no label,
+  both label options, and a filter that cannot be read are errors.
+- **An aggregation without `EMPTY` leaves out a bucket with nothing to count**:
+  one that has only NaN samples, or none for `countNaN`. With `EMPTY`, `last`
+  over such a bucket is the value before it.
+- **Scripts: `tonumber` of a string at the end of the 64-bit range is the double
+  Redis has**, so `9223372036854775807` compares as the score a sorted set
+  keeps for it.
+- **`VADD`, `VREM`, `VSETATTR` and `VISMEMBER` answer a boolean in RESP3**, as in
+  Redis, and `VINFO` of a missing key a null array in RESP2.
+- **`FUNCTION LIST` gives the flags as simple strings in RESP2 too.**
+- **A message a script publishes on a master reaches the subscribers of its
+  replicas**, as one from a client or a transaction does, and as in Redis. The
+  stream carries the `PUBLISH`, which every version applies.
 
 ### Changed
 
@@ -264,6 +301,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `notify-keyspace-events`**, as in Redis: `hT` or `AT`, where `T` alone
   publishes nothing. `K` and `E` need not be there. Add `h` to a setting that has
   only `S`, `T`, `I` or `V` before upgrading.
+- **Errors of `TS.*` start with `ERR TSDB:`**, as in Redis 8.12, `TS.GET` of a
+  missing key is one, and `TS.QUERYINDEX` answers a set in RESP3.
 
 ## [1.3.3] - 2027-01-01
 

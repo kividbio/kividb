@@ -22,7 +22,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     let sub = String::from_utf8_lossy(cmd[1]).to_ascii_uppercase();
     match sub.as_str() {
         "USAGE" => memory_usage(ctx),
-        "STATS" => Some(memory_stats()),
+        "STATS" => Some(memory_stats(ctx)),
         "DOCTOR" => Some(memory_doctor()),
         "PURGE" => Some(memory_purge()),
         "MALLOC-STATS" => Some(memory_malloc_stats()),
@@ -313,7 +313,13 @@ fn memory_usage(ctx: &mut Ctx) -> Option<Vec<u8>> {
     Some(resp_integer(bytes as i64))
 }
 
-fn memory_stats() -> Vec<u8> {
+/// Redis's fields, in its order and as its types, then those KiviDB has given
+/// since before it had them, named as `INFO memory` names them. What KiviDB
+/// does not have (jemalloc's arenas, hash templates, a fork's copies) is 0;
+/// the allocator's pages are the process's, as in `INFO memory`.
+fn memory_stats(ctx: &Ctx) -> Vec<u8> {
+    use crate::commands::handler::effective_resp_for_reply;
+    let resp = effective_resp_for_reply(ctx);
     let (rss, _, vsize) = read_proc_status();
     // Allocated, as in `INFO memory`: see `memory_use`.
     let (used, peak) = used_and_peak();
@@ -324,8 +330,83 @@ fn memory_stats() -> Vec<u8> {
 
     let (frag_ratio, frag_bytes) = fragmentation(rss, used);
 
-    // Flat key-value array matching Redis field names
     let mut pairs: Vec<Vec<u8>> = Vec::new();
+    let startup = startup_used().min(used);
+    let dataset = used - startup;
+    let keys: usize = ctx
+        .store
+        .iter()
+        .flat_map(|db| db.iter())
+        .map(|shard| crate::read_lock!(shard).len())
+        .sum();
+    let (clients, replicas) = ctx.client_registry.buffer_totals();
+    #[cfg(feature = "lua")]
+    let (scripts, vms) = {
+        use crate::commands::lua;
+        let vms = lua::eval_vm_bytes() + lua::functions_vm_bytes();
+        (lua::cached_scripts_bytes() as i64, vms as i64)
+    };
+    #[cfg(not(feature = "lua"))]
+    let (scripts, vms) = (0, 0);
+    let backlog = crate::memory_use::backlog_allocated();
+    let aof = crate::memory_use::queued(crate::memory_use::Queue::Aof);
+    let share = |part: usize, whole: usize| match whole {
+        0 => 0.0,
+        _ => part as f64 / whole as f64 * 100.0,
+    };
+    enum Field {
+        Count(i64),
+        Real(f64),
+    }
+    use Field::{Count, Real};
+    for (name, value) in [
+        ("peak.allocated", Count(peak as i64)),
+        ("total.allocated", Count(used as i64)),
+        ("startup.allocated", Count(startup as i64)),
+        ("replication.backlog", Count(backlog as i64)),
+        ("replica.fullsync.buffer", Count(0)),
+        ("clients.slaves", Count(replicas as i64)),
+        ("clients.normal", Count(clients as i64)),
+        ("clients.normal.shared", Count(0)),
+        ("clients.normal.unshared", Count(clients as i64)),
+        ("cluster.links", Count(0)),
+        ("aof.buffer", Count(aof as i64)),
+        ("lua.caches", Count(scripts)),
+        ("functions.caches", Count(0)),
+        ("script.VMs", Count(vms)),
+        ("hash.templates", Count(0)),
+        ("overhead.db.hashtable.lut", Count(0)),
+        ("overhead.db.hashtable.rehashing", Count(0)),
+        ("overhead.total", Count(startup as i64)),
+        ("db.dict.rehashing.count", Count(0)),
+        ("keys.count", Count(keys as i64)),
+        (
+            "keys.bytes-per-key",
+            Count(dataset.checked_div(keys).unwrap_or(0) as i64),
+        ),
+        ("dataset.bytes", Count(dataset as i64)),
+        ("dataset.percentage", Real(share(dataset, used))),
+        ("peak.percentage", Real(share(used, peak))),
+        ("allocator.allocated", Count(used as i64)),
+        ("allocator.active", Count(rss as i64)),
+        ("allocator.resident", Count(rss as i64)),
+        ("allocator.muzzy", Count(0)),
+        ("allocator-fragmentation.ratio", Real(frag_ratio)),
+        ("allocator-fragmentation.bytes", Count(frag_bytes)),
+        ("allocator-rss.ratio", Real(1.0)),
+        ("allocator-rss.bytes", Count(0)),
+        ("rss-overhead.ratio", Real(1.0)),
+        ("rss-overhead.bytes", Count(0)),
+        ("fragmentation", Real(frag_ratio)),
+        ("fragmentation.bytes", Count(frag_bytes)),
+    ] {
+        pairs.push(resp_bulk_str(name));
+        pairs.push(match value {
+            Count(n) => resp_integer(n),
+            Real(n) if resp >= 3 => resp_double_resp3(n),
+            Real(n) => resp_bulk_str(&n.to_string()),
+        });
+    }
     macro_rules! kv {
         ($k:expr, $v:expr) => {
             pairs.push(resp_bulk_str($k));
@@ -373,7 +454,7 @@ fn memory_stats() -> Vec<u8> {
         crate::lazyfree::freed_objects().to_string()
     );
 
-    resp_array(pairs)
+    resp_map_for(resp, pairs)
 }
 
 /// High-water mark of observed RSS.

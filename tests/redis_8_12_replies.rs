@@ -6,7 +6,7 @@
 // keyspace on a connection of its own. `> ` is a command (words parted by
 // spaces, or in double quotes; `\xNN` is a byte), `< ` its reply, as it is on
 // the wire with each CRLF a space, and `~ ` an event it announced, as
-// `channel payload`. `#` is a comment.
+// `channel payload`. `@ RESP3` changes the protocol. `:?` is any number, and `#` a comment.
 
 mod common;
 
@@ -157,6 +157,15 @@ fn words(line: &str) -> Vec<Vec<u8>> {
     words
 }
 
+/// Whether the answer is the one recorded, where `?` is any number.
+fn agrees(got: &str, recorded: &str) -> bool {
+    let (got, recorded) = (got.split(' '), recorded.split(' '));
+    got.clone().count() == recorded.clone().count()
+        && got.zip(recorded).all(|(got, recorded)| {
+            got == recorded || recorded == ":?" && got[1..].parse::<u64>().is_ok()
+        })
+}
+
 /// Every section of the file is answered as in it. All that differ are said
 /// at once.
 fn replay(file: &str) {
@@ -188,6 +197,11 @@ fn replay(file: &str) {
                         conn.send(&words(rest));
                         continue;
                     }
+                    "@ " => {
+                        conn.send(&words("HELLO 3"));
+                        conn.read(&mut Vec::new());
+                        continue;
+                    }
                     "< " => {
                         let mut raw = Vec::new();
                         conn.read(&mut raw);
@@ -200,7 +214,7 @@ fn replay(file: &str) {
                     }
                     _ => continue,
                 };
-                if got != rest {
+                if !agrees(&got, rest) {
                     different.push_str(&format!(
                         "{model}: {command} ({event})\n    redis  {rest}\n    kividb {got}\n"
                     ));
@@ -218,9 +232,169 @@ fn set_events() {
     replay("set_events.replies");
 }
 
+/// `TS.INFO`, `TS.MGET`, and the buckets of an aggregation.
+#[test]
+fn time_series() {
+    replay("time_series.replies");
+}
+
+/// `CMS.*`: `CELL_SIZE`, and increments below 0.
+#[test]
+fn count_min_sketches() {
+    replay("cms.replies");
+}
+
+/// `V*` in RESP3, and their events there.
+#[test]
+fn vector_sets() {
+    replay("vector_sets.replies");
+}
+
+/// One answer as `shown`, in RESP2 or RESP3.
+fn answer(port: u16, resp3: bool, command: &str) -> String {
+    let mut conn = Conn::new(port);
+    if resp3 {
+        conn.send(&words("HELLO 3"));
+        conn.read(&mut Vec::new());
+    }
+    conn.send(&words(command));
+    let mut raw = Vec::new();
+    conn.read(&mut raw);
+    shown(&raw)
+}
+
+/// `COMMAND INFO`: the flags, and where the keys are. Only the categories
+/// are in another order than Redis's.
+#[test]
+fn command_info() {
+    let range2 = "*6 $5 flags {} $12 begin_search *4 $4 type $5 index $4 spec *2 $5 index :1 \
+                  $9 find_keys *4 $4 type $5 range $4 spec *6 $7 lastkey :0 $7 keystep :1 $5 limit :0";
+    let range3 = "%3 $5 flags {} $12 begin_search %2 $4 type $5 index $4 spec %1 $5 index :1 \
+                  $9 find_keys %2 $4 type $5 range $4 spec %3 $7 lastkey :0 $7 keystep :1 $5 limit :0";
+    for Server(_, port) in &servers() {
+        for (name, start, flags) in [
+            (
+                "SADDEX",
+                "$6 saddex :-5 *3 +write +denyoom +fast :1 :1 :1",
+                "2 +RW +update",
+            ),
+            (
+                "CMS.INITBYDIM",
+                "$13 cms.initbydim :-4 *3 +write +denyoom +module :1 :1 :1",
+                "1 +RW",
+            ),
+            (
+                "CMS.INCRBY",
+                "$10 cms.incrby :-4 *3 +write +denyoom +module :1 :1 :1",
+                "1 +RW",
+            ),
+            (
+                "CMS.INFO",
+                "$8 cms.info :2 *2 +readonly +module :1 :1 :1",
+                "1 +RO",
+            ),
+            (
+                "CMS.MERGE",
+                "$9 cms.merge :-4 *4 +write +denyoom +module +movablekeys :1 :1 :1",
+                "1 +RW",
+            ),
+        ] {
+            let command = format!("COMMAND INFO {name}");
+            let got = answer(*port, false, &command);
+            assert!(got.starts_with(&format!("*1 *10 {start}")), "{got}");
+            let keys = range2.replace("{}", &format!("*{flags}"));
+            assert!(got.contains(&keys), "{got}");
+            let got = answer(*port, true, &command);
+            let start = start.replace('*', "~");
+            assert!(got.starts_with(&format!("*1 *10 {start}")), "{got}");
+            let keys = range3.replace("{}", &format!("~{flags}"));
+            assert!(got.contains(&keys), "{got}");
+        }
+        let got = answer(*port, false, "COMMAND INFO CMS.MERGE");
+        let sources = "$4 type $6 keynum $4 spec *6 $9 keynumidx :0 $8 firstkey :1 $7 keystep :1";
+        assert!(got.contains(sources), "{got}");
+    }
+}
+
+/// Redis's names in `MEMORY STATS`, with numbers as integers, and in `INFO`.
+#[test]
+fn memory_stats_and_info_have_redis_s_fields() {
+    for Server(_, port) in &servers() {
+        answer(*port, false, "MSET a 1 b 2 c 3");
+        for (resp3, real) in [(false, "$"), (true, ",")] {
+            let got = answer(*port, resp3, "MEMORY STATS");
+            assert!(got.starts_with(if resp3 { "%" } else { "*" }), "{got}");
+            assert!(got.contains(" $14 peak.allocated :"), "{got}");
+            assert!(got.contains(" $10 keys.count :3 "), "{got}");
+            assert!(got.contains(&format!(" $13 fragmentation {real}")), "{got}");
+        }
+        let got = answer(*port, false, "INFO");
+        for field in [
+            "pubsub_channels:0",
+            "pubsub_patterns:0",
+            "pubsubshard_channels:0",
+            "number_of_functions:0",
+            "number_of_libraries:0",
+            "total_forks:0",
+            "process_supervised:no",
+            "allocator_frag_ratio:",
+        ] {
+            assert!(got.contains(&format!(" {field}")), "{field}: {got}");
+        }
+    }
+}
+
 /// Loops in a script, from strings.
 #[cfg(feature = "lua")]
 #[test]
 fn scripts() {
     replay("scripts.replies");
+}
+
+/// What a script publishes on a master reaches a subscriber of its replica,
+/// in order with what clients publish and with the script's writes.
+#[cfg(feature = "lua")]
+#[test]
+fn a_script_publishes_to_the_replica_s_subscribers() {
+    for (master, replica) in servers().iter().zip(&servers()) {
+        let (master, replica) = (master.1, replica.1);
+        answer(replica, false, &format!("REPLICAOF 127.0.0.1 {master}"));
+        let up = |_: &u32| {
+            std::thread::sleep(Duration::from_millis(50));
+            answer(replica, false, "INFO replication").contains("master_link_status:up")
+        };
+        assert!((0..200).any(|n| up(&n)), "the replica did not sync");
+        let mut subscriber = Conn::new(replica);
+        subscriber.send(&words("SUBSCRIBE ch"));
+        subscriber.read(&mut Vec::new());
+        let mut shard = Conn::new(replica);
+        shard.send(&words("SSUBSCRIBE ch"));
+        shard.read(&mut Vec::new());
+        for command in [
+            "EVAL \"return redis.call('PUBLISH', 'ch', 'alone')\" 0",
+            "EVAL \"redis.call('SET', KEYS[1], 1) return redis.call('PUBLISH', 'ch', 'after a write')\" 1 k",
+            "EVAL \"redis.call('SET', KEYS[1], 1) redis.call('PUBLISH', 'ch', 'between') redis.call('INCR', KEYS[1]) return 0\" 1 k",
+            "PUBLISH ch plain",
+            "EVAL \"return redis.call('SPUBLISH', 'ch', 'shard')\" 0",
+        ] {
+            assert_eq!(answer(master, false, command), ":0", "{command}");
+        }
+        for text in ["alone", "after a write", "between", "plain"] {
+            let mut raw = Vec::new();
+            subscriber.read(&mut raw);
+            let want = format!("*3 $7 message $2 ch ${} {text}", text.len());
+            assert_eq!(shown(&raw), want);
+        }
+        let mut raw = Vec::new();
+        shard.read(&mut raw);
+        assert_eq!(shown(&raw), "*3 $8 smessage $2 ch $5 shard");
+        assert_eq!(answer(replica, false, "GET k"), "$1 2");
+    }
+}
+
+/// The flags of a function.
+#[cfg(feature = "lua")]
+#[test]
+fn function_list() {
+    replay("functions.replies");
 }

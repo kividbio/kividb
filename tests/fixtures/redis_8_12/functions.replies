@@ -1,0 +1,11 @@
+> FUNCTION FLUSH
+< +OK
+> FUNCTION LOAD "#!lua name=lib\x0aredis.register_function{function_name='a', callback=function() return 1 end, flags={'no-writes', 'allow-stale'}, description='d'}"
+< $3 lib
+> FUNCTION LIST
+< *1 *6 $12 library_name $3 lib $6 engine $3 LUA $9 functions *1 *6 $4 name $1 a $11 description $1 d $5 flags *2 +no-writes +allow-stale
+@ RESP3
+> FUNCTION LIST
+< *1 %3 $12 library_name $3 lib $6 engine $3 LUA $9 functions *1 %3 $4 name $1 a $11 description $1 d $5 flags ~2 +no-writes +allow-stale
+> FUNCTION FLUSH
+< +OK

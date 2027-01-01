@@ -186,7 +186,9 @@ pub fn command_events(name: &str, cmd: &[&[u8]], reply: &[u8]) -> Vec<CommandEve
             .flat_map(|key| one(KS_MODULE, "ts.add", key))
             .collect(),
         "TS.CREATERULE" | "TS.DELETERULE" => Vec::new(),
-        "JSON.DEL" | "JSON.FORGET" | "JSON.CLEAR" | "VREM" | "VSETATTR" if int() == Some(0) => {
+        "JSON.DEL" | "JSON.FORGET" | "JSON.CLEAR" | "VREM" | "VSETATTR"
+            if int() == Some(0) || reply == b"#f\r\n" =>
+        {
             Vec::new()
         }
         // A JSON write that changed nothing announces nothing, as in

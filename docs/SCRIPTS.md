@@ -116,6 +116,11 @@ where numbers leave a script behave as Redis's do:
   are plain numbers; the error for a value that is no number is that of an
   addition.
 
+- **`tonumber` of a string at the very end of the 64-bit range is a double**, as
+  in Redis: `tonumber('9223372036854775807')` is 2^63, the score a sorted set
+  keeps for it, so comparing it with one it read works. Every other integer
+  is exact.
+
 - **The Lua 5.1 library functions are there (since 1.3.0):** `table.getn`,
   `table.setn` (which raises `'setn' is obsolete`, as it does in Redis),
   `table.maxn`, `table.foreach`, `table.foreachi`, `math.mod` (C's `fmod`),

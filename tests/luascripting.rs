@@ -1309,6 +1309,7 @@ fn test_function_flags() {
     fn strings(value: &RespValue, into: &mut Vec<String>) {
         match value {
             RespValue::Bulk(bytes) => into.push(String::from_utf8_lossy(bytes).into_owned()),
+            RespValue::SimpleStr(text) => into.push(text.clone()),
             RespValue::Array(items) => items.iter().for_each(|item| strings(item, into)),
             _ => {}
         }
