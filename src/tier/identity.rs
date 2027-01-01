@@ -20,7 +20,7 @@ use rustix::fs::{
 use rustix::io::{Errno, retry_on_intr};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
@@ -192,6 +192,53 @@ impl TierDir {
             });
         }
         Ok((header, file))
+    }
+
+    /// Makes a new segment in the file of one that is gone, `old`, under a number that
+    /// no other has had. Nobody else has the file, and no other link to it is left.
+    ///
+    /// The steps are those of [`TierDir::create_segment`], and it is there as surely
+    /// once this returns. Its old name goes first: a file with a segment's name has
+    /// that one's header. What is after the header stays. Records of the segment
+    /// before are no record of this one: their checksums have its number in them.
+    ///
+    /// After an error the file is gone, or counts for both numbers.
+    pub fn reuse_segment(
+        &self,
+        old: u64,
+        file: &File,
+        region: u32,
+        align: u32,
+    ) -> Result<SegmentHeader, NotMade> {
+        assert_unlocked();
+        let mut numbers = self.numbers.lock();
+        let mut header = SegmentHeader {
+            region,
+            align,
+            number: old,
+            tier_id: self.tier_id,
+        };
+        let made = catch_unwind(AssertUnwindSafe(|| {
+            header.number = self.next_number(&mut numbers)?;
+            let mut bytes = header.encode()?.to_vec();
+            bytes.resize(region as usize, 0);
+            let ((before, _), (name, temp)) = (segment_names(old), segment_names(header.number));
+            let dir = &self.dir.0;
+            step("reuse take", || Ok(renameat(dir, &before, dir, &temp)?))?;
+            step("reuse write", || file.write_all_at(&bytes, 0))?;
+            step("reuse sync", || file.sync_data())?;
+            step("reuse rename", || Ok(renameat(dir, &temp, dir, &name)?))?;
+            step("reuse sync dir", || dir.sync_all())
+        }))
+        .unwrap_or_else(|_| Err(io::Error::other("a panic while a segment was made")));
+        let Err(cause) = made else {
+            return Ok(header);
+        };
+        let gone = [old, header.number].map(|number| self.unlink_segment(number).is_ok());
+        Err(NotMade {
+            cause,
+            leftover: (gone != [true; 2]).then_some(header),
+        })
     }
 
     /// Takes a segment's name away, or the one it had while it was made. Its
@@ -1540,6 +1587,83 @@ pub(super) mod tests {
             failing(step, || tier.create_segment(64, 64));
             assert_eq!(names(&dir).last().unwrap(), "seg-5.dat", "{step}");
             take(&tier, 1);
+        }
+    }
+
+    const REUSE_STEPS: [&str; 5] = [
+        "reuse take",
+        "reuse write",
+        "reuse sync",
+        "reuse rename",
+        "reuse sync dir",
+    ];
+
+    #[test]
+    fn a_file_used_again_has_a_new_header_and_a_new_number() {
+        let (dir, tier) = tier();
+        let (old, file) = tier.create_segment(128, 64).unwrap();
+        file.write_all_at(&[7; 300], 64).unwrap();
+        let header = tier.reuse_segment(old.number, &file, 128, 64).unwrap();
+        assert_eq!(header.number, old.number + 1);
+        assert_eq!(names(&dir), ["identity", "seg-1.dat"]);
+        let bytes = fs::read(dir.path().join("seg-1.dat")).unwrap();
+        assert_eq!(SegmentHeader::decode(&bytes).unwrap(), header);
+        assert_eq!(bytes[64..128], [0; 64]);
+        assert_eq!(bytes[128..], [7; 236], "it is as long as it was");
+        drop(tier);
+        assert_eq!(take(&recovered(&dir), 1), [1024]);
+    }
+
+    fn recovered(dir: &tempfile::TempDir) -> TierDir {
+        TierDir::recover(dir.path()).unwrap().0
+    }
+
+    /// Whichever step fails, its file goes, under the name it has then. If it cannot,
+    /// that is said.
+    #[test]
+    fn a_file_that_is_not_used_again_is_gone_or_named() {
+        for panics in [false, true] {
+            let (dir, tier) = tier();
+            let mut next = 0;
+            for step in REUSE_STEPS {
+                for second in [step, "segment unlink"] {
+                    let (old, file) = tier.create_segment(64, 64).unwrap();
+                    assert_eq!(old.number, next);
+                    let reuse = || tier.reuse_segment(old.number, &file, 64, 64);
+                    let made = match panics {
+                        true => with_panic([step, second], reuse),
+                        false => with_failing([step, second], reuse),
+                    };
+                    let NotMade { cause, leftover } = made.unwrap_err();
+                    if !panics {
+                        assert_eq!(cause.to_string(), step);
+                    }
+                    let Some(leftover) = leftover else {
+                        assert_eq!(second, step);
+                        assert_eq!(names(&dir), ["identity"], "{step}");
+                        next += 2;
+                        continue;
+                    };
+                    assert_eq!(leftover.number, old.number + 1, "{step}");
+                    assert_eq!(names(&dir).len(), 2, "{step}");
+                    for number in [old.number, leftover.number] {
+                        tier.unlink_segment(number).unwrap();
+                    }
+                    assert_eq!(names(&dir), ["identity"], "{step}");
+                    next += 2;
+                }
+            }
+        }
+        // No number, no segment.
+        for step in STEPS {
+            let (dir, tier) = tier();
+            take(&tier, 1023);
+            let (old, file) = tier.create_segment(64, 64).unwrap();
+            failing(step, || tier.reuse_segment(old.number, &file, 64, 64));
+            assert!(
+                names(&dir).iter().all(|name| !name.starts_with("seg-")),
+                "{step}"
+            );
         }
     }
 
