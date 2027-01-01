@@ -326,8 +326,8 @@ docker pull kividb/kividb:latest
 docker pull ghcr.io/kividbio/kividb:latest
 ```
 
-`latest`, `1.3` and version tags such as `v1.3.3` are the default variant; `v1.3.3-lua`,
-`v1.3.3-tls` and `v1.3.3-full` are the others. Images are built for `amd64` and `arm64`.
+`latest`, `1.3` and version tags such as `v1.3.4` are the default variant; `v1.3.4-lua`,
+`v1.3.4-tls` and `v1.3.4-full` are the others. Images are built for `amd64` and `arm64`.
 
 ```bash
 docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb
@@ -383,7 +383,7 @@ made since that snapshot, is replayed on top of it; see
 ```yaml
 services:
   kividb:
-    image: kividb/kividb:v1.3.3
+    image: kividb/kividb:v1.3.4
     command: ["--aof", "--requirepass", "${KIVIDB_PASSWORD:?set KIVIDB_PASSWORD}"]
     environment:
       # Turns off the startup update check: the image tag is what you upgrade.
@@ -460,7 +460,7 @@ production).
 Release binaries for Linux (x86_64, aarch64) and macOS (Apple silicon, Intel) are published
 on [GitHub Releases](https://github.com/kividbio/kividb/releases). The `latest/download`
 links below always resolve to the newest release; replace `latest/download` with
-`download/v1.3.3` to pin a version.
+`download/v1.3.4` to pin a version.
 
 ```bash
 # Linux x86_64
@@ -525,7 +525,7 @@ checksum proves a download arrived whole; the attestation proves who built it. W
 
 ```bash
 gh attestation verify kividb-linux-x86_64.tar.gz --repo kividbio/kividb
-gh attestation verify oci://ghcr.io/kividbio/kividb:v1.3.3 --repo kividbio/kividb
+gh attestation verify oci://ghcr.io/kividbio/kividb:v1.3.4 --repo kividbio/kividb
 ```
 
 ## Maintainers: how the repositories are published

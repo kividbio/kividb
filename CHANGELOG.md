@@ -7,6 +7,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.3.4] - 2027-01-02
+
+See [docs/releases/v1.3.4.md](docs/releases/v1.3.4.md) for who should upgrade.
+
 ### Fixed
 
 - **`HSCAN`, `SSCAN` and `ZSCAN` return every member to a client that deletes
@@ -30,6 +34,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it.** `CLIENT REPLY SKIP` straight after another skips the reply of the
   command after the second.
   One that is refused changes nothing, and `RESET` turns replies on.
+- **`EXEC` runs a queued `SUBSCRIBE`, `PSUBSCRIBE` or `SSUBSCRIBE` by the channel
+  rules the connection's user has then**, as it does the other commands, and notes a
+  refusal in the ACL log.
 
 ## [1.3.3] - 2027-01-01
 
