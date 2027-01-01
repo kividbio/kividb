@@ -192,8 +192,13 @@ impl Segment {
     /// An error is final: the segment is sealed, and nothing in it that was
     /// not synced before ever counts as synced. A later sync could succeed
     /// without having written what this one could not.
-    pub fn sync(&self) -> io::Result<()> {
-        self.sync_with(|file| step("segment data sync", || sync_data(file)))
+    ///
+    /// `failed` is called when the system reports an error, before the segment
+    /// shows it. Not for a segment that had failed already, or by a write.
+    pub fn sync(&self, failed: impl FnOnce()) -> io::Result<()> {
+        self.sync_with(|file| {
+            step("segment data sync", || sync_data(file)).inspect_err(|_| failed())
+        })
     }
 
     fn sync_with(&self, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
@@ -710,7 +715,7 @@ mod tests {
         fill(&second, 2);
         write(second);
         write(first);
-        segment.sync().unwrap();
+        segment.sync(|| {}).unwrap();
         let name = tier.path.path().join(&tier.files()[0]);
         let bytes = std::fs::read(name).unwrap();
         assert_eq!(SegmentHeader::decode(&bytes).unwrap(), *segment.header());
@@ -737,7 +742,7 @@ mod tests {
         assert!(Batch::new(&segment, 65, 65).unwrap().is_none());
         write(Batch::new(&segment, 1, 1).unwrap().expect("this one fits"));
         segment.seal();
-        segment.sync().unwrap();
+        segment.sync(|| {}).unwrap();
         assert_eq!(synced(&segment, 4), "yyyy", "a sealed one is synced as any");
     }
 
@@ -775,7 +780,7 @@ mod tests {
         unused.cut(0);
         assert_eq!(unused.range(), 320..320);
         drop(unused);
-        segment.sync().unwrap();
+        segment.sync(|| {}).unwrap();
         assert_eq!(batch(&segment, 1).range(), 320..384);
         assert_eq!(
             synced(&segment, 5),
@@ -796,11 +801,11 @@ mod tests {
         segment.sync_with(never_run).unwrap();
         assert_eq!(synced(&segment, 4), "....");
         write(0);
-        segment.sync().unwrap();
+        segment.sync(|| {}).unwrap();
         assert_eq!(synced(&segment, 4), "yy..", "the third is not written");
         write(2);
         assert_eq!(synced(&segment, 4), "yy..", "no sync since");
-        segment.sync().unwrap();
+        segment.sync(|| {}).unwrap();
         assert_eq!(synced(&segment, 5), "yyyy.");
         segment.sync_with(never_run).unwrap();
     }
@@ -818,7 +823,7 @@ mod tests {
         };
         segment.sync_with(during).unwrap();
         assert_eq!(synced(&segment, 3), "y..");
-        segment.sync().unwrap();
+        segment.sync(|| {}).unwrap();
         assert_eq!(synced(&segment, 3), "yyy");
     }
 
@@ -830,7 +835,7 @@ mod tests {
         let segment = tier.add(6);
         write(batch(&segment, 2));
         let pending = batch(&segment, 1);
-        segment.sync().unwrap();
+        segment.sync(|| {}).unwrap();
         let end = segment.synced_end();
         assert_eq!(end, 3 * BLOCK);
         assert_eq!(segment.synced(end - 1), Synced::Yes);
@@ -845,7 +850,7 @@ mod tests {
         let tier = Tier::new();
         let segment = tier.add(6);
         write(batch(&segment, 1));
-        segment.sync().unwrap();
+        segment.sync(|| {}).unwrap();
         write(batch(&segment, 1));
         let open = batch(&segment, 1);
         let error = segment.sync_with(|_| lost()).unwrap_err();
@@ -871,7 +876,7 @@ mod tests {
         for fail in failures {
             let segment = tier.add(6);
             write(batch(&segment, 1));
-            segment.sync().unwrap();
+            segment.sync(|| {}).unwrap();
             write(batch(&segment, 1));
             let failing = batch(&segment, 1);
             write(batch(&segment, 1));
@@ -956,11 +961,11 @@ mod tests {
         for segment in &segments {
             write(batch(segment, 1));
         }
-        segments[0].sync().unwrap();
+        segments[0].sync(|| {}).unwrap();
         segments[1].sync_with(|_| lost()).unwrap_err();
         let all = || segments.each_ref().map(|segment| synced(segment, 1));
         assert_eq!(all(), ["y", "n", "."]);
-        segments[2].sync().unwrap();
+        segments[2].sync(|| {}).unwrap();
         assert_eq!(all(), ["y", "n", "y"]);
     }
 
@@ -1108,7 +1113,7 @@ mod tests {
         let (again, other) = append(&new);
         assert_eq!(again, id);
         write(other);
-        new.sync().unwrap();
+        new.sync(|| {}).unwrap();
         let (found, at) = find(id);
         assert_eq!(found.synced(at), Synced::Yes);
         assert_eq!(asked.synced(offset), Synced::Pending);
@@ -1291,7 +1296,7 @@ mod tests {
             let run = || table.locate(id, |_| f());
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err()
         };
-        assert!(panics(&|| drop(segment.sync())));
+        assert!(panics(&|| drop(segment.sync(|| {}))));
         assert!(panics(&|| write(batch(&segment, 1))));
         assert!(panics(&|| drop(tier.remove_empty())));
         assert!(panics(&|| drop(tier.dir.create_segment(BLOCK, BLOCK))));

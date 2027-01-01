@@ -268,7 +268,7 @@ Append alignment is a checked common multiple of the read and write requirements
 - When the tier unlinks it, snapshot and capture directories that link it keep the file. Its space counts once, under its holders (§8.3).
 - The segment of one long record takes no other record and is never reused (Accepted, step 3, design §4.1). It goes under the same conditions as any other.
 - A reused file takes a new number. Numbers never repeat, across restarts too: one is used only while it is below the identity file's durable limit (Accepted, design §2).
-- A failed write or a failed sync seals the segment, and nothing more is appended to it (Proposed). After a failed sync the module goes on in a new segment (Accepted, design §7.3). Compaction may empty the sealed one like any other, up to its synced end (Accepted, design §7.3).
+- A failed write or a failed sync seals the segment, and nothing more is appended to it (Proposed). After a failed sync `append` is refused, and the module goes on in a new segment with the retry (Accepted, design §7.3). Compaction may empty the sealed one like any other, up to its synced end (Accepted, design §7.3).
 - A new or reused file is written under a temporary name and renamed to its segment name only after its header is synced (Proposed). The tier directory is synced after that, and no record in the file counts as synced before (Accepted, #1258). If a step fails, also by a panic, there is no segment; a file that cannot be removed then counts against `maxdisk` until it is (§8.3). After a crash, a file with a segment name that the loaded snapshot does not link is unlinked at `bound()`, never reused, whatever its header says (Accepted).
 
 **The next segment is made ahead of time (Accepted, #1277),** so that the `append` that needs it does not wait for its two syncs. There is one at the most. The `kividb-tier` thread, which also removes the files of empty segments, starts on it when a segment comes into use. The first `append` makes its own.
@@ -561,7 +561,7 @@ The design's guarantees, numbered, each with its planned test and the engine des
 | I17 | No disk wait under a shard lock or slot lock. Under the command gate held alone, only `read_now` where the engine design allows it: a script's undeclared keys (bounded and counted) and the applier of the replica stream and AOF replay | Lock-state assertions in debug builds; joint integration (2) |
 | I18 | The store never opens without its lock, and never deletes unknown files | Second-process open tests; unknown-file fixtures (1) |
 | I19 | All-hot GET/SET stays within 3 instructions per command of the tier-off build, built in, disabled, and enabled without demotion | Instruction counts and native throughput (every step) |
-| I20 | A failed sync is never treated as a success, and no later sync makes up for it. A `durable()` call that names a record it left unsynced fails, whenever it is made; those records are never installed, and the keys keep their values in memory. Other calls are not affected. The segment is sealed; demotion and compaction stop, and resume only once a sync on a new segment succeeds. No checkpoint and no key already on disk depends on the failed sync | Failed-fsync injection: on one of several segments a sync round covers; while the next batch is being written; on the retry, with its growing delay; on compaction's copies, where no slot moves; a sync of the same segment that succeeds after the failure, which acknowledges nothing the failure left unsynced; a call made after the failure, for a record synced before it, for one it left, and for both; a checkpoint taken while demotion is stopped, which succeeds (1, 2, 3, 4) |
+| I20 | A failed sync is never treated as a success, and no later sync makes up for it. A `durable()` call that names a record it left unsynced fails, whenever it is made; those records are never installed, and the keys keep their values in memory. Other calls are not affected. The segment is sealed; demotion and compaction stop, and resume only once a retry succeeds: one at a time, whose sync began after the latest failure and covers bytes written after it. No checkpoint and no key already on disk depends on the failed sync | Failed-fsync injection: on one of several segments a sync round covers; while the next batch is being written; on the retry, with its growing delay; on another segment while the retry is under way; a sync of what was written before the failure, and one with nothing to write; appends at once, of which one is the retry; a retry whose record is released, and one with no room at the bound; on compaction's copies, where no slot moves; a sync of the same segment that succeeds after the failure, which acknowledges nothing the failure left unsynced; a call made after the failure, for a record synced before it, for one it left, and for both; a checkpoint taken while demotion is stopped, which succeeds (1, 2, 3, 4) |
 | I21 | Corrupted location data in a snapshot is detected, with the probability its XXH3-64 part checksums give, and stops the load | Bit flips in the snapshot's location data (4) |
 | I22 | After a restart, no `append` before `bound()`: every id the snapshot names is bound first, and `bound()` frees the rest and unlinks what the crash left behind, keeping every file the loaded snapshot names and every link in another directory. An unlink that fails does not fail the start | Leftovers gone before AOF replay; a crash after `bound()`; an unlink that fails at `bound()`: retried with a growing delay and at the next start, counted and shown in `INFO` until gone, and a file already gone taken as removed; loads that demote, with sparse and high ids; an append attempted before `bound()` (4) |
 | I23 | Bytes past a segment's logical end are never taken for records, and a record that crosses the end is refused | A reused file longer than its end; records appended after the snapshot in a linked file; compaction after a restart reports no corruption past the end (3, 4) |
@@ -643,6 +643,27 @@ Pipelined group sync, into reused segments (Accepted, #1255). The contract is in
 A record with a segment of its own is written and synced outside the rounds, and is installed on the same condition (step 3, design §4.1).
 
 **When a sync of the round fails,** every waiting `durable()` call that names a record of that segment past its synced end fails, also one that waits for a batch written there while the round ran. A call whose records are all in other segments, or before that end, is not affected (#1258). The rest is in design §7.3 and I20.
+
+**The stop (the rules: Accepted, design §7.3; this form: Proposed).** Three things are kept apart:
+- **The health of a segment** is its own and final. It decides what `durable()` answers, and the stop does not change it.
+- **The number of failures** grows with each failed sync, and with each retry that fails before its sync. A retry notes it before its first byte is written.
+- **The stop** is one for the store, with its delay and whether a retry is under way.
+
+| While demotion | Event | Then |
+| --- | --- | --- |
+| Goes on | A sync fails | Stopped for 100 ms. That is known before the segment shows the failure, so whoever learns of it from `durable()` finds `append` refusing |
+| Is stopped | An `append`, before the delay has passed or with a retry under way | `WouldBlock` |
+| Is stopped | An `append`, after that, with no retry under way | It is the retry. The segment in use is sealed, and the record goes into another |
+| Is stopped | `maxdisk` has no room for the retry's segment, and no file was tried | `StorageFull`. The next `append` is the retry, with no further delay |
+| Is stopped | The retry's record is synced, and the number is the one it noted | Goes on |
+| Is stopped | The same, and the number has grown | Stopped, for the delay that the later failure began |
+| Is stopped | The retry fails, also because the device is full, or whatever holds it goes without an answer | Stopped, for twice the delay, 60 s at the most. Counted once, also when its own sync failed |
+| Is stopped | Another sync fails | The same. A retry that is under way stays the only one, and can no longer end the stop |
+| Is stopped | Another sync succeeds, or a segment is made | No change |
+
+The right to retry goes from the `append` to the thread that syncs, with the record's segment, before `append` returns the id. So nothing that the caller does or leaves out can keep it: releasing the record, dropping the answer of `durable()`, or never asking. Closing the store ends it like any sync that is awaited.
+
+An `append` that was under way when the sync failed may still succeed: it came first. Its record is synced or not like any other, and does not end the stop.
 
 **Reused segments.** Reuse waits for no separate deferred flush, which root sync would have needed. The other conditions stand: no slot points into the segment, no pin is held, compaction does not hold it, and the module has the file's only link (§3.2). An outstanding operation keeps its buffer, pin and file handle until it is terminal (design §6.4).
 

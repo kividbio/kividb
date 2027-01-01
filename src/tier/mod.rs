@@ -28,6 +28,8 @@ pub mod reads;
 pub mod room;
 #[cfg(unix)]
 pub mod segment;
+#[cfg(unix)]
+pub mod stop;
 pub mod store;
 mod sync;
 
@@ -118,6 +120,9 @@ pub struct TierStats {
     /// Reads refused at once, since the store was opened, because as many
     /// waited already as may. Not those whose deadline passed.
     pub reads_refused: u64,
+    /// A sync failed, and no retry has succeeded since:
+    /// [`SegmentStore::append`] refuses.
+    pub demotion_stopped: bool,
     /// Snapshots published and not gone yet. More than one after a start says
     /// that it is not settled which of them the next would find: a checkpoint
     /// settles it.
@@ -148,9 +153,12 @@ pub trait SegmentStore: Send + Sync {
     ///
     /// An error means that nothing was kept, and the value stays in memory:
     /// `StorageFull` when the disk has reached its bound, `OutOfMemory` when
-    /// no id can be given, `WouldBlock` for a while after a sync failed,
-    /// `InvalidInput` when the payload is longer than the
-    /// store keeps in one record, which is never more than `u32::MAX` bytes.
+    /// no id can be given, `WouldBlock` after a sync failed, `InvalidInput` when
+    /// the payload is longer than the store keeps in one record, which is never
+    /// more than `u32::MAX` bytes.
+    ///
+    /// After a failed sync, one record is taken each time a delay has passed.
+    /// Once such a record is synced, all are taken again.
     fn append(&self, record: Record<'_>) -> io::Result<ExtentId>;
 
     /// Done when these records are synced: only then may an entry name them.
