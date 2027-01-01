@@ -8,7 +8,7 @@
 //! With a directory ([`MemoryStore::at`]) it writes what it publishes there, a
 //! file for each snapshot, and a start of another process finds it.
 
-use super::capture::{CaptureKind, Captures, Location, Restart, SnapshotId};
+use super::capture::{CaptureKind, Captures, Location, Published, Restart, SnapshotId};
 use super::{Buf, Completion, Expect, ExtentId, Record, SegmentStore, TierStats};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -483,6 +483,19 @@ impl Captures for MemoryStore {
                 let _ = std::fs::remove_file(dir.join(format!("snapshot-{number}")));
             }
         }
+    }
+
+    fn tier_id(&self) -> [u8; 16] {
+        self.tier
+    }
+
+    fn published(&self) -> Vec<Published> {
+        let table = self.shared.table.lock();
+        let of = |(&number, held): (&u64, &Held)| Published {
+            number,
+            values: !held.is_empty() || table.damaged.contains(&number),
+        };
+        table.published.iter().map(of).collect()
     }
 }
 

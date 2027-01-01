@@ -2724,7 +2724,7 @@ fn keep_finished_old_log() -> std::io::Result<()> {
 
 /// Write `bytes` to `path` so that a crash leaves the old file or the whole
 /// new one.
-fn write_file_durably(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file_durably(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = format!("{path}.tmp");
     {
@@ -2734,6 +2734,15 @@ fn write_file_durably(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     }
     std::fs::rename(&tmp, path)?;
     sync_dir()
+}
+
+/// Remove `path`, and have that on disk, if it is there.
+pub(crate) fn remove_durably(path: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => sync_dir(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Make the renames in the data directory durable before what depends on
@@ -3886,11 +3895,6 @@ pub fn remove_cut_short_dumps() {
     }
 }
 
-/// There while the first dump of a data directory is made whose values may be on disk. A
-/// start that finds it knows the snapshots of the storage tier for such, which no dump
-/// was ever in place for; without it, they are those of a dump that is not here.
-const FIRST_DUMP_PATH: &str = "dump.kdb.first";
-
 /// Write `frozen` and put it in place ([`install_dump`]). Only once that is done
 /// without an error do the snapshots before it go from the storage tier: after any
 /// other outcome, a start may find the dump before this one.
@@ -3901,10 +3905,6 @@ pub(crate) fn write_and_install(
 ) -> std::io::Result<()> {
     if injected_failure_for_now("checkpoint-fails") {
         return Err(std::io::Error::other("the checkpoint was to fail"));
-    }
-    let keeps = crate::tier::store().is_some_and(crate::tier::Store::keeps_snapshots);
-    if keeps && !std::path::Path::new("dump.kdb").exists() {
-        write_file_durably(FIRST_DUMP_PATH, b"")?;
     }
     let tmp = temp_dump_name();
     let snapshot = frozen
@@ -3918,8 +3918,6 @@ pub(crate) fn write_and_install(
         })?;
     if let Some(snapshot) = snapshot {
         failpoint("dump-installed");
-        // One that stays is removed by the next start that finds the dump.
-        let _ = remove_if_there(FIRST_DUMP_PATH);
         crate::snapshot::on_disk::installed(snapshot);
     }
     Ok(())
@@ -4365,7 +4363,9 @@ pub fn spawn_auto_rewrite_thread(
             if CHECKPOINT_TO_SETTLE.swap(false, Ordering::Relaxed)
                 && AOF_ENABLED.load(Ordering::Relaxed)
             {
-                log_info!("AOF: a checkpoint, as the start found more than one tier snapshot");
+                log_info!(
+                    "AOF: a checkpoint, as the storage tier has the values of saves that did not end"
+                );
                 if let Err(e) = checkpoint(&store, &index_store) {
                     log_warn!("AOF: that checkpoint failed, and is taken again: {e}");
                     CHECKPOINT_TO_SETTLE.store(true, Ordering::Relaxed);
@@ -5264,7 +5264,7 @@ pub fn recover_local(
     // names a file to restore from must not come up on some other dataset —
     // or an empty one — because the file was missing or damaged.
     if !config.preload_file.is_empty() {
-        open_tier_without_places(store);
+        open_tier_without_dump(true);
         match preload(
             &config.preload_file,
             store,
@@ -5302,11 +5302,8 @@ pub fn recover_local(
 
     if kdb_path.exists() {
         log_info!("Found dump.kdb — loading native snapshot");
-        if let Err(e) = remove_if_there(FIRST_DUMP_PATH) {
-            fatal_persistence(&format!("{FIRST_DUMP_PATH} cannot be removed: {e}"));
-        }
-        let loaded = crate::snapshot::on_disk::restore_places(Some("dump.kdb"), store, false)
-            .and_then(|on_disk| {
+        let loaded =
+            crate::snapshot::on_disk::restore_places("dump.kdb", store).and_then(|on_disk| {
                 let (loaded, fingerprint) = crate::replication::load_dump("dump.kdb")?;
                 Ok((loaded, fingerprint, on_disk))
             });
@@ -5355,11 +5352,14 @@ pub fn recover_local(
                     }
                 }
             }
+            Err(e) if crate::snapshot::on_disk::unfinished::is_refusal(&e) => {
+                refuse_tier(&e);
+            }
             Err(e) => fatal_persistence(&format!("dump.kdb cannot be loaded: {e}")),
         }
     } else if rdb_path.exists() {
         log_info!("Found dump.rdb — loading Redis RDB snapshot");
-        open_tier_without_places(store);
+        open_tier_without_dump(false);
         let loaded = std::fs::File::open("dump.rdb")
             .and_then(|file| crate::snapshot::load_redis_rdb_marked(std::io::BufReader::new(file)));
         match loaded {
@@ -5377,7 +5377,7 @@ pub fn recover_local(
             Err(e) => fatal_persistence(&format!("dump.rdb cannot be loaded: {e}")),
         }
     } else {
-        open_tier_without_places(store);
+        open_tier_without_dump(false);
     }
 
     if aof_enabled {
@@ -5671,23 +5671,17 @@ pub fn recover_local(
     recovery
 }
 
-/// Open the storage tier, if there is to be one, for a start from no `dump.kdb`.
-fn open_tier_without_places(store: &crate::store::Store) {
-    // With `preload-file` it may be there, not loaded: that, and what the tier holds
-    // for it, is what the next save takes the place of.
-    let not_loaded = std::path::Path::new("dump.kdb").exists();
-    let first = not_loaded || std::path::Path::new(FIRST_DUMP_PATH).exists();
-    if let Err(e) = crate::snapshot::on_disk::restore_places(None, store, first) {
-        log_fatal!("The storage tier is not opened: {e}");
-        std::process::exit(1);
+/// Open the storage tier, if there is to be one, for a start from no `dump.kdb`, or with
+/// `preload` from a file in its stead.
+fn open_tier_without_dump(preload: bool) {
+    if let Err(e) = crate::snapshot::on_disk::open_without_dump(preload) {
+        refuse_tier(&e);
     }
-    let held = crate::tier::store().map(crate::tier::SegmentStore::stats);
-    if not_loaded && held.is_some_and(|held| held.snapshots > 0) {
-        log_warn!(
-            "preload-file: dump.kdb is not loaded. The next save takes its place, and removes its \
-             values from the storage tier too: copy both first if they are still wanted"
-        );
-    }
+}
+
+fn refuse_tier(e: &std::io::Error) -> ! {
+    log_fatal!("The storage tier is not opened: {e}");
+    std::process::exit(1);
 }
 
 /// Everything is loaded, and no client is served yet.

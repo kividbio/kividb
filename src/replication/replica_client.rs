@@ -1749,41 +1749,45 @@ async fn run_replication_session(
             let keeps_vset_quant = repl_state.master_keeps_vset_quant.load(Ordering::Relaxed);
             let mut dropped_vset_quant = false;
             // One command, a write the master sent as it is.
-            macro_rules! apply {
+            macro_rules! applied {
                 ($cmd:expr) => {
-                    repl_apply
-                        .apply_command(
-                            if keeps_vset_quant {
-                                $cmd
-                            } else {
-                                let (cmd, dropped) =
-                                    crate::vector::quant::without_quant_options($cmd);
-                                dropped_vset_quant |= dropped;
-                                cmd
-                            },
-                            store,
-                            repl_state,
-                            index_store,
-                            dict_store,
-                            wait_table,
-                            ts_index,
-                            config,
-                            compaction_tx,
-                            &mut selected_db,
-                            &crate::watch::ForStore(store),
-                            addr.as_str(),
-                        )
-                        .map_err(|e| {
-                            // Where the dataset stands is no longer known to
-                            // be a point in the stream: resync in full.
-                            repl_state.set_resync_point(None);
-                            match e.downcast::<crate::replication::keydb::Unfollowable>() {
-                                Ok(why) => SessionError::Unfollowable(why.0),
-                                Err(e) => SessionError::Link(e.to_string()),
-                            }
-                        })?
+                    repl_apply.apply_command(
+                        if keeps_vset_quant {
+                            $cmd
+                        } else {
+                            let (cmd, dropped) = crate::vector::quant::without_quant_options($cmd);
+                            dropped_vset_quant |= dropped;
+                            cmd
+                        },
+                        store,
+                        repl_state,
+                        index_store,
+                        dict_store,
+                        wait_table,
+                        ts_index,
+                        config,
+                        compaction_tx,
+                        &mut selected_db,
+                        &crate::watch::ForStore(store),
+                        addr.as_str(),
+                    )
                 };
             }
+            let not_applied = |e: Box<dyn std::error::Error>| {
+                // Where the dataset stands is no longer known to
+                // be a point in the stream: resync in full.
+                repl_state.set_resync_point(None);
+                match e.downcast::<crate::replication::keydb::Unfollowable>() {
+                    Ok(why) => SessionError::Unfollowable(why.0),
+                    Err(e) => SessionError::Link(e.to_string()),
+                }
+            };
+            // Values may be on disk: what comes next has its own read before the gate
+            // and the lock below are taken, as the disk may take its time. A turn ends
+            // before a command that needs some, which then begins the next.
+            let tiered = crate::store::promote::on();
+            // Since when the disk has had no time for what comes next.
+            let mut busy: Option<Instant> = None;
             // Commands one by one up to a `MULTI`; then the transaction it
             // opens, as one step, once its `EXEC` has arrived; and so on.
             // A transaction not yet arrived in full stays in `repl_buf`, not
@@ -1804,6 +1808,16 @@ async fn run_replication_session(
                     StreamTransaction::Whole(whole) => Some(whole),
                     StreamTransaction::Partial => break,
                     StreamTransaction::None => None,
+                };
+                // Held until the turn is over.
+                let _read = match tiered {
+                    true => {
+                        let whole = transaction.as_ref().map(|whole| &whole.commands[..]);
+                        read_before_turn(store, selected_db, whole, &repl_buf[head..])
+                            .await
+                            .map_err(|e| not_applied(e.into()))?
+                    }
+                    false => Default::default(),
                 };
                 // The gate before the lock below, never after, alone or not:
                 // a command can hold the gate while it waits for that lock
@@ -1842,6 +1856,8 @@ async fn run_replication_session(
                 }
                 // A slot-imports marker at the front of what is left (#741).
                 let mut marker: Option<usize> = None;
+                // The disk had no time for the command the turn ended before.
+                let mut not_yet = false;
                 let parse_pos = match transaction {
                     Some(whole) => {
                         // As `EXEC` runs on the master: alone, so that no
@@ -1853,7 +1869,9 @@ async fn run_replication_session(
                         let _propagation = repl_apply.propagation_group(repl_state);
                         heartbeats_seen |= whole.heartbeat;
                         for cmd in whole.commands {
-                            apply!(cmd);
+                            // One whose value went to disk since waits for it here,
+                            // for one read: what was applied before it stays.
+                            applied!(cmd).map_err(not_applied)?;
                         }
                         whole.len
                     }
@@ -1902,7 +1920,22 @@ async fn run_replication_session(
                             if alone && !wants_alone && parse_pos > 0 {
                                 break;
                             }
-                            apply!(cmd.iter().map(|v| v.to_vec()).collect());
+                            if tiered && parse_pos > 0 && needs_the_disk(store, selected_db, &cmd) {
+                                break;
+                            }
+                            let cmd = cmd.iter().map(|v| v.to_vec()).collect();
+                            if let Err(e) = applied!(cmd) {
+                                let since = busy.get_or_insert_with(Instant::now).elapsed();
+                                if e.downcast_ref::<Unread>().is_some_and(|e| e.busy)
+                                    && since < AGAIN_FOR
+                                {
+                                    // It has changed nothing: on the next turn.
+                                    not_yet = true;
+                                    break;
+                                }
+                                return Err(not_applied(e));
+                            }
+                            busy = None;
                             parse_pos += consumed;
                             // Holding the gate shared, a turn ends when
                             // something waits to take it alone, as the gate
@@ -1934,7 +1967,7 @@ async fn run_replication_session(
                     continue;
                 }
                 if parse_pos == 0 {
-                    if next_alone {
+                    if next_alone || not_yet {
                         continue;
                     }
                     break;
@@ -2826,26 +2859,89 @@ async fn expect_ok(
 /// A write that is applied could not have a value it needs from disk: the dataset is
 /// not what it was made on, and none after it may be applied.
 #[derive(Debug)]
-pub(crate) struct Unread(String);
+pub(crate) struct Unread {
+    why: String,
+    /// The disk had no time for the read: the write has changed nothing, and may be
+    /// applied again.
+    busy: bool,
+}
 
 impl std::fmt::Display for Unread {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "a write could not be applied, as a value it needs could not be read: {}",
-            self.0
+            self.why
         )
     }
 }
 
 impl std::error::Error for Unread {}
 
-/// For how long a write is applied again whose value a busy disk had no time to read,
-/// and how long is waited before that, at first and at most. It is the position in
-/// the stream that waits, and whoever asks for that.
+/// For how long the disk is asked again for a value that a write of the stream needs,
+/// while it has no time for the read, and how long is waited before that, at first and
+/// at most. It is the position in the stream that waits, and whoever asks for that.
 const AGAIN_FOR: Duration = Duration::from_secs(30);
 const AGAIN_FIRST: Duration = Duration::from_millis(5);
 const AGAIN_LONGEST: Duration = Duration::from_millis(500);
+
+/// Whether `cmd`, a write of the stream, needs a value that is on disk.
+#[cold]
+fn needs_the_disk(store: &Store, db: usize, cmd: &[&[u8]]) -> bool {
+    let cmd = cmd.iter().map(|arg| arg.to_vec()).collect();
+    let needed = crate::store::promote::needed_by_transaction(store, db, &[cmd]);
+    crate::store::promote::forget_met();
+    needed
+}
+
+/// Have the values read back that what a turn begins with needs: the transaction
+/// `whole`, or the first command of `stream`. Nothing is held meanwhile, and readers go
+/// on. What it gives is to be held until the turn is over.
+#[cold]
+async fn read_before_turn(
+    store: &Store,
+    db: usize,
+    whole: Option<&[Vec<Vec<u8>>]>,
+    stream: &[u8],
+) -> Result<crate::store::promote::Pins, Unread> {
+    use crate::store::promote;
+    let first;
+    let commands = match whole {
+        Some(commands) => commands,
+        None => {
+            let Some((_, cmd)) = parse_resp_command(stream) else {
+                return Ok(Default::default());
+            };
+            first = [crate::replication::redis_internal::translate(cmd)
+                .iter()
+                .map(|arg| arg.to_vec())
+                .collect::<Vec<_>>()];
+            &first[..]
+        }
+    };
+    let (began, mut pause) = (Instant::now(), AGAIN_FIRST);
+    loop {
+        if !promote::needed_by_transaction(store, db, commands) {
+            return Ok(Default::default());
+        }
+        let reads = commands.iter().fold(promote::begin(store), |reads, cmd| {
+            let cmd: Vec<&[u8]> = cmd.iter().map(Vec::as_slice).collect();
+            reads.with_the_others(store, db, &cmd)
+        });
+        match reads.done().await {
+            Ok(pins) => return Ok(pins),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && began.elapsed() < AGAIN_FOR => {
+            }
+            Err(e) => {
+                let busy = e.kind() == std::io::ErrorKind::WouldBlock;
+                let why = e.to_string();
+                return Err(Unread { why, busy });
+            }
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(AGAIN_LONGEST);
+    }
+}
 
 /// Built once when entering the master's replication byte stream — not per APPLY.
 ///
@@ -3063,7 +3159,6 @@ impl ReplicationApplyEnv {
         use crate::commands::ctx::Ctx;
         use crate::commands::execute_command;
         use crate::commands::handler;
-        let mut first = Some(cmd.iter().map(Vec::as_slice).collect());
 
         // A write the master made, or one the AOF holds, is applied to the
         // keys as they were when it was made: none of them has expired here
@@ -3080,66 +3175,55 @@ impl ReplicationApplyEnv {
                 .load(Ordering::Relaxed),
         );
         let _ = handler::take_unread();
-        let mut pause = AGAIN_FIRST;
-        let mut began: Option<Instant> = None;
-        loop {
-            let reply = execute_command(Ctx {
-                // Once, but for one that is applied again.
-                cmd: first
-                    .take()
-                    .unwrap_or_else(|| cmd.iter().map(Vec::as_slice).collect()),
-                store,
-                lastsave: &self.lastsave,
-                selected_db,
-                aof_tx: self.aof_tx.as_ref(),
-                // Re-read per command so `CONFIG SET appendonly yes` on a running
-                // replica starts logging immediately.
-                aof_enabled: self.aof_live
-                    && crate::aof::AOF_ENABLED.load(std::sync::atomic::Ordering::Relaxed),
-                config,
-                started_at: &self.started_at,
-                index_store,
-                dict_store,
-                wait_table,
-                ts_index,
-                pubsub: &self.pubsub,
-                hub_tx: &self.discard_hub_tx,
-                repl_state,
-                watch_registry,
-                client_id: 0,
-                client_registry: &self.client_registry,
-                // Applying a replicated write locally, not replying to a real client.
-                resp: 2,
-                acl_store: &self.acl_store,
-                acl_log: &self.acl_log,
-                slowlog: &self.slowlog,
-                latency: &self.latency,
-                compaction_tx,
-                cluster: &self.cluster,
-                bypass_cluster_check: true,
-                apply_replication: true,
-                skip_write_side_effects: false,
-                peer_addr,
-                // Not read here: this context bypasses the cluster check.
-                peer_ipv6: false,
-                monitor_registry: &self.monitor_registry,
-                authenticated_user: "default",
-                tracking_table: &self.tracking_table,
-                blocking: None,
-            });
-            match handler::take_unread() {
-                None => return Ok(reply),
-                // It has changed nothing: once more, in its place.
-                Some(handler::Unread::Busy)
-                    if began.get_or_insert_with(Instant::now).elapsed() < AGAIN_FOR =>
-                {
-                    std::thread::sleep(pause);
-                    pause = (pause * 2).min(AGAIN_LONGEST);
-                }
-                Some(_) => {
-                    let why = reply.strip_prefix(b"-").unwrap_or(&reply);
-                    return Err(Unread(String::from_utf8_lossy(why).trim_end().to_string()));
-                }
+        let reply = execute_command(Ctx {
+            cmd: cmd.iter().map(Vec::as_slice).collect(),
+            store,
+            lastsave: &self.lastsave,
+            selected_db,
+            aof_tx: self.aof_tx.as_ref(),
+            // Re-read per command so `CONFIG SET appendonly yes` on a running
+            // replica starts logging immediately.
+            aof_enabled: self.aof_live
+                && crate::aof::AOF_ENABLED.load(std::sync::atomic::Ordering::Relaxed),
+            config,
+            started_at: &self.started_at,
+            index_store,
+            dict_store,
+            wait_table,
+            ts_index,
+            pubsub: &self.pubsub,
+            hub_tx: &self.discard_hub_tx,
+            repl_state,
+            watch_registry,
+            client_id: 0,
+            client_registry: &self.client_registry,
+            // Applying a replicated write locally, not replying to a real client.
+            resp: 2,
+            acl_store: &self.acl_store,
+            acl_log: &self.acl_log,
+            slowlog: &self.slowlog,
+            latency: &self.latency,
+            compaction_tx,
+            cluster: &self.cluster,
+            bypass_cluster_check: true,
+            apply_replication: true,
+            skip_write_side_effects: false,
+            peer_addr,
+            // Not read here: this context bypasses the cluster check.
+            peer_ipv6: false,
+            monitor_registry: &self.monitor_registry,
+            authenticated_user: "default",
+            tracking_table: &self.tracking_table,
+            blocking: None,
+        });
+        match handler::take_unread() {
+            None => Ok(reply),
+            Some(unread) => {
+                let why = reply.strip_prefix(b"-").unwrap_or(&reply);
+                Err(Unread {
+                    why: String::from_utf8_lossy(why).trim_end().to_string(),
+                    busy: unread == handler::Unread::Busy,
+                })
             }
         }
     }

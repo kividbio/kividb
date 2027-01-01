@@ -1,7 +1,7 @@
 //! The store the process uses: on disk, or the stand-in in memory. What tests
 //! ask of the disk (that it is slow, fails or refuses) is done here, above both.
 
-use super::capture::{CaptureKind, Captures, Location, Restart, SnapshotId};
+use super::capture::{CaptureKind, Captures, Location, Published, Restart, SnapshotId};
 #[cfg(unix)]
 use super::disk::{self, DiskStore};
 use super::memory::{self, MemoryStore};
@@ -198,6 +198,15 @@ impl Captures for Store {
         if let Ok(store) = self.captures() {
             store.installed(snapshot);
         }
+    }
+
+    fn tier_id(&self) -> [u8; 16] {
+        self.captures().map_or([0; 16], Captures::tier_id)
+    }
+
+    fn published(&self) -> Vec<Published> {
+        self.captures()
+            .map_or_else(|_| Vec::new(), Captures::published)
     }
 }
 

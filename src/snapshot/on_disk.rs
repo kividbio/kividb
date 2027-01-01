@@ -13,6 +13,8 @@
 //! ([`Resolved::publish`]), and a start takes them from there
 //! ([`restore_places`]).
 
+pub mod unfinished;
+
 use super::*;
 use crate::store::promote::{self, Captured};
 use crate::store::{Kind, OnDisk};
@@ -397,6 +399,9 @@ impl Resolved {
         let Some(tier) = crate::tier::store().filter(|tier| tier.keeps_snapshots()) else {
             return Ok(None);
         };
+        if self.dbs.iter().any(|db| db.count > 0) {
+            unfinished::begins(tier)?;
+        }
         let publish = |capture| {
             tier.publish(capture).map_err(|e| {
                 let why = format!("the storage tier could not keep the snapshot: {e}");
@@ -408,15 +413,21 @@ impl Resolved {
 
     /// Write the places of the keys on disk, whose records are in `snapshot`: what
     /// goes before the image in the dump of a checkpoint. Nothing if there are
-    /// none, and any server reads the dump then. [`Self::write`] has none of them
-    /// to write after this.
+    /// none, and any server reads the dump then; but while the tier has values of a
+    /// snapshot before, the dump says that they are older ([`unfinished`]).
+    /// [`Self::write`] has none of them to write after this.
     pub(super) fn write_places(
         &mut self,
         snapshot: SnapshotId,
         out: &mut impl Write,
         not_counted: &mut crate::memory_use::NotCounted,
     ) -> io::Result<()> {
-        if self.dbs.iter().all(|db| db.count == 0) {
+        let older = || {
+            let there = crate::tier::store().map(Captures::published);
+            let mut there = there.into_iter().flatten();
+            there.any(|there| there.values && there.number != snapshot.number)
+        };
+        if self.dbs.iter().all(|db| db.count == 0) && !older() {
             return Ok(());
         }
         out.write_all(PLACES_MAGIC)?;
@@ -684,49 +695,20 @@ pub(super) fn needs_its_tier() -> io::Error {
 /// Begin a start: the storage tier is opened, if there is to be one, and the keys on
 /// disk of the dump at `path` are put in `store`, by where their records are. How
 /// many there are. The image after them is not read: the rest of the start is, and
-/// then [`started`]. `None` for `path`: there is no dump, or one of another kind.
+/// then [`started`]. For a start without a dump, see [`open_without_dump`].
 ///
-/// Without a dump, an error if the tier holds a snapshot with values, unless it can be
-/// one whose dump was never in its place (`first`): the dump that names it is not where
-/// it was, and the next save would remove its values.
+/// An error, with nothing changed, if the tier holds values that are not this dump's
+/// ([`unfinished`]).
 ///
 /// Before any value of the dump, so that none of them can go to disk and be given
 /// an id that is still to be bound. What it put in `store` stays there if it fails:
 /// the start fails then.
-pub fn restore_places(path: Option<&str>, store: &store::Store, first: bool) -> io::Result<usize> {
-    let mut from = match path {
-        Some(path) => Some(BufReader::with_capacity(PART, File::open(path)?)),
-        None => None,
-    };
-    let named = match &mut from {
-        Some(from) => io::BufRead::fill_buf(from)?.starts_with(PLACES_MAGIC),
-        None => false,
-    };
-    let Some(mut from) = from.filter(|_| named) else {
-        let dir = crate::tier::place();
-        if let Some(tier) = crate::tier::start(None)? {
-            let there = tier.stats();
-            let values = there.disk_bytes > there.live_bytes;
-            if path.is_none() && !first && there.snapshots > 0 && values {
-                let dir = dir.unwrap_or_default();
-                let dir = dir.display();
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "there is no dump.kdb in the data directory, and '{dir}' holds {} \
-                         snapshot(s) with the values of one ({} bytes). Started without it, the \
-                         server would remove them at its next save. Is the data directory the \
-                         right one, and mounted? Put dump.kdb and the append-only files back and \
-                         start again; or, to start without that dataset, move '{dir}' away first",
-                        there.snapshots, there.disk_bytes
-                    ),
-                ));
-            }
-            promote::tier_opened();
-            tier.bound();
-        }
+pub fn restore_places(path: &str, store: &store::Store) -> io::Result<usize> {
+    let mut from = BufReader::with_capacity(PART, File::open(path)?);
+    if !io::BufRead::fill_buf(&mut from)?.starts_with(PLACES_MAGIC) {
+        open_from(unfinished::From::Dump(path, None))?;
         return Ok(0);
-    };
+    }
     io::BufRead::consume(&mut from, PLACES_MAGIC.len());
     let mut from = PartReader::new(from);
     let mut tier = [0; 16];
@@ -748,9 +730,15 @@ pub fn restore_places(path: Option<&str>, store: &store::Store, first: bool) -> 
             PastDatabases(why),
         ));
     }
-    let tier = crate::tier::start(Some(SnapshotId { tier, number }))
+    let snapshot = SnapshotId { tier, number };
+    let dir = crate::tier::place().unwrap_or_default();
+    let tier = crate::tier::start(Some(snapshot))
         .map_err(|e| {
-            let why = format!("the storage tier does not open from snapshot {number}: {e}");
+            let why = format!(
+                "the storage tier at '{}' does not open from snapshot {number}, which the dump \
+                 names: {e}. Is it the tier that this dump was last saved with?",
+                dir.display()
+            );
             io::Error::new(e.kind(), why)
         })?
         .ok_or_else(|| {
@@ -759,8 +747,8 @@ pub fn restore_places(path: Option<&str>, store: &store::Store, first: bool) -> 
                 "it names values that are on disk in a storage tier, and this server has none",
             )
         })?;
+    unfinished::known(tier, &dir, unfinished::From::Dump(path, Some(snapshot)))?;
     promote::tier_opened();
-    NAMED.store(true, std::sync::atomic::Ordering::Relaxed);
     if !promote::restore_identities(identities) {
         return Err(damaged("the databases' identities"));
     }
@@ -792,29 +780,39 @@ pub fn restore_places(path: Option<&str>, store: &store::Store, first: bool) -> 
     Ok(total)
 }
 
-/// Whether the dump of this start named a snapshot.
-static NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Open the storage tier, if there is to be one, for a start that no dump names values
+/// in it for. Errors as [`restore_places`].
+fn open_from(from: unfinished::From<'_>) -> io::Result<()> {
+    let dir = crate::tier::place().unwrap_or_default();
+    if let Some(tier) = crate::tier::start(None)? {
+        unfinished::known(tier, &dir, from)?;
+        promote::tier_opened();
+        tier.bound();
+    }
+    Ok(())
+}
+
+/// The same for a start without a `dump.kdb`, or with `preload` a file in its stead.
+pub fn open_without_dump(preload: bool) -> io::Result<()> {
+    open_from(match preload {
+        true => unfinished::From::Preload,
+        false => unfinished::From::Nothing,
+    })
+}
 
 /// The start that [`restore_places`] began is over, with the log replayed. Whether the
-/// tier has a snapshot that only the next checkpoint settles: one that is not the
-/// dump's.
-///
-/// One alone that the dump does not name may be that of a dump with every value in it:
-/// it has no records, and is left. With any, it holds files that are not the store's.
+/// tier has values that only the next checkpoint lets go of.
 pub fn started() -> bool {
     let Some(tier) = crate::tier::store() else {
         return false;
     };
     tier.started();
-    let now = tier.stats();
-    match NAMED.load(std::sync::atomic::Ordering::Relaxed) {
-        true => now.snapshots > 1,
-        false => now.snapshots > 1 || (now.snapshots == 1 && now.disk_bytes > now.live_bytes),
-    }
+    unfinished::leftovers(tier)
 }
 
-/// The dump that names `snapshot` is in place, and on disk.
+/// The dump that goes with `snapshot` is in place, and on disk.
 pub fn installed(snapshot: SnapshotId) {
+    unfinished::ended(snapshot);
     if let Some(tier) = crate::tier::store() {
         tier.installed(snapshot);
     }
@@ -841,7 +839,7 @@ pub fn series_on_disk(
             }
         }
     }
-    promote::read_each(&series, |one, value| {
+    promote::read_each(&series, None, |one, value| {
         if let KiviDBValue::TimeSeries(series) = value {
             each(one.entry().key(), &series.read());
         }

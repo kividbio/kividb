@@ -448,16 +448,30 @@ move is decided from Linux RSS measurements, not ahead of them.
   read within two seconds. Otherwise it has no fingerprint, and replicas
   are sent the dataset.
 
-  A start that finds no `dump.kdb`, and a tier with a snapshot that holds
-  values, is refused: the dump that names them is somewhere else (a volume
-  that is not mounted), and the next save would remove them. The error names
-  the tier's directory, which is to be moved away to start without them. One
-  case is let through, a first save that was killed before its dump was in
-  place: `dump.kdb.first` is written to the data directory, and synced,
-  before the first snapshot is published there, and goes once its dump is
-  installed. `preload-file` is refused in the same way without a `dump.kdb`;
-  beside one, the log says that the next save replaces the dump and its
-  values.
+  A save that is installed removes the snapshots before it, so a start goes
+  ahead only if every snapshot with values in the tier is known for what it
+  is:
+
+  - the one the dump names, or an older one of that tier; or
+  - one of a save that did not end. Before a save publishes a snapshot with
+    values, it writes and syncs `dump.kdb.saving` in the data directory, with
+    the tier's id and the newest snapshot there is: later ones of that tier
+    are its own. A mark that is there stays, and explains those of the saves
+    after it too; it goes once a dump is installed and synced. It never
+    reaches back to the snapshot of a dump that was installed.
+
+  Any other belongs to a dump that is not here: there is none, as with a
+  volume that is not mounted, or it names no values, or those of another
+  tier or of an earlier save. The start is refused before anything is
+  removed or written, with an error that names what was found, the tier's
+  directory and the ways out. A file named by `preload-file` is refused
+  with any tier that holds values: it is to be given an empty one. A
+  snapshot that cannot be read counts as one with values.
+
+  While the tier has values of an earlier snapshot, a dump with every value
+  in it names its snapshot all the same, so that a start between its rename
+  and the removal of the earlier ones knows that they are older. The next
+  save without a value on disk writes the plain file again.
   `save`/`BGSAVE` to a single portable file (`dump.kdb` for another
   machine, a backup) writes the values out in full, streamed from the
   segments, in the existing format: such a file loads on a node with the
@@ -736,6 +750,12 @@ pub trait SegmentStore: Send + Sync {
     /// and its directory synced, without an error: every snapshot directory
     /// before it goes.
     fn installed(&self, snapshot: SnapshotId);
+
+    /// The tier's id, and the snapshots that are there, each with its number and
+    /// whether it holds records (one that is damaged counts as one that does).
+    /// Asked at a start before `bound()`, with nothing removed until then.
+    fn tier_id(&self) -> [u8; 16];
+    fn published(&self) -> Vec<Published>;
 
     /// Opens a directory after a restart, from the snapshot that the loaded
     /// dump names, by the manifest in that snapshot's directory. Every

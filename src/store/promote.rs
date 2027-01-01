@@ -514,11 +514,19 @@ const EACH_BYTES: usize = 8 << 20;
 
 /// Give `each` the values of `keys`, which stay on disk, until it fails. For what has to
 /// have every one of them: one that cannot be read is asked for again, and is the end
-/// of this if it still cannot.
+/// of this if it still cannot. Not past `until`, also where the disk is busy.
 pub fn read_each<'a>(
     keys: &'a [Captured],
+    until: Option<Instant>,
     mut each: impl FnMut(&'a Captured, KiviDBValue) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    let in_time = || match until {
+        Some(until) if Instant::now() > until => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the values on disk take too long to read",
+        )),
+        _ => Ok(()),
+    };
     let mut left = keys.iter();
     let mut reading = std::collections::VecDeque::new();
     let mut bytes = 0;
@@ -536,7 +544,7 @@ pub fn read_each<'a>(
         bytes -= one.on_disk_len();
         let mut tried = 1;
         let value = loop {
-            let record = wait_for_capture(read, || one.read(), || Ok(()));
+            let record = wait_for_capture(read, || one.read(), in_time);
             let value = record.and_then(|record| {
                 crate::snapshot::value_of_record(&record).ok_or_else(|| {
                     std::io::Error::new(
@@ -547,6 +555,7 @@ pub fn read_each<'a>(
             });
             match value {
                 Ok(value) => break value,
+                Err(e) if in_time().is_err() => return Err(e),
                 // Damaged, it is so the next time too.
                 Err(e) if tried == EACH_TRIES || e.kind() == std::io::ErrorKind::InvalidData => {
                     let key = String::from_utf8_lossy(one.entry().key());

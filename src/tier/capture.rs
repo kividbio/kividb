@@ -34,6 +34,16 @@ pub struct SnapshotId {
     pub number: u64,
 }
 
+/// A snapshot that is there, as [`Captures::published`] lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Published {
+    /// [`SnapshotId::number`].
+    pub number: u64,
+    /// Whether it holds records. So does one of which that cannot be told, as its
+    /// files are damaged.
+    pub values: bool,
+}
+
 /// Captures of the records that entries name at one moment.
 ///
 /// The calls come in this order: [`capture`](Captures::capture), then the
@@ -104,6 +114,15 @@ pub trait Captures: SegmentStore {
     /// The dump that names `snapshot` is in place, durably: every snapshot
     /// before it goes. Not called when that is not certain.
     fn installed(&self, snapshot: SnapshotId);
+
+    /// The tier's id, the same after a restart.
+    fn tier_id(&self) -> [u8; 16];
+
+    /// The snapshots that are there, by their numbers from the lowest: those a start
+    /// might find, one whose [`publish`](Captures::publish) gave an error among them.
+    /// Also between [`recover`](Restart::recover) and [`bound`](Restart::bound), when
+    /// the engine asks whether it is to go on: until then nothing is removed.
+    fn published(&self) -> Vec<Published>;
 }
 
 /// A start from a snapshot: [`recover`](Restart::recover), then

@@ -335,10 +335,7 @@ fn shards_digest(db: usize, shards: &[&crate::store::Shard], until: Instant) -> 
                 }
             }
         }
-        promote::read_each(&on_disk, |one, value| {
-            if Instant::now() > until {
-                return Err(io::Error::other("the values on disk take too long to read"));
-            }
+        promote::read_each(&on_disk, Some(until), |one, value| {
             let entry = one.entry();
             let one = key_digest(db, entry.key(), value.view(), entry.expires())?;
             sum = sum.wrapping_add(one);
