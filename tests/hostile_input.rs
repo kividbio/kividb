@@ -635,9 +635,9 @@ fn hybrid_clause_counts_that_do_not_fit_are_errors() {
     let answered = |reply: &Reply| match reply {
         Reply::Array(items) => {
             items.len() >= 4
-                && items[0] == Reply::Bulk(Some(b"total_results".to_vec()))
+                && items[0] == Reply::Simple("total_results".into())
                 && matches!(items[1], Reply::Int(_))
-                && items[2] == Reply::Bulk(Some(b"results".to_vec()))
+                && items[2] == Reply::Simple("results".into())
                 && matches!(items[3], Reply::Array(_))
         }
         _ => false,

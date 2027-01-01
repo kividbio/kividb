@@ -3399,9 +3399,9 @@ fn samples(c: &mut Conn, key: &str, from: &str, to: &str) -> Vec<(String, String
 fn fixture_rule() -> V {
     V::Arr(vec![V::Arr(vec![
         V::Str("dst".into()),
-        V::Str("60000".into()),
+        V::Int(60000),
         V::Str("AVG".into()),
-        V::Str("0".into()),
+        V::Int(0),
     ])])
 }
 
@@ -3417,8 +3417,8 @@ fn dir_with(fixture: &str) -> PathBuf {
 fn assert_fixture_linked(c: &mut Conn) {
     assert_eq!(ts_info(c, "src", "rules"), fixture_rule());
     assert_eq!(ts_info(c, "dst", "sourceKey").s(), "src");
-    assert_eq!(ts_info(c, "src", "retentionTime").s(), "86400000");
-    assert_eq!(ts_info(c, "src", "chunkSize").s(), "4096");
+    assert_eq!(ts_info(c, "src", "retentionTime"), V::Int(86400000));
+    assert_eq!(ts_info(c, "src", "chunkSize"), V::Int(4096));
     assert_eq!(
         ts_info(c, "src", "duplicatePolicy").s().to_lowercase(),
         "max"
@@ -3664,9 +3664,9 @@ fn a_1_1_snapshot_with_two_sources_of_one_series() {
     assert_eq!(ts_info(&mut c, "shared", "sourceKey").s(), "a");
     let rule = V::Arr(vec![V::Arr(vec![
         V::Str("shared".into()),
-        V::Str("1000".into()),
+        V::Int(1000),
         V::Str("SUM".into()),
-        V::Str("0".into()),
+        V::Int(0),
     ])]);
     assert_eq!(ts_info(&mut c, "a", "rules"), rule);
     assert_eq!(ts_info(&mut c, "b", "rules"), V::Arr(vec![]));

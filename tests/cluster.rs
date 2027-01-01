@@ -8670,7 +8670,7 @@ fn atomic_slot_migration_keeps_every_write_made_during_its_capture() {
     let items = info.array();
     let at = items
         .iter()
-        .position(|i| matches!(i, Resp::Bulk(b) if b == b"rules"))
+        .position(|i| matches!(i, Resp::Simple(_)) && i.text() == "rules")
         .unwrap();
     assert!(
         items[at + 1]
@@ -21145,14 +21145,14 @@ fn the_parts_held_for_a_master_that_does_not_answer_are_bounded() {
             assert!(counted, "{io}: {:.200}", format!("{r:?}"));
         };
         answered(&nodes[0].conn().cmd(&ask));
-        let before = calls_of(&nodes[2], "ft.aggregate");
+        let before = calls_of(&nodes[2], "_ft.aggregate");
         let stopped = Stopped::stop(&nodes[1]);
         let mut asking: Vec<Conn> = (0..60).map(|_| sent(&nodes[0], &ask)).collect();
         let mut asked = 0;
         wait_until("no more to be asked for", Duration::from_secs(8), || {
             let last = asked;
             std::thread::sleep(Duration::from_millis(700));
-            asked = calls_of(&nodes[2], "ft.aggregate") - before;
+            asked = calls_of(&nodes[2], "_ft.aggregate") - before;
             asked > 0 && asked == last
         });
         drop(stopped);
@@ -24455,7 +24455,7 @@ fn an_atomic_import_keeps_the_order_of_a_series_labels() {
         let info = info.array();
         let at = info
             .iter()
-            .position(|v| matches!(v, Resp::Bulk(b) if b == b"labels"))
+            .position(|v| matches!(v, Resp::Simple(_)) && v.text() == "labels")
             .expect("labels in TS.INFO");
         info[at + 1]
             .array()
