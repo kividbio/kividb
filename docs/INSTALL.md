@@ -327,7 +327,8 @@ docker pull ghcr.io/kividbio/kividb:latest
 ```
 
 `latest`, `1.3` and version tags such as `v1.3.4` are the default variant; `v1.3.4-lua`,
-`v1.3.4-tls` and `v1.3.4-full` are the others. Images are built for `amd64` and `arm64`.
+`v1.3.4-tls` and `v1.3.4-full` are the others. `latest-full` and `1.3-full` follow the
+releases as `latest` and `1.3` do, with Lua and TLS. Images are built for `amd64` and `arm64`.
 
 ```bash
 docker run -d -p 6380:6380 -v kividb-data:/home/kividb kividb/kividb
