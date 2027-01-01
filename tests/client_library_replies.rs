@@ -407,6 +407,10 @@ fn library_functions_of_scripts() {
                 "$2 21",
             ),
             (
+                "(function() local a, n = '1', 0 for i = a -- x\r, 3 do\n while n < 1 do n = n + 1 end n = n + 1 end return n end)()",
+                ":4",
+            ),
+            (
                 "tostring(math.max('0xffffffffffffffff', 1))",
                 "$18 1.844674407371e+19",
             ),
