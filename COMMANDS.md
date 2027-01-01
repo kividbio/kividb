@@ -231,7 +231,7 @@ Set values are unordered collections of unique byte strings, reported as type `s
 | `SPERSIST` | `SPERSIST key MEMBERS nummembers member [member ...]` | Remove each member's TTL; `-2`=no such member, `-1`=no TTL, `1`=TTL removed |
 | `SADDEX` | `SADDEX key [MNX \| MXX] [EX seconds \| PX milliseconds \| EXAT unix-time-seconds \| PXAT unix-time-milliseconds \| KEEPTTL] MEMBERS nummembers member [member ...]` | Add members and set, keep (`KEEPTTL`) or remove (no option) their TTLs (Redis 8.12). `MNX` adds only if no member is present, `MXX` only if every one is. Returns 1 if the set changed, else 0 |
 
-Set members can have their own TTLs (Redis 8.12). A member past its time is gone for every read; a master removes it, with a `sexpired` keyspace event, and the set with its last member (`del`). `SUNIONSTORE` keeps the latest TTL of a member, `SINTERSTORE` the earliest, `SDIFFSTORE` the first set's, and `SMOVE` takes the member's TTL along. `OBJECT ENCODING` says `listpackex` for a small set with member TTLs.
+Set members can have their own TTLs (Redis 8.12). A member past its time is gone for every read; a master removes it, with a `sexpired` keyspace event, and the set with its last member (`del`). The flags `S`, `T`, `I` and `V` of `notify-keyspace-events` name the members in the events of these commands and of the expiry, in the channels hash fields have (see [Hash commands](#hash-commands)); `SADD`, `SREM`, `SPOP` and `SMOVE` name none, as in Redis. `SUNIONSTORE` keeps the latest TTL of a member, `SINTERSTORE` the earliest, `SDIFFSTORE` the first set's, and `SMOVE` takes the member's TTL along. `OBJECT ENCODING` says `listpackex` for a small set with member TTLs.
 
 ---
 
@@ -274,7 +274,7 @@ Set members can have their own TTLs (Redis 8.12). A member past its time is gone
 Notes:
 
 - `HIMPORT` is the bulk-insertion command of Redis 8.10's compact hashes. KiviDB implements the command; the hash it creates is an ordinary hash (there is no separate compact encoding), and it is replicated and logged as `DEL` + `HSET`.
-- Hash commands can also publish which **fields** they touched (Redis 8.8 subkey notifications), on four channel shapes, each switched on by its own `notify-keyspace-events` flag: `S` — `__subkeyspace@<db>__:<key>` carrying `<event>|<len>:<field>,…`; `T` — `__subkeyevent@<db>__:<event>` carrying `<len>:<key>|<len>:<field>,…`; `I` — `__subkeyspaceitem@<db>__:<key>\n<field>` carrying `<event>`, one message per field; `V` — `__subkeyspaceevent@<db>__:<event>|<key>` carrying the fields. Fields removed by the background expiry cycle are reported (`hexpired`); fields found expired by a read are not reported yet.
+- Hash commands can also publish which **fields** they touched (Redis 8.8 subkey notifications), on four channel shapes, each switched on by its own `notify-keyspace-events` flag: `S` — `__subkeyspace@<db>__:<key>` carrying `<event>|<len>:<field>,…`; `T` — `__subkeyevent@<db>__:<event>` carrying `<len>:<key>|<len>:<field>,…`; `I` — `__subkeyspaceitem@<db>__:<key>\n<field>` carrying `<event>`, one message per field; `V` — `__subkeyspaceevent@<db>__:<event>|<key>` carrying the fields. As in Redis, the class of the event has to be on too (`h`, or `A`), while `K` and `E` need not be. Fields removed by the background expiry cycle are reported (`hexpired`); fields found expired by a read are not reported yet.
 
 ---
 

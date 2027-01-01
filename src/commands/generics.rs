@@ -428,6 +428,29 @@ fn sort_elements(
     true
 }
 
+/// What a `SORT ... STORE` leaves at `dst`: the list, or nothing when it is
+/// empty, with the event of each; and its reply.
+fn store_sorted(ctx: &Ctx, dst: &[u8], list: crate::types::ListValues) -> Vec<u8> {
+    let db = *ctx.selected_db;
+    let count = list.len() as i64;
+    let shard = store::get_shard(&ctx.store[db], dst);
+    if count > 0 {
+        let list = std::sync::Arc::new(parking_lot::RwLock::new(list));
+        write_lock!(shard).insert_expiring(dst, KiviDBValue::List(list), None);
+        let class = crate::keyspace_events::KS_LIST;
+        notify(ctx.pubsub, db, class, "sortstore", dst);
+        return resp_integer(count);
+    }
+    let removed = write_lock!(shard).remove(dst);
+    if removed.is_some() {
+        notify(ctx.pubsub, db, KS_GENERIC, "del", dst);
+    } else {
+        // None there, none made: a transaction watching it goes on.
+        crate::watch::unchanged(db, dst);
+    }
+    resp_integer(0)
+}
+
 /// Sorts for a `SORT … STORE` of a log or a stream, which only 1.3.0 and earlier
 /// write (later ones write what was stored): by the rules those had, as every
 /// other copy of the list was made by them. A `BY` orders by number whatever
@@ -2039,9 +2062,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
 
             if missing {
                 if let Some(ref dst) = store_dst {
-                    let dst_shard = store::get_shard(&ctx.store[*ctx.selected_db], dst);
-                    write_lock!(dst_shard).remove(dst.as_slice());
-                    return Some(resp_integer(0));
+                    return Some(store_sorted(ctx, dst, Default::default()));
                 }
                 return Some(resp_array(vec![]));
             }
@@ -2116,20 +2137,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     .iter()
                     .map(|v| v.as_deref().unwrap_or_default())
                     .collect();
-                let count = new_list.len() as i64;
-                let db_idx = *ctx.selected_db;
-                let dst_shard = store::get_shard(&ctx.store[db_idx], dst);
-                let mut dst_map = write_lock!(dst_shard);
-                if new_list.is_empty() {
-                    dst_map.remove(dst.as_slice());
-                } else {
-                    dst_map.insert_expiring(
-                        dst,
-                        KiviDBValue::List(std::sync::Arc::new(parking_lot::RwLock::new(new_list))),
-                        None,
-                    );
-                }
-                return Some(resp_integer(count));
+                return Some(store_sorted(ctx, dst, new_list));
             }
             // SORT ... GET pattern yields a nil per unresolved lookup, nested
             // inside the result array.

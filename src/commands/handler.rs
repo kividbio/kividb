@@ -3294,6 +3294,9 @@ fn changed_nothing(name: &str, cmd: &[&[u8]], result: &[u8]) -> bool {
         "SETNX" | "MSETNX" | "HSETNX" | "RENAMENX" | "PERSIST" | "EXPIRE" | "PEXPIRE"
         | "EXPIREAT" | "PEXPIREAT" | "SADD" | "SREM" | "ZREM" | "HDEL" | "LREM" | "DEL"
         | "UNLINK" | "COPY" | "MOVE" | "SMOVE" | "LPUSHX" | "RPUSHX" => zero,
+        // `MNX`, `MXX`, `FNX` or `FXX` not met, or members that are there
+        // with the deadline given.
+        "SADDEX" | "HSETEX" => zero,
         // No list (0), or no such pivot (-1).
         "LINSERT" => zero || result == b":-1\r\n",
         // A sample `IGNORE` left out, or a `TS.MADD` that added none: the

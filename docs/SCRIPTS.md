@@ -109,6 +109,13 @@ where numbers leave a script behave as Redis's do:
   as `5`; **`cmsgpack.pack`** writes a number with an integer value as an
   integer, and a float that a 32-bit float holds exactly as one.
 
+- **A `for` loop that starts at a string, or steps by one, counts in
+  integers**, as in Redis: `for c = redis.call('HGET', k, f), 1, -1 do` gives
+  `'lock:' .. c` as `lock:2`, `lock:1`. The first value and the step are
+  written `(...)+0` when the script is compiled, on the same line, unless they
+  are plain numbers; the error for a value that is no number is that of an
+  addition.
+
 - **The Lua 5.1 library functions are there (since 1.3.0):** `table.getn`,
   `table.setn` (which raises `'setn' is obsolete`, as it does in Redis),
   `table.maxn`, `table.foreach`, `table.foreachi`, `math.mod` (C's `fmod`),

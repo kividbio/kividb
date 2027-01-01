@@ -20,7 +20,7 @@ use crate::commands::helpers::{
     invalid_field_expire_time, now_ms,
 };
 use crate::commands::set_card::{due_first, expire_members};
-use crate::keyspace_events::{KS_SET, notify};
+use crate::keyspace_events::{KS_SET, notify, notify_subkeys};
 use crate::member_set::{MemberSet, after_write, after_write_ex, shared, shared_ex};
 use crate::replication::script_feed;
 use crate::resp::write::*;
@@ -353,15 +353,21 @@ fn run_expire(ctx: &mut Ctx, name: &str, secs: bool, absolute: bool) -> Vec<u8> 
             .collect()
     };
     let (timed, removed) = (with_code(SET), with_code(REMOVED));
+    if timed.is_empty() && removed.is_empty() {
+        // Nothing for a transaction watching the key to be aborted for.
+        crate::watch::unchanged(db, key);
+    }
     if !timed.is_empty() {
         crate::field_expiry::track(ctx.store, db, key, at);
         let at_text = at.to_string();
         record(b"SPEXPIREAT", key, &[at_text.as_bytes()], &timed);
         notify(ctx.pubsub, db, KS_SET, "sexpire", key);
+        notify_subkeys(ctx.pubsub, db, KS_SET, "sexpire", key, timed);
     }
     if !removed.is_empty() {
         record(b"SREM", key, &[], &removed);
         notify(ctx.pubsub, db, KS_SET, "srem", key);
+        notify_subkeys(ctx.pubsub, db, KS_SET, "srem", key, removed);
     }
     // A set the removals emptied is deleted after the command
     // (`handler::can_leave_a_key_empty`).
@@ -564,6 +570,9 @@ fn run_persist(ctx: &mut Ctx) -> Vec<u8> {
         // Sent as what it did: the members whose deadline it took away.
         record(b"SPERSIST", key, &[], &persisted);
         notify(ctx.pubsub, db, KS_SET, "spersist", key);
+        notify_subkeys(ctx.pubsub, db, KS_SET, "spersist", key, persisted);
+    } else {
+        crate::watch::unchanged(db, key);
     }
     resp_array(codes.into_iter().map(resp_integer).collect())
 }
@@ -701,10 +710,10 @@ fn run_saddex(ctx: &mut Ctx) -> Vec<u8> {
     settle(ctx, key);
     let db = *ctx.selected_db;
 
-    // What it did: members added, members whose deadline it took away or
-    // set, members it removed.
-    let mut added: Vec<&[u8]> = Vec::new();
-    let mut persisted: Vec<&[u8]> = Vec::new();
+    // What it did: the members it changed, in the order given (added, given
+    // another deadline than the one they had, or their deadline taken away),
+    // and those it removed.
+    let mut changed: Vec<&[u8]> = Vec::new();
     let mut timed = false;
     let mut removed: Vec<&[u8]> = Vec::new();
     {
@@ -765,18 +774,19 @@ fn run_saddex(ctx: &mut Ctx) -> Vec<u8> {
                 };
                 let mut inner = ex.write();
                 for m in &members {
-                    if inner.members.insert_bytes(m) {
-                        added.push(*m);
+                    let added = inner.members.insert_bytes(m);
+                    // The deadline it has already: nothing done, as in Redis.
+                    if inner.expiries.insert(*m, at) != Some(at) || added {
+                        changed.push(*m);
                     }
-                    inner.expiries.insert(*m, at);
                 }
                 after_write_ex(&ex, &mut inner);
-                timed = true;
+                timed = !changed.is_empty();
             }
             Ttl::Persist | Ttl::Keep => match &here {
                 Found::Absent => {
                     let mut set = MemberSet::new();
-                    added = members
+                    changed = members
                         .iter()
                         .copied()
                         .filter(|m| set.insert_bytes(m))
@@ -785,7 +795,7 @@ fn run_saddex(ctx: &mut Ctx) -> Vec<u8> {
                 }
                 Found::Plain(set) => {
                     let mut inner = set.write();
-                    added = members
+                    changed = members
                         .iter()
                         .copied()
                         .filter(|m| inner.insert_bytes(m))
@@ -795,10 +805,10 @@ fn run_saddex(ctx: &mut Ctx) -> Vec<u8> {
                 Found::Ex(set) => {
                     let mut inner = set.write();
                     for m in &members {
-                        if inner.members.insert_bytes(m) {
-                            added.push(*m);
-                        } else if ttl == Ttl::Persist && inner.expiries.remove(*m).is_some() {
-                            persisted.push(*m);
+                        if inner.members.insert_bytes(m)
+                            || ttl == Ttl::Persist && inner.expiries.remove(*m).is_some()
+                        {
+                            changed.push(*m);
                         }
                     }
                     after_write_ex(set, &mut inner);
@@ -807,8 +817,7 @@ fn run_saddex(ctx: &mut Ctx) -> Vec<u8> {
         }
     }
 
-    let changed = !added.is_empty() || !persisted.is_empty() || timed || !removed.is_empty();
-    if !changed {
+    if changed.is_empty() && removed.is_empty() {
         return resp_integer(0);
     }
     // Sent as what it did, with the moment in it and no condition left to
@@ -821,26 +830,26 @@ fn run_saddex(ctx: &mut Ctx) -> Vec<u8> {
                 b"SADDEX",
                 key,
                 &[&b"PXAT"[..], at_text.as_bytes()],
-                &members,
+                &changed,
             );
         }
         Ttl::At(..) => record(b"SREM", key, &[], &removed),
-        Ttl::Persist => {
-            let mut both = added.clone();
-            both.extend(&persisted);
-            record(b"SADDEX", key, &[], &both);
-        }
-        Ttl::Keep => record(b"SADDEX", key, &[&b"KEEPTTL"[..]], &added),
+        Ttl::Persist => record(b"SADDEX", key, &[], &changed),
+        Ttl::Keep => record(b"SADDEX", key, &[&b"KEEPTTL"[..]], &changed),
     }
     // Redis 8.12's events: `srem` for members a time already past removed;
     // else `sadd` for any change (a TTL removed included), and `sexpire`
-    // after it when TTLs were set.
+    // after it when TTLs were set. Each names the members it is about.
     if !removed.is_empty() {
         notify(ctx.pubsub, db, KS_SET, "srem", key);
+        notify_subkeys(ctx.pubsub, db, KS_SET, "srem", key, removed);
     } else {
         notify(ctx.pubsub, db, KS_SET, "sadd", key);
+        let members = || changed.iter().copied();
+        notify_subkeys(ctx.pubsub, db, KS_SET, "sadd", key, members());
         if timed {
             notify(ctx.pubsub, db, KS_SET, "sexpire", key);
+            notify_subkeys(ctx.pubsub, db, KS_SET, "sexpire", key, members());
         }
     }
     resp_integer(1)

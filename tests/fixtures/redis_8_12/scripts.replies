@@ -1,0 +1,26 @@
+# A loop that starts at a string, or steps by one, counts in integers: the
+# keys it builds are the ones another script builds by number.
+> EVAL "for c = ARGV[1], 1, -1 do redis.call('SET', 'lock:' .. c, 'v') end return redis.call('MGET', 'lock:1', 'lock:2', 'lock:3')" 0 3
+< *3 $1 v $1 v $1 v
+> HSET h holds 2
+< :1
+> SET t:1 a
+< +OK
+> SET t:2 b
+< +OK
+> EVAL "local n = 0 for c=redis.call('HGET', 'h', 'holds'), 1, -1 do if redis.call('PTTL', 't:' .. c) < tonumber(ARGV[1]) then n = n + redis.call('PEXPIREAT', 't:' .. c, 4000000000000) end end return n" 0 1000
+< :2
+> PEXPIRETIME t:1
+< :4000000000000
+> PEXPIRETIME t:2
+< :4000000000000
+> EVAL "local r = {} for c = '1', '5', '2' do r[#r + 1] = c .. type(c) end return r" 0
+< *3 $7 1number $7 3number $7 5number
+> EVAL "local r = {} for c = ' 1 ', '0x3' do r[#r + 1] = ':' .. c end return r" 0
+< *3 $2 :1 $2 :2 $2 :3
+> EVAL "local r = {} for c = '1.5', 3 do r[#r + 1] = ':' .. c end return r" 0
+< *2 $4 :1.5 $4 :2.5
+> EVAL "local r = {} for i = 1, #ARGV do r[i] = ARGV[i] .. i end return r" 0 a b
+< *2 $2 a1 $2 b2
+> EVAL "local r = {} for i = #ARGV, 1, -1 do r[#r + 1] = ARGV[i] .. i end return r" 0 a b
+< *2 $2 b2 $2 a1

@@ -193,7 +193,8 @@ other files:
   `SPEXPIRE`, `SEXPIREAT`, `SPEXPIREAT`, `STTL`, `SPTTL`, `SEXPIRETIME`,
   `SPEXPIRETIME`, `SPERSIST` and `SADDEX`, with Redis 8.12's replies,
   errors and keyspace events (`sexpire`, `spersist`, `sexpired`, and `del`
-  when the last member goes). A small set with member TTLs is a
+  when the last member goes), the members named on the subkey channels
+  (`S`, `T`, `I`, `V`). A small set with member TTLs is a
   `listpackex`, as in Redis. `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE` and
   `SMOVE` carry the TTLs as Redis 8.12 does. A set with no member TTLs
   costs no more memory than before.

@@ -67,7 +67,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
             notify(ctx.pubsub, *ctx.selected_db, KS_HASH, "hset", key);
             let fields = pairs.iter().map(|[f, _]| *f);
-            notify_subkeys(ctx.pubsub, *ctx.selected_db, "hset", key, fields);
+            notify_subkeys(ctx.pubsub, *ctx.selected_db, KS_HASH, "hset", key, fields);
             Some(resp_integer(added))
         }
 
@@ -203,7 +203,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
             notify(ctx.pubsub, *ctx.selected_db, KS_HASH, "hset", key);
             let fields = pairs.iter().map(|[f, _]| *f);
-            notify_subkeys(ctx.pubsub, *ctx.selected_db, "hset", key, fields);
+            notify_subkeys(ctx.pubsub, *ctx.selected_db, KS_HASH, "hset", key, fields);
             Some(resp_simple("OK"))
         }
 
@@ -276,7 +276,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                         notify(ctx.pubsub, *ctx.selected_db, KS_HASH, "hdel", key);
                     }
                     let n = removed.len() as i64;
-                    notify_subkeys(ctx.pubsub, *ctx.selected_db, "hdel", key, removed);
+                    notify_subkeys(ctx.pubsub, *ctx.selected_db, KS_HASH, "hdel", key, removed);
                     Some(resp_integer(n))
                 }
             }
@@ -452,7 +452,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 .unwrap_or(false)
             {
                 notify(ctx.pubsub, *ctx.selected_db, KS_HASH, "hincrby", key);
-                notify_subkeys(ctx.pubsub, *ctx.selected_db, "hincrby", key, [cmd[2]]);
+                notify_subkeys(
+                    ctx.pubsub,
+                    *ctx.selected_db,
+                    KS_HASH,
+                    "hincrby",
+                    key,
+                    [cmd[2]],
+                );
             }
             result
         }
@@ -505,7 +512,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 .unwrap_or(false)
             {
                 notify(ctx.pubsub, *ctx.selected_db, KS_HASH, "hincrbyfloat", key);
-                notify_subkeys(ctx.pubsub, *ctx.selected_db, "hincrbyfloat", key, [cmd[2]]);
+                notify_subkeys(
+                    ctx.pubsub,
+                    *ctx.selected_db,
+                    KS_HASH,
+                    "hincrbyfloat",
+                    key,
+                    [cmd[2]],
+                );
             }
             result
         }
@@ -536,7 +550,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             };
             if was_set {
                 notify(ctx.pubsub, *ctx.selected_db, KS_HASH, "hset", key);
-                notify_subkeys(ctx.pubsub, *ctx.selected_db, "hset", key, [cmd[2]]);
+                notify_subkeys(ctx.pubsub, *ctx.selected_db, KS_HASH, "hset", key, [cmd[2]]);
             }
             Some(resp_integer(was_set as i64))
         }
@@ -1539,13 +1553,17 @@ fn apply_field_expire(
         // otherwise. A field it found missing, or left alone, is not sent.
         record_field_effect(b"HPEXPIREAT", key, Some(new_exp), &expiring);
         record_field_effect(b"HDEL", key, None, &deleted);
+        if expiring.is_empty() && deleted.is_empty() {
+            // Nothing for a transaction watching the key to be aborted for.
+            crate::watch::unchanged(db, key);
+        }
         if !expiring.is_empty() {
             notify(ctx.pubsub, db, KS_HASH, "hexpire", key);
-            notify_subkeys(ctx.pubsub, db, "hexpire", key, expiring);
+            notify_subkeys(ctx.pubsub, db, KS_HASH, "hexpire", key, expiring);
         }
         if !deleted.is_empty() {
             notify(ctx.pubsub, db, KS_HASH, "hdel", key);
-            notify_subkeys(ctx.pubsub, db, "hdel", key, deleted);
+            notify_subkeys(ctx.pubsub, db, KS_HASH, "hdel", key, deleted);
         }
     }
     results
@@ -1901,6 +1919,10 @@ fn run_hpersist(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let shard = store::get_shard(db_ref, &key);
     let map = read_lock!(shard);
 
+    if !matches!(map.get(key.as_slice()), Some(ValueRef::HashEx(_))) {
+        // No field has a TTL to take away: a transaction watching it goes on.
+        crate::watch::unchanged(*ctx.selected_db, &key);
+    }
     match map.get(key.as_slice()) {
         None => Some(resp_array(
             fields
@@ -1950,7 +1972,9 @@ fn run_hpersist(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 record_field_effect(b"HPERSIST", &key, None, &persisted);
                 let db = *ctx.selected_db;
                 notify(ctx.pubsub, db, KS_HASH, "hpersist", &key);
-                notify_subkeys(ctx.pubsub, db, "hpersist", &key, persisted);
+                notify_subkeys(ctx.pubsub, db, KS_HASH, "hpersist", &key, persisted);
+            } else {
+                crate::watch::unchanged(*ctx.selected_db, &key);
             }
             Some(resp_array(out))
         }
@@ -2006,7 +2030,7 @@ fn run_hgetdel(ctx: &mut Ctx) -> Option<Vec<u8>> {
             if !deleted.is_empty() {
                 let db = *ctx.selected_db;
                 notify(ctx.pubsub, db, KS_HASH, "hdel", &key);
-                notify_subkeys(ctx.pubsub, db, "hdel", &key, deleted);
+                notify_subkeys(ctx.pubsub, db, KS_HASH, "hdel", &key, deleted);
             }
             Some(resp_array(out))
         }
@@ -2030,7 +2054,7 @@ fn run_hgetdel(ctx: &mut Ctx) -> Option<Vec<u8>> {
             if !deleted.is_empty() {
                 let db = *ctx.selected_db;
                 notify(ctx.pubsub, db, KS_HASH, "hdel", &key);
-                notify_subkeys(ctx.pubsub, db, "hdel", &key, deleted);
+                notify_subkeys(ctx.pubsub, db, KS_HASH, "hdel", &key, deleted);
             }
             Some(resp_array(out))
         }
@@ -2316,7 +2340,7 @@ fn hgetex_apply(
     {
         let db = *ctx.selected_db;
         notify(ctx.pubsub, db, KS_HASH, event, key);
-        notify_subkeys(ctx.pubsub, db, event, key, affected);
+        notify_subkeys(ctx.pubsub, db, KS_HASH, event, key, affected);
     }
     out
 }
@@ -2749,9 +2773,9 @@ fn run_hsetex(ctx: &mut Ctx) -> Option<Vec<u8>> {
         // Set and expired in one step: the set, then the deletion, as Redis
         // 8.10 announces them.
         notify(ctx.pubsub, db, KS_HASH, "hset", &key);
-        notify_subkeys(ctx.pubsub, db, "hset", &key, all_fields());
+        notify_subkeys(ctx.pubsub, db, KS_HASH, "hset", &key, all_fields());
         notify(ctx.pubsub, db, KS_HASH, "hdel", &key);
-        notify_subkeys(ctx.pubsub, db, "hdel", &key, all_fields());
+        notify_subkeys(ctx.pubsub, db, KS_HASH, "hdel", &key, all_fields());
     } else {
         crate::vector::maybe_index_pairs(
             ctx.index_store,
@@ -2762,10 +2786,10 @@ fn run_hsetex(ctx: &mut Ctx) -> Option<Vec<u8>> {
             crate::vector::Write::Fields,
         );
         notify(ctx.pubsub, db, KS_HASH, "hset", &key);
-        notify_subkeys(ctx.pubsub, db, "hset", &key, all_fields());
+        notify_subkeys(ctx.pubsub, db, KS_HASH, "hset", &key, all_fields());
         if !expiring.is_empty() {
             notify(ctx.pubsub, db, KS_HASH, "hexpire", &key);
-            notify_subkeys(ctx.pubsub, db, "hexpire", &key, expiring);
+            notify_subkeys(ctx.pubsub, db, KS_HASH, "hexpire", &key, expiring);
         }
     }
 

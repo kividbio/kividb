@@ -625,7 +625,7 @@ fn hash_subkey_notifications() {
     let mut c = conn();
     let mut sub = conn();
     assert!(
-        c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "ST"])
+        c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "hST"])
             .ok()
     );
     sub.cmd(&["PSUBSCRIBE", "__subkey*@0__:sk:*", "__subkeyevent@0__:*"]);
@@ -696,7 +696,7 @@ fn hash_subkey_notifications() {
     // The flags read back, and key-level events were never switched on.
     assert_eq!(
         c.cmd(&["CONFIG", "GET", "notify-keyspace-events"]).arr()[1].s(),
-        "ST"
+        "hST"
     );
     assert!(c.cmd(&["CONFIG", "SET", "notify-keyspace-events", ""]).ok());
 }

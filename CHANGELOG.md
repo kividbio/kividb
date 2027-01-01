@@ -140,6 +140,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   34 and 35) are read, TTLs included, and so are Dragonfly's `SADDEX` sets
   and KeyDB's `EXPIREMEMBER` on a set member, in a file or a replication
   stream. Plain sets take no more memory.
+- **Events of sets name the members they are about.** With the flags `S`, `T`,
+  `I` and `V` of `notify-keyspace-events`, `SADDEX`, `SEXPIRE` and its
+  siblings, `SPERSIST` and the expiry of members publish on the channels hash fields have, as Redis 8.12 does.
 
 ### Fixed
 
@@ -219,6 +222,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Replies of other commands, as in Redis.** `BF.RESERVE` over a key of
   another probabilistic type answers `WRONGTYPE`, and `SLOWLOG GET` refuses a
   second argument. Part of #1200.
+- **A `for` loop in a script that starts at a string counts in integers**, as in
+  Redis: `for c = redis.call('HGET', k, f), 1, -1 do` builds `'lock:' .. c` as
+  `lock:1`. Scripts that keep one key for each hold of a shared lock find those
+  keys.
+- **`SADDEX` with the TTL a member has answers 0**, and sends nothing to
+  replicas and the AOF. Only the members it changes are sent and announced.
+- **An empty `SINTERSTORE`, `SUNIONSTORE` or `SDIFFSTORE` announces `del` alone**,
+  and nothing where there was no destination. `SORT ... STORE` announces
+  `sortstore`, or `del`.
+- **A command that changes nothing leaves a `WATCH` on its key alone**, for
+  `SADDEX`, `SEXPIRE`, `SPERSIST`, `HEXPIRE`, `HPERSIST` and their siblings,
+  `HSETEX` and an empty `SORT ... STORE`.
 
 ### Changed
 
@@ -245,6 +260,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   enough, or once a millisecond. On 48 cores of a c7i.metal-24xl, 100-byte values at pipeline 16
   with ten reads for each write: 39.4M operations a second against 35.1M in 1.3.1, and 25.5M
   against 21.9M on 24 cores. 1.3.1 without a limit serves 39.3M and 25.5M there.
+- **The events that name hash fields need the class `h` in
+  `notify-keyspace-events`**, as in Redis: `hT` or `AT`, where `T` alone
+  publishes nothing. `K` and `E` need not be there. Add `h` to a setting that has
+  only `S`, `T`, `I` or `V` before upgrading.
 
 ## [1.3.3] - 2027-01-01
 
