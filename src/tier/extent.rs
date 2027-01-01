@@ -8,14 +8,15 @@
 //! held across I/O or a call to the engine.
 
 use super::ExtentId;
-use super::sync::{AtomicBool, AtomicU64, Level, Mutex, Order};
+use super::format::invalid;
+use super::sync::{AtomicBool, AtomicU64, Level, Mutex, MutexGuard, Order};
 use std::io;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 
 /// The segment index in a slot that holds no location.
 const NOWHERE: u32 = (1 << 31) - 1;
-/// Set by a release while a capture runs, once there are captures.
+/// Set by a release while a capture has the turn.
 const MARK: u64 = 1 << 32;
 /// How many chunks each part of the directory is for.
 const PART: usize = 32;
@@ -43,6 +44,19 @@ impl Place {
     pub fn offset(self) -> u32 {
         self.offset
     }
+
+    fn bits(self) -> u64 {
+        u64::from(self.segment) << 33 | u64::from(self.offset)
+    }
+}
+
+/// What became of an id that was released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Released {
+    /// It is free. Its record was here.
+    Free(Place),
+    /// It keeps its location until [`ExtentTable::sweep`].
+    Marked,
 }
 
 /// What a slot says. Its bits: a segment's index (31), the mark (1), an
@@ -53,9 +67,13 @@ enum Slot {
     Free {
         next: u32,
     },
-    /// Taken from the list, with no location yet.
+    /// Taken from the list, with no location yet. During a start, also an id
+    /// that is not bound yet.
     Reserved,
     At(Place),
+    /// Released while a capture has the turn, which may be yet to ask where
+    /// the record is.
+    Marked(Place),
 }
 
 impl Slot {
@@ -64,19 +82,22 @@ impl Slot {
         match self {
             Slot::Free { next } => nowhere | u64::from(next),
             Slot::Reserved => nowhere | MARK,
-            Slot::At(place) => u64::from(place.segment) << 33 | u64::from(place.offset),
+            Slot::At(place) => place.bits(),
+            Slot::Marked(place) => place.bits() | MARK,
         }
     }
 
     fn decode(bits: u64) -> Self {
         let (segment, low) = ((bits >> 33) as u32, bits as u32);
+        let place = Place {
+            segment,
+            offset: low,
+        };
         match (segment, bits & MARK != 0) {
             (NOWHERE, true) => Slot::Reserved,
             (NOWHERE, false) => Slot::Free { next: low },
-            (segment, _) => Slot::At(Place {
-                segment,
-                offset: low,
-            }),
+            (_, true) => Slot::Marked(place),
+            (_, false) => Slot::At(place),
         }
     }
 
@@ -110,6 +131,8 @@ struct Free {
     /// 0 when there is none.
     first: u32,
     count: usize,
+    /// How many of the chunk's slots are marked. They are not free.
+    marked: usize,
 }
 
 /// The sizes are smaller in tests: slots to a lock, locks to a chunk, and
@@ -130,6 +153,11 @@ pub struct ExtentTable<
     /// Set by whoever leaves the two chunks at the top all free, and cleared
     /// by [`ExtentTable::take_may_shrink`].
     may_shrink: AtomicBool,
+    /// A capture has the turn: a release marks its slot. Looked at with the
+    /// chunk's lock held, which makes relaxed enough: a release that goes by
+    /// what it was before [`ExtentTable::sweep`] cleared it has the chunk before
+    /// the sweep comes there.
+    marking: AtomicBool,
 }
 
 impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
@@ -155,6 +183,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
                 .map(|_| AtomicU64::new(0))
                 .collect(),
             may_shrink: AtomicBool::new(false),
+            marking: AtomicBool::new(false),
         }
     }
 
@@ -209,8 +238,8 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
     /// keeps the segment (a pin) is taken in `f`, before a release can clear
     /// the slot. `f` uses no other slot and does not wait.
     ///
-    /// `None` when the id has no location. An id kept after its release may
-    /// by then be another record's, which nothing here can tell.
+    /// `None` when the id has no location, or is released. An id kept after its
+    /// release may by then be another record's, which nothing here can tell.
     pub fn locate<R>(&self, id: ExtentId, f: impl FnOnce(Place) -> R) -> Option<R> {
         self.slot(id.0, |slot| match Slot::read(slot) {
             Slot::At(place) => Some(f(place)),
@@ -218,15 +247,187 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
         })?
     }
 
-    /// Frees an id, which its one owner calls once. Gives where the record
-    /// was. `None`, and nothing is changed, when the id has no location.
-    /// Allocates nothing, returns no chunk and does not take the table's lock:
-    /// what it leaves for [`ExtentTable::shrink`], `take_may_shrink` tells.
-    pub fn release(&self, id: ExtentId) -> Option<Place> {
-        self.free(id.0, |slot| match slot {
-            Slot::At(place) => Some(place),
+    /// The same for a capture that has the turn: an id released since it took
+    /// that is found too.
+    pub fn locate_captured<R>(&self, id: ExtentId, f: impl FnOnce(Place) -> R) -> Option<R> {
+        self.slot(id.0, |slot| match Slot::read(slot) {
+            Slot::At(place) | Slot::Marked(place) => Some(f(place)),
             _ => None,
-        })
+        })?
+    }
+
+    /// Frees an id, which its one owner calls once, or marks it while a capture
+    /// has the turn. `None`, and nothing is changed, when the id has no location
+    /// or is marked already. Allocates nothing, returns no chunk and does not
+    /// take the table's lock: what it leaves for [`ExtentTable::shrink`],
+    /// `take_may_shrink` tells.
+    ///
+    /// `marked` is called for an id that is marked, with its slot locked: what it
+    /// does is done by the time the sweep finds the mark. As in
+    /// [`ExtentTable::locate`], it does not wait.
+    pub fn release_or_mark(&self, id: ExtentId, marked: impl FnOnce(Place)) -> Option<Released> {
+        let n = id.0 as usize / Self::IDS;
+        let (released, all_free) = {
+            let _order = Order::enter(Level::Chunk);
+            let mut free = self.chunk(n)?.free.lock();
+            if self.marking.load(Relaxed) {
+                self.slot(id.0, |slot| match Slot::read(slot) {
+                    Slot::At(place) => {
+                        marked(place);
+                        Slot::Marked(place).write(slot);
+                        Some(())
+                    }
+                    _ => None,
+                })??;
+                free.marked += 1;
+                (Released::Marked, false)
+            } else {
+                let place = self.free_in(&mut free, n, id.0, |slot| match slot {
+                    Slot::At(place) => Some(place),
+                    _ => None,
+                })?;
+                (Released::Free(place), free.count == Self::usable(n))
+            }
+        };
+        if all_free {
+            self.tell_of_two(n);
+        }
+        Some(released)
+    }
+
+    /// Has releases mark their slots from here on, until the sweep. Whoever
+    /// releases an id after the capture's cut comes after this.
+    pub fn start_marking(&self) {
+        self.marking.store(true, Relaxed);
+    }
+
+    /// Frees every id that was released since [`ExtentTable::start_marking`], and
+    /// calls `freed` with where each one's record was, with no lock held. No mark
+    /// is left once this returns. Releases go on meanwhile: a chunk is locked for
+    /// as long as it takes to look at the slots of one lock.
+    pub fn sweep(&self, mut freed: impl FnMut(Place)) {
+        self.marking.store(false, Relaxed);
+        let chunks = {
+            let _order = Order::enter(Level::Table);
+            *self.chunks.lock()
+        };
+        let mut marked = Vec::with_capacity(GROUP);
+        for n in 0..chunks {
+            for group in 0..GROUPS {
+                if !self.find_marked(n, group, &mut marked) {
+                    break;
+                }
+                for id in marked.drain(..) {
+                    let place = self.free(id, |slot| match slot {
+                        Slot::Marked(place) => Some(place),
+                        _ => None,
+                    });
+                    freed(place.expect("only the sweep frees a marked id"));
+                }
+            }
+        }
+    }
+
+    /// Puts the marked ids behind one of a chunk's locks into `found`. `false`
+    /// when the chunk has none at all.
+    fn find_marked(&self, n: usize, group: usize, found: &mut Vec<u32>) -> bool {
+        let Some(chunk) = self.chunk(n) else {
+            return false;
+        };
+        let _order = Order::enter(Level::Chunk);
+        if chunk.free.lock().marked == 0 {
+            return false;
+        }
+        let _order = Order::enter(Level::Slot);
+        let slots = chunk.groups[group].lock();
+        let first = group * GROUP;
+        for (at, slot) in slots
+            .iter()
+            .flat_map(|slots| &slots[first..first + GROUP])
+            .enumerate()
+        {
+            if let Slot::Marked(_) = Slot::read(slot) {
+                found.push((n * Self::IDS + first + at) as u32);
+            }
+        }
+        true
+    }
+
+    /// Gives an id of a start its location: it is the one the record had. The
+    /// chunks up to the id's are added, and none of their ids is free before
+    /// [`ExtentTable::bound`]: a chunk would be returned otherwise before its ids
+    /// are bound. `InvalidData` when the id is bound already or is no record's,
+    /// `OutOfMemory` when there is no room for it, or `may_grow` says so, which is
+    /// asked as in [`ExtentTable::take`].
+    ///
+    /// Nothing but this is called before `bound`.
+    pub fn bind(
+        &self,
+        id: ExtentId,
+        at: Place,
+        may_grow: impl Fn(usize) -> bool,
+    ) -> io::Result<()> {
+        let n = id.0 as usize / Self::IDS;
+        if n >= CHUNKS {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        if id.0 == 0 {
+            return Err(invalid("a record cannot have the id 0"));
+        }
+        loop {
+            let bound = self.slot(id.0, |slot| {
+                let unbound = Slot::read(slot) == Slot::Reserved;
+                if unbound {
+                    Slot::At(at).write(slot);
+                }
+                unbound
+            });
+            match bound {
+                Some(true) => return Ok(()),
+                Some(false) => return Err(invalid("an id is named twice")),
+                None => {}
+            }
+            let chunks = {
+                let _order = Order::enter(Level::Table);
+                *self.chunks.lock()
+            };
+            if !may_grow(self.growth(chunks)) {
+                return Err(io::ErrorKind::OutOfMemory.into());
+            }
+            let _order = Order::enter(Level::Table);
+            let mut now = self.chunks.lock();
+            if *now == chunks {
+                let _order = Order::enter(Level::Chunk);
+                let slots = Self::new_slots(chunks, |_| Slot::Reserved)?;
+                drop(self.add_chunk(&mut now, slots, Free::default())?);
+            }
+        }
+    }
+
+    /// Every id is bound: the others are free from here on.
+    pub fn bound(&self) {
+        let chunks = {
+            let _order = Order::enter(Level::Table);
+            *self.chunks.lock()
+        };
+        for n in 0..chunks {
+            let all_free = {
+                let _order = Order::enter(Level::Chunk);
+                let chunk = self.chunk(n).expect("it is in the table");
+                let mut free = chunk.free.lock();
+                // The lowest is given out first.
+                let first = (n * Self::IDS).max(1);
+                for id in (first..(n + 1) * Self::IDS).rev() {
+                    self.free_in(&mut free, n, id as u32, |slot| {
+                        (slot == Slot::Reserved).then_some(())
+                    });
+                }
+                free.count == Self::usable(n)
+            };
+            if all_free {
+                self.tell_of_two(n);
+            }
+        }
     }
 
     /// Whether chunks may be left for [`ExtentTable::shrink`], by a release or
@@ -332,35 +533,82 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
         let (was, all_free) = {
             let _order = Order::enter(Level::Chunk);
             let mut free = self.chunk(n)?.free.lock();
-            let was = self.slot(id, |slot| {
-                let was = held(Slot::read(slot))?;
-                Slot::Free { next: free.first }.write(slot);
-                Some(was)
-            })??;
-            free.first = id;
-            free.count += 1;
-            if free.count == 1 {
-                self.with_free[n / 64].fetch_or(1 << (n % 64), Relaxed);
-            }
+            let was = self.free_in(&mut free, n, id, held)?;
             (was, free.count == Self::usable(n))
         };
-        // Of two that become free at once, whoever looks last sees both. If the
-        // one above them goes meanwhile, `shrink` looks at them after that.
         if all_free {
-            let top = if self.all_free(n + 1) { n + 1 } else { n };
-            let two = top > n || n > 0 && self.all_free(n - 1);
-            if two && !self.in_table(top + 1) {
-                self.may_shrink.store(true, Relaxed);
-            }
+            self.tell_of_two(n);
         }
         Some(was)
+    }
+
+    /// The same with the chunk's lock held, and what may be left for `shrink`
+    /// not told.
+    fn free_in<R>(
+        &self,
+        free: &mut Free,
+        n: usize,
+        id: u32,
+        held: impl FnOnce(Slot) -> Option<R>,
+    ) -> Option<R> {
+        let (was, marked) = self.slot(id, |slot| {
+            let found = Slot::read(slot);
+            let was = held(found)?;
+            Slot::Free { next: free.first }.write(slot);
+            Some((was, matches!(found, Slot::Marked(_))))
+        })??;
+        free.first = id;
+        free.count += 1;
+        free.marked -= usize::from(marked);
+        if free.count == 1 {
+            self.with_free[n / 64].fetch_or(1 << (n % 64), Relaxed);
+        }
+        Some(was)
+    }
+
+    /// Called after the last id of chunk `n` became free, with no lock held. Of
+    /// two that become free at once, whoever looks last sees both. If the one
+    /// above them goes meanwhile, `shrink` looks at them after that.
+    fn tell_of_two(&self, n: usize) {
+        let top = if self.all_free(n + 1) { n + 1 } else { n };
+        let two = top > n || n > 0 && self.all_free(n - 1);
+        if two && !self.in_table(top + 1) {
+            self.may_shrink.store(true, Relaxed);
+        }
     }
 
     /// Adds a chunk above the others, with the table's lock held, and takes
     /// its first id.
     fn grow(&self, chunks: &mut usize) -> io::Result<u32> {
         let n = *chunks;
-        let slots = Self::new_slots(n)?;
+        let first = n * Self::IDS;
+        let slots = Self::new_slots(n, |id| match id {
+            0 => Slot::Reserved,
+            _ if id + 1 == first + Self::IDS => Slot::Free { next: 0 },
+            _ => Slot::Free {
+                next: id as u32 + 1,
+            },
+        })?;
+        let free = Free {
+            first: first.max(1) as u32,
+            count: Self::usable(n),
+            marked: 0,
+        };
+        let _order = Order::enter(Level::Chunk);
+        // Taken before another thread can empty the chunk.
+        let mut free = self.add_chunk(chunks, slots, free)?;
+        Ok(self.pop_from(&mut free).expect("a new chunk has free ids"))
+    }
+
+    /// Adds a chunk above the others, with the table's lock held and
+    /// [`Level::Chunk`] entered. Gives its lock.
+    fn add_chunk(
+        &self,
+        chunks: &mut usize,
+        slots: Slots,
+        list: Free,
+    ) -> io::Result<MutexGuard<'_, Free>> {
+        let n = *chunks;
         let part = &self.directory[n / PART];
         if part.get().is_none() {
             let mut new = Vec::new();
@@ -372,37 +620,25 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
             let _ = part.set(new.into_boxed_slice());
         }
         let chunk = self.chunk(n).expect("its part is there");
-        let _order = Order::enter(Level::Chunk);
         let mut free = chunk.free.lock();
-        *free = Free {
-            first: (n * Self::IDS).max(1) as u32,
-            count: Self::usable(n),
-        };
+        *free = list;
         for group in &chunk.groups {
             let _order = Order::enter(Level::Slot);
             *group.lock() = Some(slots.clone());
         }
-        self.with_free[n / 64].fetch_or(1 << (n % 64), Relaxed);
+        if free.count > 0 {
+            self.with_free[n / 64].fetch_or(1 << (n % 64), Relaxed);
+        }
         *chunks += 1;
-        // Taken before another thread can empty the chunk.
-        Ok(self.pop_from(&mut free).expect("a new chunk has free ids"))
+        Ok(free)
     }
 
-    /// The slots of chunk `n`, all free and in order. Id 0 is no one's.
-    fn new_slots(n: usize) -> io::Result<Slots> {
+    /// The slots of chunk `n`, with what `slot` gives for each id.
+    fn new_slots(n: usize, slot: impl Fn(usize) -> Slot) -> io::Result<Slots> {
         let first = n * Self::IDS;
         let mut slots = Vec::new();
         slots.try_reserve_exact(Self::IDS)?;
-        slots.extend((first..first + Self::IDS).map(|id| {
-            let slot = match id {
-                0 => Slot::Reserved,
-                _ if id + 1 == first + Self::IDS => Slot::Free { next: 0 },
-                _ => Slot::Free {
-                    next: id as u32 + 1,
-                },
-            };
-            AtomicU64::new(slot.encode())
-        }));
+        slots.extend((first..first + Self::IDS).map(|id| AtomicU64::new(slot(id).encode())));
         Ok(Arc::new(slots.into_boxed_slice()))
     }
 
@@ -494,6 +730,14 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Drop
 impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
     ExtentTable<GROUP, GROUPS, CHUNKS>
 {
+    /// A release while no capture has the turn.
+    pub fn release(&self, id: ExtentId) -> Option<Place> {
+        match self.release_or_mark(id, |_| panic!("it is marked"))? {
+            Released::Free(place) => Some(place),
+            Released::Marked => unreachable!(),
+        }
+    }
+
     /// Checks the table against itself while nothing else uses it: each id is
     /// on its chunk's list or in use, never both or neither. Gives how many
     /// are in use, and how many chunks there are.
@@ -507,6 +751,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
                 continue;
             };
             let free = chunk.free.lock();
+            assert_eq!(free.marked, self.marked_in(n), "chunk {n}");
             let mut groups = chunk.groups.iter().map(|group| group.lock().is_some());
             assert!(groups.all(|there| there == (n < chunks)), "chunk {n}");
             if n >= chunks {
@@ -541,6 +786,15 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>
             "two free chunks at the top, and nobody is told"
         );
         (in_use, chunks)
+    }
+
+    fn marked_in(&self, n: usize) -> usize {
+        let ids = n * Self::IDS..(n + 1) * Self::IDS;
+        let marked = |id: &usize| {
+            let slot = self.slot(*id as u32, Slot::read);
+            matches!(slot, Some(Slot::Marked(_)))
+        };
+        ids.filter(marked).count()
     }
 }
 
@@ -593,9 +847,11 @@ mod tests {
         ] {
             assert_eq!(slot.encode(), bits, "{slot:?}");
             assert_eq!(Slot::decode(bits), slot);
-            if let Slot::At(_) = slot {
+            if let Slot::At(place) = slot {
                 assert_eq!(bits & MARK, 0);
-                assert_eq!(Slot::decode(bits | MARK), slot, "a mark keeps the location");
+                let marked = Slot::Marked(place);
+                assert_eq!(marked.encode(), bits | MARK, "it keeps the location");
+                assert_eq!(Slot::decode(bits | MARK), marked);
             }
         }
         assert_eq!(Place::MAX_SEGMENT, 0x7fff_fffe);
@@ -723,6 +979,95 @@ mod tests {
             .collect();
         again.sort_unstable();
         assert_eq!(again, [1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    fn mark(table: &Small, id: u32) -> bool {
+        let mut marked = None;
+        let released = table.release_or_mark(ExtentId(id), |place| marked = Some(place));
+        assert_eq!(released, marked.map(|_| Released::Marked));
+        assert_eq!(marked.unwrap_or(place(id)), place(id));
+        marked.is_some()
+    }
+
+    #[test]
+    fn an_id_released_during_a_capture_is_kept_until_the_sweep() {
+        let table = Small::new();
+        (1..32).for_each(|id| assert_eq!(add(&table), id));
+        table.start_marking();
+        for id in [3, 8, 9, 10, 11, 12, 13, 14, 15, 31] {
+            assert!(mark(&table, id));
+            assert!(!mark(&table, id), "released twice");
+            assert_eq!(at(&table, id), None, "no entry names it");
+            let captured = table.locate_captured(ExtentId(id), |place| place);
+            assert_eq!(captured, Some(place(id)));
+        }
+        assert_eq!(table.locate_captured(ExtentId(32), |place| place), None);
+        drop(table.take(|_| true).unwrap());
+        assert_eq!(add(&table), 32, "none of them is given out");
+        assert!(!mark(&table, 50), "it is no one's");
+        let mut freed = Vec::new();
+        table.sweep(|place| freed.push(place.offset()));
+        assert_eq!(freed, [3, 8, 9, 10, 11, 12, 13, 14, 15, 31]);
+        assert_eq!(table.check(), (22, 5));
+        assert_eq!(table.locate_captured(ExtentId(3), |place| place), None);
+        assert_eq!(table.release(ExtentId(4)), Some(place(4)), "free at once");
+        assert_eq!([add(&table), add(&table)], [4, 3]);
+        table.sweep(|_| panic!("nothing was marked"));
+    }
+
+    #[test]
+    fn a_sweep_tells_of_the_chunks_it_leaves_free() {
+        let table = Small::new();
+        (1..32).for_each(|id| assert_eq!(add(&table), id));
+        table.start_marking();
+        (8..32).for_each(|id| assert!(mark(&table, id)));
+        assert!(!table.take_may_shrink());
+        table.shrink();
+        assert_eq!(table.check(), (31, 4), "a marked id keeps its chunk");
+        table.sweep(|_| {});
+        assert!(table.take_may_shrink());
+        table.shrink();
+        assert_eq!(table.check(), (7, 2));
+    }
+
+    #[test]
+    fn ids_are_bound_before_any_is_free() {
+        let table = Small::new();
+        for id in [42, 5, 43, 20] {
+            table.bind(ExtentId(id), place(id), |_| true).unwrap();
+            // As the thread that returns chunks does meanwhile.
+            table.shrink();
+            assert!(!table.take_may_shrink());
+        }
+        for (id, kind) in [
+            (0, io::ErrorKind::InvalidData),
+            (5, io::ErrorKind::InvalidData),
+            (64, io::ErrorKind::OutOfMemory),
+            (u32::MAX, io::ErrorKind::OutOfMemory),
+        ] {
+            let refused = table.bind(ExtentId(id), place(1), |_| true).unwrap_err();
+            assert_eq!(refused.kind(), kind, "{id}");
+        }
+        let refused = table.bind(ExtentId(50), place(1), |_| false).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::OutOfMemory);
+        table.bound();
+        assert_eq!(table.check(), (4, 6));
+        assert!(!table.take_may_shrink(), "the top one is in use");
+        assert_eq!(
+            [42, 5, 43, 20].map(|id| at(&table, id)),
+            [42, 5, 43, 20].map(|id| Some(place(id)))
+        );
+        let first: Vec<u32> = (0..8).map(|_| add(&table)).collect();
+        assert_eq!(first, [1, 2, 3, 4, 6, 7, 8, 9]);
+        table.release(ExtentId(42)).unwrap();
+        table.release(ExtentId(43)).unwrap();
+        assert!(table.take_may_shrink());
+        table.shrink();
+        assert_eq!(table.check().1, 4, "and one that is free");
+
+        let empty = Small::new();
+        empty.bound();
+        assert_eq!(empty.check(), (0, 0));
     }
 
     #[test]
@@ -965,7 +1310,7 @@ mod tests {
 
     #[test]
     fn it_takes_little_more_than_its_slots() {
-        assert_eq!(size_of::<Chunk<256>>(), 24 + 256 * 16);
+        assert_eq!(size_of::<Chunk<256>>(), 32 + 256 * 16);
         assert_eq!(<ExtentTable>::CHUNK_BYTES, 65_536 * 8 + 32);
         assert_eq!(<ExtentTable>::new().bytes(), 2048 * 24 + 8192);
     }
@@ -1251,6 +1596,48 @@ mod loom_tests {
             if taken.is_none() {
                 use_one(&table, 7);
             }
+        });
+    }
+
+    /// The sweep comes to the chunk before the release or after it. No mark is
+    /// left behind it, and the id is free once.
+    #[test]
+    fn a_release_against_the_sweep() {
+        explore(|| {
+            let table = table::<2, 1, 2>(3);
+            table.start_marking();
+            let other = table.clone();
+            let release = thread::spawn(move || {
+                let marked = other.release_or_mark(ExtentId(3), |_| {}).unwrap();
+                marked == Released::Marked
+            });
+            assert!(table.release_or_mark(ExtentId(1), |_| {}).is_some());
+            let mut swept = Vec::new();
+            table.sweep(|place| swept.push(place.offset()));
+            let marked = release.join().unwrap();
+            assert_eq!(swept, if marked { vec![1, 3] } else { vec![1] });
+            assert_eq!(table.check(), (1, 2));
+        });
+    }
+
+    /// The id that the capture froze is where it was until the sweep, whoever
+    /// releases it and takes ids meanwhile.
+    #[test]
+    fn a_capture_finds_an_id_that_is_released() {
+        explore_up_to(Some(3), || {
+            let table = table::<2, 1, 2>(2);
+            table.start_marking();
+            let (releases, takes) = (table.clone(), table.clone());
+            let release = thread::spawn(move || {
+                releases.release_or_mark(ExtentId(1), |_| {}).unwrap();
+            });
+            let take = thread::spawn(move || add(&takes, 7));
+            assert_eq!(table.locate_captured(ExtentId(1), |at| at), Some(place(1)));
+            table.sweep(|at| assert_eq!(at, place(1)));
+            release.join().unwrap();
+            let taken = take.join().unwrap();
+            assert_eq!(table.locate(taken, |at| at), Some(place(7)));
+            assert_eq!(table.check().0, 2);
         });
     }
 

@@ -277,6 +277,15 @@ mod bench {
         }
     }
 
+    /// For a store that is to hold this many bytes of records. A segment can be left
+    /// half empty by a long record that does not fit. The store keeps an open file for
+    /// each segment that its bound has room for, so it is no larger than that.
+    fn options_for(bytes: u64, segment_len: u32) -> Options {
+        let mut options = Options::new(2 * bytes + 8 * u64::from(segment_len));
+        options.segment_len = segment_len;
+        options
+    }
+
     fn fill(store: &DiskStore, sizes: &Sizes, bytes: u64, page: u32, rng: &mut StdRng) -> Records {
         let mut noise = vec![0u8; 2 * store.max_payload() as usize];
         rng.fill_bytes(&mut noise);
@@ -494,8 +503,8 @@ mod bench {
             .tempdir_in(&run.dir)
             .unwrap();
         let dir = made.path();
-        let mut options = Options::new(u64::MAX);
-        options.segment_len = run.segment_mib << 20;
+        let all_bytes = (run.gib * f64::from(1 << 30)) as u64;
+        let mut options = options_for(all_bytes, run.segment_mib << 20);
         options.reads.threads = run.threads;
         options.reads.admitted = run.admitted;
         options.reads.bytes = run.budget_mib << 20;
@@ -512,7 +521,7 @@ mod bench {
             run.segment_mib
         );
         let mut rng = StdRng::seed_from_u64(7);
-        let bytes = (run.gib * f64::from(1 << 30)) as u64 / if run.snapshots > 0 { 2 } else { 1 };
+        let bytes = all_bytes / if run.snapshots > 0 { 2 } else { 1 };
         let records = Arc::new(fill(&store, &sizes, bytes, page, &mut rng));
         let others = Arc::new(match run.snapshots {
             0 => Records {
@@ -673,8 +682,8 @@ mod bench {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("tier");
                 std::fs::create_dir(&path).unwrap();
-                let mut options = Options::new(u64::MAX);
-                options.segment_len = 5 << 20;
+                let bytes = filled.iter().map(|(mib, _)| mib << 20).sum();
+                let options = options_for(bytes, 5 << 20);
                 let store =
                     DiskStore::new(TierDir::create(&path).unwrap(), options, |_| true).unwrap();
                 let mut rng = StdRng::seed_from_u64(7);
@@ -773,8 +782,7 @@ mod bench {
         #[test]
         fn all_reads_end_when_records_of_a_kind_run_out() {
             let dir = tempfile::tempdir().unwrap();
-            let mut options = Options::new(u64::MAX);
-            options.segment_len = 5 << 20;
+            let options = options_for(5 << 20, 5 << 20);
             let store = DiskStore::new(TierDir::create(dir.path()).unwrap(), options, |_| true);
             let (store, sizes) = (store.unwrap(), Sizes::of("1024"));
             let mut rng = StdRng::seed_from_u64(7);

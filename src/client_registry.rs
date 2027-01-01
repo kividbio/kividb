@@ -1046,11 +1046,37 @@ static URING_WORKERS: AtomicUsize = AtomicUsize::new(0);
 /// Open files kept for everything but clients: Redis's 32, about twice what
 /// the tokio loop holds. io_uring holds 7 more, and 7 a worker (its ring,
 /// epolls, eventfd and listener), so it keeps 8 more and 8 a worker.
+///
+/// On top come the files of the storage tier ([`reserve_tier_files`]).
 fn reserved_fds() -> usize {
-    match URING_WORKERS.load(Ordering::Relaxed) {
+    let own = match URING_WORKERS.load(Ordering::Relaxed) {
         0 => 32,
         workers => workers.saturating_mul(8).saturating_add(40),
+    };
+    own.saturating_add(TIER_FILES.load(Ordering::Relaxed))
+}
+
+/// The most files the storage tier has open, 0 without one.
+static TIER_FILES: AtomicUsize = AtomicUsize::new(0);
+
+/// Keeps so many open files for the storage tier, and not for clients: raises the
+/// open-file limit for them, or lowers `maxclients` to what fits beside them. `Err`
+/// when not even one client would fit: nothing is kept then that was not before.
+#[cfg(unix)]
+pub fn reserve_tier_files(files: usize) -> Result<(), String> {
+    reserve_fitting(files, fit_to_limit)
+}
+
+#[cfg(unix)]
+fn reserve_fitting(files: usize, fit: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock();
+    let before = TIER_FILES.load(Ordering::Relaxed);
+    if before >= files {
+        return Ok(());
     }
+    TIER_FILES.store(files, Ordering::Relaxed);
+    fit().inspect_err(|_| TIER_FILES.store(before, Ordering::Relaxed))
 }
 
 /// How many of `max` clients a soft open-file limit of `soft` leaves room
@@ -1114,6 +1140,10 @@ pub fn clients_that_fit(max: usize) -> std::io::Result<usize> {
 /// limit can't be read.
 pub fn fit_max_clients(uring_workers: usize) -> Result<(), String> {
     URING_WORKERS.store(uring_workers, Ordering::Relaxed);
+    fit_to_limit()
+}
+
+fn fit_to_limit() -> Result<(), String> {
     let max = max_clients();
     let reserved = reserved_fds();
     let fits = clients_that_fit(max).map_err(|e| format!("Can't read the open-file limit: {e}"))?;
@@ -1861,6 +1891,24 @@ impl Drop for BlockedIn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn files_that_did_not_fit_are_not_reserved() {
+        // Other tests may reserve meanwhile, but none gets as many.
+        const MORE: usize = usize::MAX / 2;
+        for _ in 0..2 {
+            // As in `fit_to_limit`, they count while it looks. Nobody else reserves
+            // then.
+            let refused = reserve_fitting(MORE, || {
+                assert_eq!(TIER_FILES.load(Ordering::Relaxed), MORE);
+                assert!(reserved_fds() > MORE);
+                Err("no room".into())
+            });
+            assert_eq!(refused, Err("no room".into()));
+            assert!(TIER_FILES.load(Ordering::Relaxed) < MORE);
+        }
+    }
 
     #[test]
     fn slots_stop_at_the_limit_and_come_back_when_dropped() {

@@ -136,14 +136,34 @@ The replica applier follows the same rule.
 | --- | --- | --- |
 | `<tier>/identity` | Tier id (16 bytes), record-hash seed (8 bytes), segment-number limit (u64, exclusive), format version, CRC32C | For the life of the tier. Written under a temporary name, synced and renamed into place, and its directory synced, before the first segment exists, and again each time the limit is raised by 1,024. The tier id and seed never change (Accepted) |
 | `<tier>/seg-<number>.dat` | Segment header and record batches | No slot points into it, no pin is held, and compaction does not hold it; then the tier unlinks it. Other links keep the file |
-| `<tier>/<capture directory>/` | One hard link per segment the capture named; a snapshot's directory also holds its manifest | A snapshot's: until the engine reports a later checkpoint installed (`installed`, design §10.4). A full sync's or backup's: until it ends, and at start |
-| Manifest (in a snapshot's directory) | Tier id, seed, format, each segment the snapshot names with its number and its logical end, CRC32C | With its directory |
+| `<tier>/capture-<number>.tmp/`, `<tier>/snap-<number>/` | A capture's directory, and a snapshot's. One hard link per segment the capture named; a snapshot's directory also holds its manifest | A snapshot's: until the engine reports a later checkpoint installed (`installed`, design §10.4). A full sync's or backup's: until it ends, and at start |
+| Manifest (in a snapshot's directory) | Tier id, seed, format, the snapshot's number, its highest extent id, each segment the snapshot names with its number and its logical end, CRC32C (§2.1.1) | With its directory |
 | Spill file (engine, data directory) | The capture's resolved locations, 12 bytes a key on disk | Unnamed, so it goes when the capture ends |
 
-- Names come from numbers, never from user input (Proposed). A capture directory has a temporary name until a snapshot's is renamed into place (§7.2), and a new or reused segment file has one until its header is synced (§3.2).
+- Names come from numbers, never from user input (Proposed). Captures and snapshots take theirs from the same limit as segments, so a snapshot's number is higher than that of any published before, after a start too. A snapshot gets its own number when it is published, one at a time.
+- A capture's directory is made with its first link, or when it is published: taking the turn waits for no disk.
+- A capture directory has a temporary name until a snapshot's is renamed into place (§7.2), and a new or reused segment file has one until its header is synced (§3.2).
 - Capture directories are inside the tier directory, because hard links cannot cross filesystems (Proposed).
 - A start that finds segments but no identity file refuses to load rather than draw a new seed (Accepted).
 - **A segment's logical end** in the manifest is the end of its synced records when the snapshot was taken (Accepted). It is not the file's length: records appended after the capture lie past it in the same file, and a reused file can be longer (§2.4).
+
+#### 2.1.1 Manifest
+
+`<tier>/snap-<number>/manifest`, little-endian:
+
+| Field | Bytes |
+| --- | ---: |
+| Magic `KIVMAN01` | 8 |
+| Format version (u32) | 4 |
+| Number of segments (u32) | 4 |
+| Tier id | 16 |
+| Record-hash seed (u64) | 8 |
+| The snapshot's number (u64) | 8 |
+| The highest extent id it names (u32), 0 for none; reserved zero (u32) | 8 |
+| For each segment, from the lowest number: its number (u64), its logical end (u32), reserved zero (u32) | 16 each |
+| CRC32C over everything before it | 4 |
+
+A start checks all of it against the identity file and the directory's name. It is read whole, 16 bytes a segment, unless it is longer than one with every number below the identity file's limit. `bind` refuses an id above the highest one, before the extent table grows for it.
 
 ### 2.2 Segment header
 
@@ -219,7 +239,7 @@ Append alignment is a checked common multiple of the read and write requirements
 **Other rules.**
 - Metadata may use buffered I/O on separate files. Overlapping buffered and direct data I/O needs an explicit coherence protocol.
 - Handle EINTR, and short or zero reads and writes, explicitly. Direct-I/O retries keep alignment, or fail or quarantine.
-- File handles are bounded, and handles used by in-flight operations are kept (§5).
+- File handles are bounded, and handles used by in-flight operations are kept (§5). Every segment in use has its file open, so a tier has as many as `maxdisk` has segments, and 32 for the rest. The segments of a start that are shorter than a new one count beside those that `maxdisk` still has room for. They are kept apart from those of clients: the open-file limit is raised for them, or `maxclients` is lowered to what fits beside them, and a start that leaves no room for a client fails with an error that says so. A load that goes past `maxdisk` can need more: an `append` that cannot make its segment then fails, and the value stays in memory.
 
 ## 3. Lifecycles
 
@@ -244,7 +264,7 @@ Append alignment is a checked common multiple of the read and write requirements
 - `release` is called once per record, when no entry names it. A held block let go of by its last holder never calls it.
 - A record in flight is installed only once it is synced. If its sync fails, it takes the never-installed path (Accepted, design §7.2, §7.3). It is not released before a `durable` call that names it has answered (Accepted, #1258).
 - Compaction may move the slot of a record in flight or named; the id stays (§6.4).
-- An id is marked only while a capture holds the turn, from before its freeze until its resolution ends. The sweep after resolution frees every marked slot, and the next capture waits for it. A release takes its chunk's lock, then its slot's lock, to mark or free the slot, and the sweep starts only after marking is cleared (the locks are Accepted, design §2; the order against marking is Proposed, design §5). Under that contract no mark is left behind a finished sweep; Loom validation of it is a gate.
+- An id is marked only while a capture holds the turn, from before its freeze until its resolution ends. The sweep after resolution frees every marked slot, and the next capture waits for it. A release takes its chunk's lock, then its slot's lock, to mark or free the slot, and the sweep starts only after marking is cleared (the locks are Accepted, design §2; the order against marking is in design §5). Under that contract no mark is left behind a finished sweep, which Loom's models show for the orders they run.
 - Free ids sit on per-chunk lists threaded through their own slots. A release allocates nothing.
 - Every change to a slot's 8 bytes happens under its slot lock; freeing an id, taking one or moving its slot also holds its chunk's lock first (Accepted, design §2).
 - The table grows only in `append`, which refuses (`OutOfMemory`) when no id can be had; the value then stays in memory. Top chunks whose ids are all free are returned in the background, but for the lowest of them (design §5).
@@ -288,7 +308,7 @@ Append alignment is a checked common multiple of the read and write requirements
    -> Resolving: resolve(id) for each frozen id: pin, link once per segment, unpin; location to the spill file
    -> resolved(): Sweeping (marked slots freed chunk by chunk) -> the turn passes on
    -> Streaming: a checkpoint writes locations; a full sync or backup reads through its links
-   -> finish(outcome)
+   -> publish() for a checkpoint; the others end when they are dropped
    -> a published checkpoint: engine installs the dump -> installed(snapshot): the snapshot directories before it go
 ```
 
@@ -463,9 +483,10 @@ A full sync or backup takes the turn and the cut, without `CHECKPOINT_LOCK`, res
 ### 7.3 Capture rules
 
 - **One at a time.** One capture resolves at a time. The turn covers the freeze, the resolution and the sweep, and the next capture waits for the sweep (Accepted).
-- **From marking to the sweep (Proposed).** Taking the turn sets the marking state before the cut. A release marks or frees its slot under its chunk's lock, then its slot's lock. `resolved` clears the marking state before the first chunk and passes the turn on after the last (design §5). Loom validation is a gate.
+- **From marking to the sweep.** Taking the turn sets the marking state before the cut. A release marks or frees its slot under its chunk's lock, then its slot's lock. `resolved` clears the marking state before the first chunk and passes the turn on after the last (design §5).
 - **Inside a write.** A caller inside a write (a `SAVE` in a `MULTI`) only tries the turn, and is told that a capture is in progress (Accepted).
-- **Links.** A capture links each segment it names once, while that segment is pinned (Accepted).
+- **Links.** A capture links each segment it names once, while that segment is pinned (Accepted). It notes the segment's synced end with the link, which is the end in the manifest: what it names was synced before its cut.
+- **Room.** A file's room is shared by the segment and by every directory that links it, and comes back with the last of them. A manifest takes its room also at the bound, since its snapshot is what lets the ones before go.
 - **Spill.** Every capture writes its resolved locations to its spill file, 12 bytes a key on disk, never to a list in memory (Accepted). The spill writer's bounded queue bounds the memory, and each part is checked as it is read back, as today.
 - **Failure.** A failed link or spill write fails the capture, which then drops its links and ends resolution with its sweep (Proposed).
 - **Streaming failure.** A failed read through a link (a damaged record, an I/O error, a deadline) ends a full sync or backup: the full sync is dropped and the replica syncs again, the backup fails, and its links are dropped. Wrong bytes are never streamed and a damaged record is never skipped (Proposed). The error names the key, so that an operator can delete or rewrite it (Accepted).
@@ -552,7 +573,7 @@ The design's guarantees, numbered, each with its planned test and the engine des
 | I8 | A record is checked against the key it was written for. `RENAME`, `RENAMENX` and `MOVE` carry its identity; `COPY` promotes; `SWAPDB` moves database identities; the seed never changes | Renames across TTL changes, snapshots, `SWAPDB` and restart; `COPY` promoting; a start without the identity file refuses (1, 4) |
 | I9 | Segment numbers never repeat, across restarts too: a number is used only below a limit already durable in the identity file. A file is reused only while the module holds its only link, and what a crash leaves is unlinked, never reused | Restart numbering, with a segment newer than the manifest unlinked before a second crash; a crash or failure at each step of raising the limit; a number at or above the limit refuses the load; overflow; leftovers never reused, also when their unlink failed; reuse against snapshot links (1, 4) |
 | I10 | The capture turn is taken before the freeze and covers resolution and the sweep; streaming never resolves ids; cancellation in either phase drops links and ends resolution with its sweep | Overlapping checkpoints, full syncs and backups; a slow full sync while checkpoints and reuse go on; cancellation (4) |
-| I11 | A snapshot directory is removed only at `installed` for a later checkpoint. Until then every snapshot a start might find keeps its directory, manifest, links and AOF; a failed checkpoint, `finish` with a published outcome and a start that loaded another candidate remove none | A failed sync after the directory's rename and after the dump's; restarts choosing either; repeated restarts and failed checkpoints before one is installed, with the AOF on (checkpoint requested after `started()`) and off (kept until the next save); a kill between the dump's rename and its sync, a start, then a power cut, with the engine's data directory and the tier directory on separate filesystems: the next start loads whichever dump it finds; a crash between the installation and the removal (4) |
+| I11 | A snapshot directory is removed only at `installed` for a later checkpoint. Until then every snapshot a start might find keeps its directory, manifest, links and AOF; a failed checkpoint, `publish` and a start that loaded another candidate remove none | A failed sync after the directory's rename and after the dump's; restarts choosing either; repeated restarts and failed checkpoints before one is installed, with the AOF on (checkpoint requested after `started()`) and off (kept until the next save); a kill between the dump's rename and its sync, a start, then a power cut, with the engine's data directory and the tier directory on separate filesystems: the next start loads whichever dump it finds; a crash between the installation and the removal (4) |
 | I12 | `maxdisk` counts each file once; after `started()` demotion stops at the reserve under `maxdisk`; before it, during a start or a replica's full-sync load, at the reserve on the filesystem, and passing `maxdisk` is logged; space is reclaimed by holder. At the bound compaction's output fits in the room of its round, and takes segments snapshots link only with the AOF on, and never one a full sync or backup links | Files counted once, a leftover whose unlink failed included; a checkpoint publishes at the bound; rounds at `maxdisk` with the AOF on, with snapshot-linked victims and the tier never above `maxdisk`; with it off, only files the tier alone links taken; segments a full sync or a backup links left out; free space down to the reserve during replay, where the start completes or fails with every needed file kept; demotion during `RESTORE` and slot import stopping at the normal bound; capture cancellation after the timeout (3, 4) |
 | I13 | Outside a load the extent table allocates only in `append`, which may refuse; at a load `bind` also allocates the chunks the snapshot's ids need. All of it counts against `maxmemory` | Id exhaustion refused before writing; memory-limit tests (1, 4) |
 | I14 | Operation resources are released only at terminal state, never by dropping a submitted operation's ticket; one delivery or discard | Loom bundle model; fault tests with late completion and drops in every state (2) |

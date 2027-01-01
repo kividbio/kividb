@@ -352,6 +352,13 @@ impl SegmentStore for MemoryStore {
             disk_bytes: table.live_bytes + table.published_bytes,
             table_bytes: (table.slots.capacity() * size_of::<Option<Arc<Kept>>>()) as u64,
             snapshots: table.published.len() as u64,
+            snapshot_bytes: {
+                let held = table.published.values().flatten();
+                let each: HashMap<_, _> = held
+                    .map(|(at, record)| (at, record.payload.len() as u64))
+                    .collect();
+                each.values().sum()
+            },
             ..TierStats::default()
         }
     }

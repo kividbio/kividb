@@ -166,6 +166,10 @@ pub struct TierStats {
     /// that it is not settled which of them the next would find: a checkpoint
     /// settles it.
     pub snapshots: u64,
+    /// The bytes of the files of records that those hold, each file once, and also
+    /// when the store itself has it. 0 says that no snapshot names a record: what a
+    /// start that was given none of them may let go of.
+    pub snapshot_bytes: u64,
 }
 
 /// The disk module, as the engine sees it.
