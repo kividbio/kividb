@@ -453,6 +453,23 @@ fn note_refusal(repl_state: &ReplState, my_generation: u64, reason: &str) {
     }
 }
 
+/// The dataset stands at no point of the stream that is known: the next session asks for
+/// all of it. False, and nothing changed, if another session has superseded this one:
+/// the position is that one's.
+///
+/// Under the locks a new epoch is claimed with and a dataset put in place, in the order
+/// a promotion takes them. They may be held for a cut of the write gate: called with no
+/// gate held.
+fn lose_position(repl_state: &ReplState, my_generation: u64) -> bool {
+    let _commit = repl_state.dataset_commit.lock();
+    let _applying = repl_state.apply_lock.lock();
+    if repl_state.generation() != my_generation {
+        return false;
+    }
+    repl_state.set_resync_point(None);
+    true
+}
+
 /// Await `fut`, giving up if it takes longer than `timeout` or if this task is
 /// superseded in the meantime.
 ///
@@ -1773,14 +1790,22 @@ async fn run_replication_session(
                     )
                 };
             }
+            // Where the dataset stands is no longer known to be a point in the stream:
+            // resync in full. With no gate nor lock held.
             let not_applied = |e: Box<dyn std::error::Error>| {
-                // Where the dataset stands is no longer known to
-                // be a point in the stream: resync in full.
-                repl_state.set_resync_point(None);
-                match e.downcast::<crate::replication::keydb::Unfollowable>() {
-                    Ok(why) => SessionError::Unfollowable(why.0),
-                    Err(e) => SessionError::Link(e.to_string()),
+                if !lose_position(repl_state, my_generation) {
+                    log_info!(
+                        "Replication: Command stream from {addr} superseded (epoch \
+                         {my_generation}) — dropping connection"
+                    );
+                    return Ok(SessionEnd::Superseded);
                 }
+                Err(
+                    match e.downcast::<crate::replication::keydb::Unfollowable>() {
+                        Ok(why) => SessionError::Unfollowable(why.0),
+                        Err(e) => SessionError::Link(e.to_string()),
+                    },
+                )
             };
             // Values may be on disk: what comes next has its own read before the gate
             // and the lock below are taken, as the disk may take its time. A turn ends
@@ -1815,19 +1840,7 @@ async fn run_replication_session(
                         let whole = transaction.as_ref().map(|whole| &whole.commands[..]);
                         match read_before_turn(store, selected_db, whole, &repl_buf[head..]).await {
                             Ok(pins) => pins,
-                            Err(e) => {
-                                // The position is another session's to let go of, if
-                                // this node was pointed elsewhere meanwhile.
-                                let _applying = repl_state.apply_lock.lock();
-                                if repl_state.generation() != my_generation {
-                                    log_info!(
-                                        "Replication: Command stream from {addr} superseded \
-                                         (epoch {my_generation}) — dropping connection"
-                                    );
-                                    return Ok(SessionEnd::Superseded);
-                                }
-                                return Err(not_applied(e.into()));
-                            }
+                            Err(e) => return not_applied(e.into()),
                         }
                     }
                     false => Default::default(),
@@ -1871,6 +1884,8 @@ async fn run_replication_session(
                 let mut marker: Option<usize> = None;
                 // The disk had no time for the command the turn ended before.
                 let mut not_yet = false;
+                // Why one could not be applied.
+                let mut failed: Option<Box<dyn std::error::Error>> = None;
                 let parse_pos = match transaction {
                     Some(whole) => {
                         // As `EXEC` runs on the master: alone, so that no
@@ -1884,7 +1899,10 @@ async fn run_replication_session(
                         for cmd in whole.commands {
                             // One whose value went to disk since waits for it here,
                             // for one read: what was applied before it stays.
-                            applied!(cmd).map_err(not_applied)?;
+                            if let Err(e) = applied!(cmd) {
+                                failed = Some(e);
+                                break;
+                            }
                         }
                         whole.len
                     }
@@ -1946,7 +1964,8 @@ async fn run_replication_session(
                                     not_yet = true;
                                     break;
                                 }
-                                return Err(not_applied(e));
+                                failed = Some(e);
+                                break;
                             }
                             busy = None;
                             parse_pos += consumed;
@@ -1962,6 +1981,12 @@ async fn run_replication_session(
                         parse_pos
                     }
                 };
+                if let Some(e) = failed {
+                    drop(_applying);
+                    drop(_gate);
+                    drop(_alone);
+                    return not_applied(e);
+                }
                 if let Some(consumed) = marker {
                     // Told the cluster layer here, every command before it
                     // applied and none after, under the lock a promotion
@@ -2014,7 +2039,9 @@ async fn run_replication_session(
             if !crate::resp::parse::can_start_command(&repl_buf)
                 || !crate::resp::parse::can_start_command(&repl_buf[transaction_scanned..])
             {
-                repl_state.set_resync_point(None);
+                if !lose_position(repl_state, my_generation) {
+                    return Ok(SessionEnd::Superseded);
+                }
                 return Err(SessionError::Link(format!(
                     "the master's stream does not read as commands from offset {applied} \
                      (it was sent from another position than this replica's) — resyncing in full"
@@ -3870,7 +3897,7 @@ mod repl_apply_env_tests {
 /// unit-test speed.
 #[cfg(test)]
 mod slave_upstream_guard_tests {
-    use super::SlaveUpstreamGuard;
+    use super::{SlaveUpstreamGuard, lose_position};
     use crate::replication::{LinkState, ReplState};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -3896,6 +3923,28 @@ mod slave_upstream_guard_tests {
         guard.mark_synced();
         assert!(up(&rs));
         assert_eq!(rs.link_state(), LinkState::Connected);
+    }
+
+    /// The position is the newest session's, whatever one before it finds out late.
+    #[test]
+    fn a_superseded_session_leaves_the_position_alone() {
+        let state = ReplState::new_master();
+        let point = |offset| {
+            Some(crate::replication::ResyncPoint {
+                repl_id: "a".repeat(40),
+                offset,
+                db: 0,
+            })
+        };
+        let first = state.begin_replication_epoch();
+        state.set_resync_point(point(1));
+        let second = state.begin_replication_epoch();
+        state.set_resync_point(point(2));
+        assert!(!lose_position(&state, first));
+        let kept = state.resync_point.lock().as_ref().map(|point| point.offset);
+        assert_eq!(kept, Some(2));
+        assert!(lose_position(&state, second));
+        assert!(state.resync_point.lock().is_none());
     }
 
     #[test]

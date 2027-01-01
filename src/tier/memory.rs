@@ -36,13 +36,13 @@ struct Table {
     /// stay.
     released: Option<HashSet<u32>>,
     published: BTreeMap<u64, Held>,
-    /// The bytes of the payloads in those.
+    /// The bytes of the payloads in those, and in `to_go`.
     published_bytes: u64,
     last_published: u64,
     /// Those of `published` whose file cannot be read.
     damaged: BTreeSet<u64>,
-    /// Those that are to go, and whose files could not be removed.
-    to_go: Vec<Published>,
+    /// Those that are to go, and whose files could not be removed, with their bytes.
+    to_go: Vec<(Published, u64)>,
     /// Of a start: ids are being bound.
     binding: Option<Held>,
     /// A start or the load of a full sync, which may go past the bound.
@@ -351,7 +351,7 @@ impl SegmentStore for MemoryStore {
             // A snapshot's are counted beside the store's own, as if each had its files.
             disk_bytes: table.live_bytes + table.published_bytes,
             table_bytes: (table.slots.capacity() * size_of::<Option<Arc<Kept>>>()) as u64,
-            snapshots: table.published.len() as u64,
+            snapshots: (table.published.len() + table.to_go.len()) as u64,
             snapshot_bytes: {
                 let held = table.published.values().flatten();
                 let each: HashMap<_, _> = held
@@ -506,24 +506,27 @@ impl Captures for MemoryStore {
         let there = tier == self.tier && table.published.contains_key(&number);
         assert!(there, "no such snapshot");
         let mut to_go = std::mem::take(&mut table.to_go);
-        let all = table.all();
-        to_go.extend(all.into_iter().filter(|one| one.number < number));
+        let all = table.all().into_iter();
+        let all = all.map(|one| (one, table.published.get(&one.number).map_or(0, bytes_of)));
+        to_go.extend(all.filter(|(one, _)| one.number < number));
         // Let go of with the table free.
         let kept = table.published.split_off(&number);
         let gone = std::mem::replace(&mut table.published, kept);
-        table.published_bytes -= gone.values().map(bytes_of).sum::<u64>();
+        table.published_bytes -= to_go.iter().map(|(_, bytes)| bytes).sum::<u64>();
         table.damaged = table.damaged.split_off(&number);
         drop(table);
         drop(gone);
         if let Some(dir) = &self.dir {
             // Tried again with the next one, or by the next start's.
-            to_go.retain(|one| {
+            to_go.retain(|(one, _)| {
                 let file = dir.join(format!("snapshot-{}", one.number));
                 crate::aof::injected_failure_for_now("tier-keeps-snapshots")
                     || std::fs::remove_file(file)
                         .is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
             });
-            self.shared.table.lock().to_go = to_go;
+            let mut table = self.shared.table.lock();
+            table.published_bytes += to_go.iter().map(|(_, bytes)| bytes).sum::<u64>();
+            table.to_go = to_go;
         }
     }
 
@@ -534,7 +537,7 @@ impl Captures for MemoryStore {
     fn published(&self) -> Vec<Published> {
         let table = self.shared.table.lock();
         // Those have lower numbers.
-        let mut all = table.to_go.clone();
+        let mut all: Vec<Published> = table.to_go.iter().map(|(one, _)| *one).collect();
         all.extend(table.all());
         all
     }
@@ -732,5 +735,37 @@ mod tests {
         let (id, is) = append(&store, b"a", b"value");
         store.release(id, is.len);
         store.release(id, is.len);
+    }
+
+    /// A snapshot counts until its file has gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_that_could_not_be_removed_counts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::recover(MemoryStore::at(dir.path()).unwrap(), None).unwrap();
+        store.bound();
+        let publish = |ids: &[ExtentId]| {
+            let capture = store.capture(CaptureKind::Checkpoint).unwrap();
+            for id in ids {
+                store.resolve(&capture, *id).unwrap();
+            }
+            store.publish(store.resolved(capture)).unwrap()
+        };
+        let may_change = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(dir.path(), mode).unwrap();
+        };
+        let counts = || (store.stats().snapshots, store.stats().disk_bytes);
+        let (a, _) = append(&store, b"a", b"value");
+        publish(&[a]);
+        let empty = publish(&[]);
+        assert_eq!(counts(), (2, 10));
+        may_change(0o500);
+        store.installed(empty);
+        may_change(0o700);
+        assert_eq!(counts(), (2, 10));
+        store.installed(publish(&[]));
+        assert_eq!(counts(), (1, 5));
     }
 }

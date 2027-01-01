@@ -1825,7 +1825,12 @@ fn a_replica_applies_writes_to_values_on_disk_once() {
             assert_eq!(info(&mut conn, "sync_full:"), 1 + full, "{case}");
             let all = dataset(&mut conn);
             assert_eq!(dataset(&mut copy), all, "{case}");
-            std::thread::sleep(Duration::from_millis(200));
+            if full > 0 {
+                // Its log is of the dataset before until a checkpoint has ended.
+                checkpoint(&r, &mut copy, "yes");
+            } else {
+                std::thread::sleep(Duration::from_millis(200));
+            }
             kill(replica);
             let replica = kept(&r, io, &extra);
             assert_eq!(dataset(&mut replica.conn()), all, "{case}");

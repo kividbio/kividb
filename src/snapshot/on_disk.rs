@@ -519,7 +519,8 @@ fn write_records<K: ToRead>(
             io::Error::new(e.kind(), format!("a value on disk could not be read: {e}"))
         };
         still_wanted(wanted)?;
-        let record = promote::wait_for_capture(record, || one.begin(), || still_wanted(wanted))
+        let again = || one.begin();
+        let record = promote::wait_for_capture(record, again, || still_wanted(wanted), None)
             .map_err(unread)?;
         if let Some(value) = as_saved(&record) {
             write_key(out, one.key())?;
