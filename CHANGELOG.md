@@ -16,6 +16,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before it**, as Redis does: `struct.unpack('Bc0', v)` gives the string and the
   next position. `math.min` and `math.max` take a string that reads as a number
   for that number.
+- **Scripts: a `for` loop from a string, or by one, counts in integers.** In
+  `for c = redis.call('HGET', key, field), 1, -1`, `'name:' .. c` is `name:2`, as in
+  Redis, so a script reaches the keys it names.
 - **`SORT` with `BY` and `ALPHA` orders by the bytes of what the pattern finds.**
   Without `ALPHA`, equal weights are ordered by the elements, and a weight that
   is no number is an error, as in Redis. A `BY` pattern without a `*` leaves the

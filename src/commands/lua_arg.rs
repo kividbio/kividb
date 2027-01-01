@@ -27,6 +27,9 @@
 //! of each function. A script it cannot follow (a string left open) is
 //! returned as it was, for the compiler to report.
 
+//! `for` loops are the other thing a script's text is changed for
+//! ([`with_numeric_loops`]).
+
 use std::borrow::Cow;
 
 /// What goes at the start of a vararg function that uses `...` itself:
@@ -44,21 +47,106 @@ pub(super) fn with_implicit_arg(source: &str) -> Cow<'_, str> {
         return Cow::Borrowed(source);
     }
     match insertions(source) {
-        Some(edits) if !edits.is_empty() => {
-            let mut out = String::with_capacity(
-                source.len() + edits.iter().map(|(_, text)| text.len()).sum::<usize>(),
-            );
-            let mut from = 0;
-            for (at, text) in edits {
-                out.push_str(&source[from..at]);
-                out.push_str(text);
-                from = at;
-            }
-            out.push_str(&source[from..]);
-            Cow::Owned(out)
-        }
-        _ => Cow::Borrowed(source),
+        Some(edits) => edited(source, edits),
+        None => Cow::Borrowed(source),
     }
+}
+
+/// `source` with each text put in where it says, in order.
+fn edited<'a>(source: &'a str, edits: Vec<(usize, &'static str)>) -> Cow<'a, str> {
+    if edits.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut out = String::with_capacity(
+        source.len() + edits.iter().map(|(_, text)| text.len()).sum::<usize>(),
+    );
+    let mut from = 0;
+    for (at, text) in edits {
+        out.push_str(&source[from..at]);
+        out.push_str(text);
+        from = at;
+    }
+    out.push_str(&source[from..]);
+    Cow::Owned(out)
+}
+
+/// `source`, its numeric `for` loops counting in integers from a string too.
+///
+/// `for c = redis.call('HGET', k, f), 1, -1 do` starts at a string. Lua 5.1
+/// and 5.4 both take it for its number, but 5.4 makes that a float, and
+/// writes it with a fraction: `'lock:' .. c` is `lock:1.0`, another key than
+/// Redis's `lock:1`. The first value and the step, where they can be a
+/// string, are written `(...)+0`, which is the integer a string holds, and
+/// leaves a number as it is. On the same line, so that no line number moves.
+pub(super) fn with_numeric_loops(source: &str) -> Cow<'_, str> {
+    if !source.contains("for") {
+        return Cow::Borrowed(source);
+    }
+    loop_bounds(source).map_or(Cow::Borrowed(source), |edits| edited(source, edits))
+}
+
+/// Where [`with_numeric_loops`] puts what. `None` for text that could not be
+/// followed.
+fn loop_bounds(source: &str) -> Option<Vec<(usize, &'static str)>> {
+    let mut lex = Lexer {
+        src: source,
+        bytes: source.as_bytes(),
+        at: 0,
+    };
+    let mut edits = Vec::new();
+    while let Some((_, token)) = lex.next().ok()? {
+        if token != Token::Name("for") {
+            continue;
+        }
+        let _name = lex.next().ok()??;
+        // `for k, v in`, or `for k in`.
+        if lex.next().ok()??.1 != Token::Punct(b'=') {
+            continue;
+        }
+        // The first value, the limit and the step, up to the `do`.
+        let (mut which, mut depth) = (0, 0usize);
+        let (mut start, mut end, mut tokens) = (lex.at, lex.at, 0);
+        let mut number = true;
+        loop {
+            let (at, token) = lex.next().ok()??;
+            let over = depth == 0 && token == Token::Name("do");
+            if over || depth == 0 && token == Token::Punct(b',') {
+                // A number written out, or the length of something, is one.
+                if which != 1 && tokens > 0 && !number {
+                    edits.push((start, "("));
+                    edits.push((end, ")+0"));
+                }
+                if over {
+                    break;
+                }
+                which += 1;
+                tokens = 0;
+                number = true;
+                continue;
+            }
+            if tokens == 0 {
+                start = at;
+            }
+            number &= match token {
+                Token::Literal => source.as_bytes()[at] != b'\'' && source.as_bytes()[at] != b'"',
+                Token::Punct(b'-' | b'#') => tokens == 0,
+                Token::Name(_) => tokens == 1 && source.as_bytes()[start] == b'#',
+                _ => false,
+            };
+            match token {
+                Token::Punct(b'(' | b'{' | b'[') | Token::Name("function" | "if" | "do") => {
+                    depth += 1;
+                }
+                Token::Punct(b')' | b'}' | b']') | Token::Name("end") => {
+                    depth = depth.checked_sub(1)?;
+                }
+                _ => {}
+            }
+            tokens += 1;
+            end = lex.at;
+        }
+    }
+    Some(edits)
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -310,6 +398,48 @@ mod tests {
 
     fn rewrite(source: &str) -> String {
         with_implicit_arg(source).into_owned()
+    }
+
+    #[test]
+    fn a_loop_from_what_can_be_a_string_counts_in_integers() {
+        for (source, expected) in [
+            (
+                "for c=counter, 1, -1 do f(c) end",
+                "for c=(counter)+0, 1, -1 do f(c) end",
+            ),
+            (
+                "for i = ARGV[1], ARGV[2], ARGV[3] do f(i) end",
+                "for i = (ARGV[1])+0, ARGV[2], (ARGV[3])+0 do f(i) end",
+            ),
+            (
+                "for i = f(1, 2) -- from\n, g(1, 2) do end",
+                "for i = (f(1, 2))+0 -- from\n, g(1, 2) do end",
+            ),
+            ("for i = '1', 2 do end", "for i = ('1')+0, 2 do end"),
+            (
+                "for i = (function() for j in x do end return 1 end)(), 2 do end",
+                "for i = ((function() for j in x do end return 1 end)())+0, 2 do end",
+            ),
+        ] {
+            assert_eq!(with_numeric_loops(source), expected);
+        }
+        for source in [
+            "for i = 1, #KEYS do end",
+            "for i = 1, #KEYS, 2 do end",
+            "for i = #t, 1, -1 do end",
+            "for i = 1, n do end",
+            "for k, v in pairs(t) do end",
+            "for v in next, t do end",
+            "local s = 'for c=counter,1 do' -- for c=counter,1 do",
+            "for c = counter, 1",
+            "for c = counter, 1) do end",
+            "return before",
+        ] {
+            assert!(
+                matches!(with_numeric_loops(source), Cow::Borrowed(_)),
+                "{source}"
+            );
+        }
     }
 
     #[test]
