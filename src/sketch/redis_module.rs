@@ -29,11 +29,9 @@ pub const CMS_TYPE: &str = "CMSk-TYPE";
 const CMS_ENCVER: u64 = 0;
 /// The Count-min encoding version Redis 8.12 writes: version 0's fields with
 /// the size of a counter in bytes (`CELL_SIZE`: 1, 2, 4 or 8) after the
-/// count. Read when the counters are 4 bytes, as KiviDB's are (the default),
-/// when its counters are version 0's byte for byte.
+/// count. Written only for a sketch whose counters are not of 4 bytes, the
+/// default, for which version 0 says the same and older ones read it.
 const CMS_ENCVER_CELL_SIZE: u64 = 1;
-/// The size of a Count-min counter in bytes, KiviDB's and Redis's default.
-const CMS_CELL_BYTES: u64 = 4;
 /// The module type of Top-K sketches, and the encoding version written:
 /// what Redis 8.10 writes.
 pub const TOPK_TYPE: &str = "TopK-TYPE";
@@ -133,18 +131,25 @@ fn write_bloom(w: &mut Writer, chain: &BloomChain) {
     }
 }
 
-/// A Count-min sketch as Redis saves it (encoding version 0): its width,
-/// depth and total count, then its counters, row by row, as little-endian
-/// 32-bit words in one string.
+/// The encoding version a Count-min sketch is written in.
+fn cms_encver(cms: &CountMin) -> u64 {
+    match cms.counters.cell() {
+        super::cms::DEFAULT_CELL => CMS_ENCVER,
+        _ => CMS_ENCVER_CELL_SIZE,
+    }
+}
+
+/// A Count-min sketch as Redis saves it: its width, depth and total count
+/// (and the size of its counters, in encoding version 1), then its
+/// counters, row by row, as little-endian words in one string.
 fn write_cms(w: &mut Writer, cms: &CountMin) {
     w.uint(cms.width);
     w.uint(cms.depth);
     w.uint(cms.count);
-    w.len(OPCODE_STRING);
-    w.len(cms.data_bytes());
-    for c in cms.counters.iter() {
-        w.out.extend_from_slice(&c.to_le_bytes());
+    if cms_encver(cms) == CMS_ENCVER_CELL_SIZE {
+        w.uint(u64::from(cms.counters.cell()));
     }
+    w.string(cms.counters.as_bytes());
 }
 
 /// Whether `DUMP` writes `sketch` in Redis's format, which Redis can
@@ -255,7 +260,7 @@ pub fn dump_payload(sketch: &Sketch) -> io::Result<Vec<u8>> {
             write_bloom(&mut w, chain);
         }
         Sketch::CountMin(cms) => {
-            w.len(module_id(CMS_TYPE, CMS_ENCVER));
+            w.len(module_id(CMS_TYPE, cms_encver(cms)));
             write_cms(&mut w, cms);
         }
         Sketch::TopK(t) => {
@@ -561,25 +566,22 @@ fn read_cms(r: &mut Reader<'_, impl Read>, encver: u64) -> io::Result<CountMin> 
     let width = r.uint()?;
     let depth = r.uint()?;
     let count = r.uint()?;
+    let mut cell = super::cms::DEFAULT_CELL;
     if encver == CMS_ENCVER_CELL_SIZE {
-        let cell = r.uint()?;
-        if cell != CMS_CELL_BYTES {
-            return Err(r.bad(&format!(
-                "counters of {cell} bytes (CELL_SIZE {cell}) are not supported: KiviDB's are \
-                 {CMS_CELL_BYTES} bytes, Redis's default"
-            )));
-        }
+        let size = r.uint()?;
+        cell = super::cms::cell_size(size)
+            .ok_or_else(|| r.bad(&format!("counters of {size} bytes are not supported")))?;
     }
-    if !super::cms::fits(width, depth) {
+    if !super::cms::fits(width, depth, cell) {
         return Err(r.bad("a sketch over the size limits is not supported"));
     }
-    super::room::declared(width * depth * 4)?;
-    let n = (width * depth) as usize;
+    let len = CountMin::bytes_for(width, depth, cell);
+    super::room::declared(len)?;
     let counters = r.string_as(
-        width * depth * 4,
+        len,
         "the counters do not match the width and depth",
-        |s| super::cms::counters_from_reader(s, n),
-        super::cms::counters_from_bytes,
+        |s| super::cms::counters_from_reader(s, len as usize, cell),
+        |bytes| super::cms::counters_from_bytes(bytes, cell),
     )?;
     r.end()?;
     Ok(CountMin {
@@ -877,7 +879,7 @@ mod tests {
             panic!("not a sketch");
         };
         assert!(r.is_empty());
-        let mut ours = CountMin::new(1000, 5).unwrap();
+        let mut ours = CountMin::new(1000, 5, 4).unwrap();
         ours.incr_by(b"hello", 1).unwrap();
         assert_eq!(read, ours);
         let written = dump_payload(&Sketch::CountMin(ours.clone())).unwrap();
@@ -908,9 +910,9 @@ mod tests {
         ),
     ];
 
-    /// Redis 8.12's Count-min sketch with 4-byte counters reads as the
-    /// sketch KiviDB builds from the same commands; one with counters of
-    /// another size is refused, saying so. Damaged, it is refused or read
+    /// Redis 8.12's Count-min sketch, with counters of any size, reads as the
+    /// sketch KiviDB builds from the same commands, and is written back as
+    /// the same fields. Damaged, it is refused or read
     /// within the limits, never a panic.
     #[test]
     fn cms_dump_from_redis_8_12() {
@@ -921,18 +923,22 @@ mod tests {
             assert_eq!(id, module_id(CMS_TYPE, CMS_ENCVER_CELL_SIZE));
             let mut r = value;
             let read = super::read(CMS_TYPE, CMS_ENCVER_CELL_SIZE, &mut r);
-            if cell != CMS_CELL_BYTES {
-                let err = read.unwrap_err().to_string();
-                assert!(err.contains(&format!("CELL_SIZE {cell}")), "{err}");
-                continue;
-            }
             let Some(Sketch::CountMin(read)) = read.unwrap() else {
                 panic!("not a sketch");
             };
             assert!(r.is_empty());
-            let mut ours = CountMin::new(10, 2).unwrap();
+            let mut ours = CountMin::new(10, 2, cell as u8).unwrap();
             ours.incr_by(b"a", 3).unwrap();
             assert_eq!(read, ours);
+            let written = dump_payload(&Sketch::CountMin(ours.clone())).unwrap();
+            let mut back = &written[1..written.len() - 10];
+            let id = crate::snapshot::rdb_read_plain_length(&mut back).unwrap();
+            let encver = u64::from(cell != 4);
+            assert_eq!(id, module_id(CMS_TYPE, encver));
+            let Ok(Some(Sketch::CountMin(again))) = super::read(CMS_TYPE, encver, &mut back) else {
+                panic!("not a sketch");
+            };
+            assert_eq!(again, ours);
 
             let mut seed = 0x9e37_79b9_7f4a_7c15u64;
             let mut next = || {
@@ -952,7 +958,7 @@ mod tests {
                 if let Ok(Some(Sketch::CountMin(read))) =
                     super::read(CMS_TYPE, CMS_ENCVER_CELL_SIZE, &mut &bad[..])
                 {
-                    assert!(super::super::cms::fits(read.width, read.depth));
+                    assert!(read.counters.len() > 0);
                     assert_eq!(read.counters.len() as u64, read.width * read.depth);
                 }
             }
@@ -964,7 +970,7 @@ mod tests {
     /// panic, nor an allocation the payload does not back.
     #[test]
     fn corrupt_cms_values_are_refused_cleanly() {
-        let mut cms = CountMin::new(20, 3).unwrap();
+        let mut cms = CountMin::new(20, 3, 4).unwrap();
         for i in 0..40 {
             cms.incr_by(format!("{i}").as_bytes(), i).unwrap();
         }
@@ -999,7 +1005,7 @@ mod tests {
                 }
             }
             if let Ok(Some(Sketch::CountMin(read))) = super::read(CMS_TYPE, 0, &mut &bad[..]) {
-                assert!(super::super::cms::fits(read.width, read.depth));
+                assert!(read.counters.len() > 0);
                 assert_eq!(read.counters.len() as u64, read.width * read.depth);
             }
         }

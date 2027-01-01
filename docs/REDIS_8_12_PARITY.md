@@ -103,9 +103,7 @@ across as follows.
 * **Template hash** (`HIMPORT`, or `hash-min-template-entries`): loaded as a
   plain hash.
 * **Array** (`ARSET`): loaded as an array with its next insert position.
-* **Count-min sketch** made with `CELL_SIZE`: read when its counters are 4
-  bytes, the default. Counters of 1, 2 or 8 bytes are refused, as KiviDB's
-  counters are 4 bytes.
+* **Count-min sketch** made with `CELL_SIZE`: read with counters of any size.
 * **Keys kept out of eviction** (`BLESS`): loaded with their mark.
 
 A roaring bitmap takes its whole length here, and a template hash keeps its own

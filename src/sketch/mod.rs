@@ -35,6 +35,8 @@ const KIND_BLOOM: u8 = 1;
 const BLOOM_VERSION: u8 = 1;
 const KIND_CMS: u8 = 2;
 const CMS_VERSION: u8 = 1;
+/// With counters of another size than 4 bytes. 1.3.x does not read it.
+const CMS_VERSION_SIZED: u8 = 2;
 const KIND_TOPK: u8 = 3;
 const TOPK_VERSION: u8 = 1;
 const KIND_CUCKOO: u8 = 4;
@@ -122,7 +124,11 @@ pub fn write_kdb(w: &mut impl io::Write, sketch: &Sketch) -> io::Result<()> {
             bloom::write_kdb(w, chain)
         }
         Sketch::CountMin(v) => {
-            w.write_all(&[KIND_CMS, CMS_VERSION])?;
+            let version = match v.counters.cell() {
+                cms::DEFAULT_CELL => CMS_VERSION,
+                _ => CMS_VERSION_SIZED,
+            };
+            w.write_all(&[KIND_CMS, version])?;
             cms::write_kdb(w, v)
         }
         Sketch::TopK(v) => {
@@ -146,7 +152,8 @@ pub fn read_kdb(r: &mut impl io::Read) -> io::Result<Sketch> {
     r.read_exact(&mut head)?;
     match head {
         [KIND_BLOOM, BLOOM_VERSION] => Ok(Sketch::Bloom(bloom::read_kdb(r)?)),
-        [KIND_CMS, CMS_VERSION] => Ok(Sketch::CountMin(cms::read_kdb(r)?)),
+        [KIND_CMS, CMS_VERSION] => Ok(Sketch::CountMin(cms::read_kdb(r, false)?)),
+        [KIND_CMS, CMS_VERSION_SIZED] => Ok(Sketch::CountMin(cms::read_kdb(r, true)?)),
         [KIND_TOPK, TOPK_VERSION] => Ok(Sketch::TopK(topk::read_kdb(r)?)),
         [KIND_CUCKOO, CUCKOO_VERSION] => Ok(Sketch::Cuckoo(cuckoo::read_kdb(r)?)),
         [KIND_TDIGEST, TDIGEST_VERSION] => Ok(Sketch::TDigest(tdigest::read_kdb(r)?)),

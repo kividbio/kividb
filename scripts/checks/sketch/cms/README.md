@@ -12,7 +12,7 @@ image).
   compared byte for byte. Counts are compared exactly: KiviDB places items
   as Redis does. Prints each difference and a summary; exits 1 on any.
   Sizes stay below KiviDB's limits, which Redis does not have.
-- `compare.py <redis-port> --capture tests/fixtures/redis-8.10.2-cms-replies.json`
+- `compare.py <redis-port> --capture tests/fixtures/redis-8.12.2-cms-replies.json`
   writes Redis's replies to a sequence as the fixture `tests/cms.rs`
   replays (`--sequences 4 --steps 250 --seed 3` made the one checked in).
 

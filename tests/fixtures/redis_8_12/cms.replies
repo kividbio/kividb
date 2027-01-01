@@ -1,0 +1,140 @@
+# Count-min sketches: the size of a counter.
+> CMS.INITBYDIM a 10 5
+< +OK
+> CMS.INFO a
+< *8 +width :10 +depth :5 +count :0 +cell_size :4
+> CMS.INITBYDIM a 10 5 FOO 1
+< -CMS: key already exists
+> CMS.INITBYDIM b 10 5 CELL_SIZE 1
+< +OK
+> CMS.INFO b
+< *8 +width :10 +depth :5 +count :0 +cell_size :1
+> CMS.INITBYPROB c 0.01 0.01 cell_size 2
+< +OK
+> CMS.INFO c
+< *8 +width :200 +depth :7 +count :0 +cell_size :2
+> CMS.INITBYDIM d 10 5 CELL_SIZE 8
+< +OK
+> CMS.INFO d
+< *8 +width :10 +depth :5 +count :0 +cell_size :8
+> CMS.INITBYDIM n 10 5 CELL_SIZE 3
+< -CMS: CELL_SIZE must be 1, 2, 4 or 8
+> CMS.INITBYDIM n 10 5 CELL_SIZE 16
+< -CMS: CELL_SIZE must be 1, 2, 4 or 8
+> CMS.INITBYDIM n 10 5 CELL_SIZE -1
+< -CMS: CELL_SIZE must be 1, 2, 4 or 8
+> CMS.INITBYDIM n 10 5 CELL_SIZE x
+< -CMS: CELL_SIZE must be 1, 2, 4 or 8
+> CMS.INITBYDIM n 10 5 CELL_SIZE
+< -ERR wrong number of arguments for 'cms.initbydim' command
+> CMS.INITBYDIM n 10 5 CELLSIZE 1
+< -CMS: unknown argument
+> CMS.INITBYDIM n 0 5 FOO 1
+< -CMS: invalid width
+> CMS.INITBYPROB n 0.1 0.1 CELL_SIZE 9
+< -CMS: CELL_SIZE must be 1, 2, 4 or 8
+> CMS.INITBYPROB n 0.1 0.1 CELL_SIZE 1 x
+< -ERR wrong number of arguments for 'cms.initbyprob' command
+@ RESP3
+> CMS.INFO b
+< %4 +width :10 +depth :5 +count :0 +cell_size :1
+
+# Increments below 0; one that cannot be made changes nothing, and the others
+# of the command are.
+> CMS.INITBYDIM a 10 2
+< +OK
+> CMS.INCRBY a x 5 y -1 z 3
+< *3 :5 -CMS: INCRBY underflow :3
+> CMS.QUERY a x y z
+< *3 :5 :0 :3
+> CMS.INFO a
+< *8 +width :10 +depth :2 +count :8 +cell_size :4
+> CMS.INCRBY a x -2
+< *1 :3
+> CMS.INCRBY a x -4
+< *1 -CMS: INCRBY underflow
+> CMS.INCRBY a x 0
+< *1 :3
+> CMS.INCRBY a x -1 y q
+< -CMS: Cannot parse number
+> CMS.INCRBY a x -9223372036854775808
+< -CMS: invalid increment
+> CMS.INCRBY a x 4294967296
+< *1 -CMS: INCRBY overflow
+> CMS.INCRBY a x 4294967292
+< *1 :4294967295
+> CMS.INCRBY a x 1 y 1
+< *2 -CMS: INCRBY overflow :1
+> CMS.QUERY a x y z
+< *3 :4294967295 :1 :3
+> CMS.INFO a
+< *8 +width :10 +depth :2 +count :4294967299 +cell_size :4
+> CMS.INCRBY none x -1
+< -CMS: key does not exist
+
+# The ends of a counter of each size, and one two items share.
+> CMS.INITBYDIM a 10 2 CELL_SIZE 1
+< +OK
+> CMS.INCRBY a x 255 x 1 x -1 x -255
+< *4 :255 -CMS: INCRBY overflow :254 -CMS: INCRBY underflow
+> CMS.INFO a
+< *8 +width :10 +depth :2 +count :254 +cell_size :1
+> CMS.INITBYDIM b 10 2 CELL_SIZE 2
+< +OK
+> CMS.INCRBY b x 65535 x 1 x -1 x -65535
+< *4 :65535 -CMS: INCRBY overflow :65534 -CMS: INCRBY underflow
+> CMS.INFO b
+< *8 +width :10 +depth :2 +count :65534 +cell_size :2
+> CMS.INITBYDIM c 4 1 CELL_SIZE 8
+< +OK
+> CMS.INCRBY c a 9223372036854775807 a 1 a -1 a 1
+< *4 :9223372036854775807 -CMS: INCRBY overflow :9223372036854775806 :9223372036854775807
+> CMS.INFO c
+< *8 +width :4 +depth :1 +count :9223372036854775807 +cell_size :8
+> CMS.INITBYDIM s 4 2 CELL_SIZE 1
+< +OK
+> CMS.INCRBY s i2 10
+< *1 :10
+> CMS.INCRBY s i0 250
+< *1 -CMS: INCRBY overflow
+> CMS.QUERY s i0 i2
+< *2 :0 :10
+> CMS.INCRBY s i0 245 i2 -12 i2 1
+< *3 :245 -CMS: INCRBY underflow -CMS: INCRBY overflow
+> CMS.QUERY s i0 i2
+< *2 :245 :10
+> CMS.INFO s
+< *8 +width :4 +depth :2 +count :255 +cell_size :1
+
+> CMS.INITBYDIM a 10 2 CELL_SIZE 1
+< +OK
+> CMS.INITBYDIM b 10 2 CELL_SIZE 2
+< +OK
+> CMS.INITBYDIM c 10 2 CELL_SIZE 1
+< +OK
+> CMS.INITBYDIM d 10 2 CELL_SIZE 1
+< +OK
+> CMS.INITBYDIM w 11 2 CELL_SIZE 2
+< +OK
+> CMS.INCRBY a x 100
+< *1 :100
+> CMS.INCRBY c x 100
+< *1 :100
+> CMS.MERGE b 1 a
+< -CMS: cell size is not equal
+> CMS.MERGE a 1 w
+< -CMS: width/depth is not equal
+> CMS.MERGE d 2 a c
+< +OK
+> CMS.QUERY d x
+< *1 :200
+> CMS.MERGE d 2 a c WEIGHTS 1 -1
+< +OK
+> CMS.QUERY d x
+< *1 :0
+> CMS.MERGE d 1 a WEIGHTS 3
+< -CMS: MERGE overflow
+> CMS.MERGE d 1 a WEIGHTS -1
+< -CMS: MERGE overflow
+> CMS.INFO d
+< *8 +width :10 +depth :2 +count :0 +cell_size :1
