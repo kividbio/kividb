@@ -12,6 +12,7 @@ use super::identity::{NotMade, TierDir};
 use super::reads::{ReadLimits, Reads};
 use super::room::{Charge, Room};
 use super::segment::{Batch, Segment, Segments, Synced};
+use super::stop::{Retry, SyncStop};
 use super::sync::mpsc::{Receiver, Sender, channel};
 use super::sync::{
     Arc, AtomicBool, Condvar, Level, Mutex, Order, Thread, park, park_timeout, wait_until,
@@ -234,7 +235,12 @@ enum Event {
 /// Records whose sync somebody waits for.
 struct Awaited {
     records: LastRecords,
-    completer: Completer<()>,
+    waiter: Waiter,
+}
+
+enum Waiter {
+    Caller(Completer<()>),
+    Retry(Retry),
 }
 
 /// Of the records asked for, the last one in each segment. A segment is synced
@@ -322,6 +328,7 @@ struct Records<const GROUP: usize = 256, const GROUPS: usize = 256, const CHUNKS
     batch_len: u32,
     max_payload: u32,
     room: Arc<Room>,
+    sync_stop: Arc<SyncStop>,
     may_grow: MayGrow,
     make: MakeSegment,
     unlink: UnlinkSegment,
@@ -416,6 +423,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             batch_len: options.batch_len,
             max_payload,
             room: Arc::new(Room::new(options.most_disk_bytes.min(most_bytes))),
+            sync_stop: Arc::default(),
             may_grow,
             make,
             unlink,
@@ -444,14 +452,25 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
     /// written than there are appends under way. When that write fails the
     /// append goes on in another segment: the records it is about were given
     /// their ids, and are never synced.
+    ///
+    /// After a failed sync, one append is the retry, in a new segment. It seals
+    /// the one in use even when there is no room for another: no append would
+    /// use that before a retry has succeeded.
     fn try_append(&self, record: &Record<'_>) -> io::Result<ExtentId> {
         let len = u32::try_from(record.payload.len())
             .ok()
             .filter(|&len| len <= self.max_payload)
             .and_then(record_len)
             .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut retry = None;
         loop {
-            self.make_room(len)?;
+            if retry.is_none() {
+                retry = SyncStop::admit(&self.sync_stop)?;
+                if retry.is_some() {
+                    self.use_segment(None);
+                }
+            }
+            self.make_room(len, &mut retry)?;
             let id = self.table.take(&self.may_grow)?;
             let place = {
                 let _order = Order::enter(Level::Open);
@@ -463,13 +482,30 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
                 offset.map(|offset| batch.segment().place(offset))
             };
             if let Some(place) = place {
-                return Ok(id.place(place));
+                let id = id.place(place);
+                if let Some(retry) = retry {
+                    self.sync_retry(id, retry);
+                }
+                return Ok(id);
             }
         }
     }
 
-    /// Leaves a batch open that has room for `len` bytes.
-    fn make_room(&self, len: u32) -> io::Result<()> {
+    /// Has the record synced without anyone asking: who appended it may release
+    /// it instead.
+    fn sync_retry(&self, extent: ExtentId, retry: Retry) {
+        let Some((segment, offset)) = self.hold(extent) else {
+            return;
+        };
+        let mut records = LastRecords::default();
+        records.add(segment, offset);
+        let waiter = Waiter::Retry(retry);
+        self.tell(Event::Awaited(Awaited { records, waiter }));
+    }
+
+    /// Leaves a batch open that has room for `len` bytes. Ends `retry` when
+    /// `maxdisk` is why there is none, and no file was tried.
+    fn make_room(&self, len: u32, retry: &mut Option<Retry>) -> io::Result<()> {
         if self.open_batch(len)? {
             return Ok(());
         }
@@ -485,6 +521,9 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
                 continue;
             }
             let Some(charge) = self.take_room_or_remove() else {
+                if !again && let Some(retry) = retry.take() {
+                    retry.no_room();
+                }
                 return Err(io::ErrorKind::StorageFull.into());
             };
             // The segment in use stays so until there is another: it may have
@@ -679,12 +718,13 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             return Completion::ready(answer);
         }
         let (completer, completion) = completion();
-        self.tell(Event::Awaited(Awaited { records, completer }));
+        let waiter = Waiter::Caller(completer);
+        self.tell(Event::Awaited(Awaited { records, waiter }));
         completion
     }
 
     /// With that thread gone the event is dropped, and with it a completer,
-    /// which gives an error.
+    /// which gives an error, or a retry, which fails.
     fn tell(&self, event: Event) {
         let _ = self.events.send(event);
     }
@@ -731,21 +771,24 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
         }
         for (segment, offset) in awaited.iter().flat_map(|awaited| &awaited.records.0) {
             if segment.awaits_sync(*offset)
-                && let Err(e) = segment.sync()
+                && let Err(e) = segment.sync(|| self.sync_stop.sync_failed())
             {
                 let number = segment.header().number;
                 crate::log_throttled!(60, WARN, "tier: a sync of segment {number} failed: {e}");
             }
         }
-        for Awaited { records, completer } in std::mem::take(awaited) {
-            match records.answer() {
-                None => awaited.push(Awaited { records, completer }),
-                Some(answer) => {
-                    // Before whoever waits releases the records: then nobody
-                    // holds the segments any more.
-                    drop(records);
-                    completer.complete(answer);
-                }
+        for Awaited { records, waiter } in std::mem::take(awaited) {
+            let Some(answer) = records.answer() else {
+                awaited.push(Awaited { records, waiter });
+                continue;
+            };
+            // Before whoever waits releases the records: then nobody holds the
+            // segments any more.
+            drop(records);
+            match waiter {
+                Waiter::Caller(completer) => completer.complete(answer),
+                Waiter::Retry(retry) if answer.is_ok() => retry.synced(),
+                Waiter::Retry(retry) => drop(retry),
             }
         }
     }
@@ -781,6 +824,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             live_bytes: totals.live_bytes,
             disk_bytes: totals.file_bytes,
             table_bytes: self.table.bytes() as u64,
+            demotion_stopped: self.sync_stop.is_stopped(),
             ..TierStats::default()
         }
     }
@@ -860,7 +904,7 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use std::collections::BTreeMap;
-    use std::io::ErrorKind::{InvalidData, InvalidInput, OutOfMemory, StorageFull};
+    use std::io::ErrorKind::{InvalidData, InvalidInput, OutOfMemory, StorageFull, WouldBlock};
     use std::os::unix::fs::FileExt;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -1026,6 +1070,10 @@ mod tests {
 
         fn segment(&self, id: ExtentId) -> (Arc<Segment>, u32) {
             self.records.hold(id).unwrap()
+        }
+
+        fn is_stopped(&self) -> bool {
+            self.records.stats().demotion_stopped
         }
 
         fn numbers(&self) -> Vec<u64> {
@@ -1671,7 +1719,7 @@ mod tests {
             let segment = fake.records.open.lock().segment.clone().unwrap();
             // This one finds the batch full, and its write fails.
             let kept = fake.append(2, 200).unwrap();
-            assert_eq!(kind(segment.sync()), error);
+            assert_eq!(kind(segment.sync(|| {})), error);
             assert_eq!(fake.numbers(), [0, 1]);
             fake.check(kept, 2, 200);
             let place = |id| fake.records.table.locate(id, |place| place).unwrap();
@@ -1693,7 +1741,7 @@ mod tests {
     fn a_failed_segment_gives_what_it_has() {
         let fake = failing_after(2, read_only);
         let segment = fake.records.open.lock().segment.clone().unwrap();
-        segment.sync().unwrap();
+        segment.sync(|| {}).unwrap();
         let batch = fake.take_batch();
         batch
             .write_with(|_, _, _| Err(io::Error::other("lost")))
@@ -1935,7 +1983,6 @@ mod tests {
     /// Linux tells of a failed writeback once. The syncs after it succeed.
     #[test]
     fn a_record_that_a_failed_sync_left_is_never_synced() {
-        const SYNC: &str = "segment data sync";
         let fake = Fake::new(SMALL);
         let a = fake.append(1, 32).unwrap();
         assert!(fake.durable(&[a]).unwrap().is_ok());
@@ -1952,6 +1999,9 @@ mod tests {
         }
         assert!(fake.durable(&[a]).unwrap().is_ok(), "synced before");
         // The next ones are in another segment.
+        fake.records.sync_stop.set_left(HOUR);
+        assert_eq!(kind(fake.append(4, 32)), WouldBlock);
+        fake.records.sync_stop.set_left(Duration::ZERO);
         let d = fake.append(4, 32).unwrap();
         assert!(fake.durable(&[d, a]).unwrap().is_ok());
         assert!(fake.durable(&[d, b]).unwrap().is_err());
@@ -2036,24 +2086,34 @@ mod tests {
     /// record lies across the end of what is synced.
     #[test]
     fn a_record_is_synced_whole_and_an_answer_stays() {
+        let mut retries = 0;
         for seed in 0..40 {
             let mut rng = StdRng::seed_from_u64(seed);
             let fake = Fake::new(SMALL);
             let mut kept: Vec<(ExtentId, u64, u32, Option<bool>)> = Vec::new();
             for key in 0..150 {
+                if rng.gen_bool(0.5) {
+                    fake.records.sync_stop.set_left(Duration::ZERO);
+                }
                 if kept.len() < 60 {
                     let len = rng.gen_range(0..if key % 10 == 0 { MAX } else { 150 });
-                    kept.push((fake.append(key, len).unwrap(), key, len, None));
+                    let stopped = fake.records.stats().demotion_stopped;
+                    match fake.append(key, len) {
+                        Ok(id) => {
+                            retries += stopped as u32;
+                            kept.push((id, key, len, None));
+                        }
+                        Err(e) => assert!(stopped && e.kind() == WouldBlock),
+                    }
+                }
+                if kept.is_empty() {
+                    continue;
                 }
                 if rng.gen_bool(0.4) {
                     let some: Vec<_> = (0..rng.gen_range(1..5))
                         .map(|_| kept[rng.gen_range(0..kept.len())].0)
                         .collect();
-                    let failing = if rng.gen_bool(0.1) {
-                        "segment data sync"
-                    } else {
-                        ""
-                    };
+                    let failing = if rng.gen_bool(0.1) { SYNC } else { "" };
                     let answer = with_failing([failing; 2], || fake.durable(&some)).unwrap();
                     let all = some.iter().all(|&id| {
                         let (segment, at) = fake.segment(id);
@@ -2084,7 +2144,363 @@ mod tests {
             for (id, _, len, _) in kept {
                 fake.records.release(id, len);
             }
+            // Whatever came before, one retry ends the stop.
+            fake.sync();
+            fake.records.sync_stop.set_left(Duration::ZERO);
+            fake.records.release(fake.append(0, 10).unwrap(), 10);
+            fake.sync();
+            assert!(!fake.is_stopped());
             fake.check_empty();
+        }
+        assert!(retries > 50, "{retries}");
+    }
+
+    const SYNC: &str = "segment data sync";
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// With a record synced, and one after it whose sync failed.
+    fn stopped(options: Options) -> (Fake, [ExtentId; 2]) {
+        let fake = Fake::new(options);
+        let kept = fake.append(1, 32).unwrap();
+        assert!(fake.durable(&[kept]).unwrap().is_ok());
+        let lost = fake.append(2, 32).unwrap();
+        let answer = with_failing([SYNC; 2], || fake.durable(&[lost]));
+        assert!(answer.unwrap().is_err());
+        assert!(fake.is_stopped());
+        fake.records.sync_stop.set_left(HOUR);
+        (fake, [kept, lost])
+    }
+
+    #[test]
+    fn a_failed_sync_stops_appends_until_a_retry_is_synced() {
+        let (fake, [kept, lost]) = stopped(SMALL);
+        for _ in 0..3 {
+            assert_eq!(kind(fake.append(3, 32)), WouldBlock);
+        }
+        assert_eq!(fake.numbers(), [0], "nothing was tried");
+        fake.check(kept, 1, 32);
+
+        fake.records.sync_stop.set_left(Duration::ZERO);
+        let retry = fake.append(3, 32).unwrap();
+        assert_eq!(fake.numbers(), [0, 1]);
+        fake.check(retry, 3, 32);
+        assert!(fake.is_stopped(), "nothing in the new segment is synced");
+        assert_eq!(kind(fake.append(4, 32)), WouldBlock);
+        // Nobody asks for its sync.
+        fake.sync();
+        assert!(!fake.is_stopped());
+
+        let next = fake.append(4, 32).unwrap();
+        assert_eq!(fake.numbers(), [0, 1], "it goes on where the retry was");
+        assert!(fake.durable(&[kept, retry, next]).unwrap().is_ok());
+        for asked in [&[lost][..], &[next, lost]] {
+            assert_eq!(fake.durable(asked).unwrap().unwrap_err().to_string(), SYNC);
+        }
+        assert!(!fake.is_stopped(), "that was known");
+        fake.check(kept, 1, 32);
+        for id in [kept, lost, retry, next] {
+            fake.records.release(id, 32);
+        }
+        fake.check_empty();
+    }
+
+    /// By its sync, its write, or the segment it needs.
+    #[test]
+    fn a_retry_that_fails_doubles_the_delay() {
+        let broken = std::sync::Arc::new(AtomicU64::new(0));
+        let now_broken = broken.clone();
+        let mut fake = Fake::with(SMALL, move |_, file| match now_broken.load(Relaxed) {
+            1 => read_only(),
+            _ => file,
+        });
+        let unmade = broken.clone();
+        fake.check_making(move |_| match unmade.load(Relaxed) {
+            2 => Err(io::Error::other("not made").into()),
+            _ => Ok(()),
+        });
+        let stop = fake.records.sync_stop.clone();
+        let delay = || stop.delay().unwrap().as_millis();
+        let lost = fake.append(0, 32).unwrap();
+        with_failing([SYNC; 2], || fake.durable(&[lost]))
+            .unwrap()
+            .unwrap_err();
+        fake.records.release(lost, 32);
+        assert_eq!(delay(), 100);
+        for (how, expected) in [(0, 200), (1, 400), (2, 800), (0, 1600)] {
+            stop.set_left(Duration::ZERO);
+            broken.store(how, Relaxed);
+            let retry = fake.append(1, 32);
+            if how == 2 {
+                assert_eq!(kind(retry), io::ErrorKind::Other);
+            } else {
+                let id = retry.unwrap();
+                let failing = if how == 0 { SYNC } else { "" };
+                let answer = with_failing([failing; 2], || fake.durable(&[id]));
+                assert!(answer.unwrap().is_err());
+                fake.records.release(id, 32);
+            }
+            assert_eq!(delay(), expected, "once");
+            broken.store(0, Relaxed);
+            stop.set_left(HOUR);
+            assert_eq!(kind(fake.append(1, 32)), WouldBlock);
+        }
+        stop.set_left(Duration::ZERO);
+        let id = fake.append(1, 32).unwrap();
+        assert!(fake.durable(&[id]).unwrap().is_ok());
+        assert!(!fake.is_stopped());
+        fake.records.release(id, 32);
+        fake.check_empty();
+    }
+
+    #[test]
+    fn one_of_many_appends_is_the_retry() {
+        for _ in 0..50 {
+            let (fake, ids) = stopped(SMALL);
+            fake.records.sync_stop.set_left(Duration::ZERO);
+            let records = &fake.records;
+            let start = std::sync::Barrier::new(8);
+            let appended: Vec<_> = std::thread::scope(|scope| {
+                let append = |key| {
+                    start.wait();
+                    records.append(&record(key, &payload(key, 32)))
+                };
+                let threads: Vec<_> = (10..18)
+                    .map(|key| scope.spawn(move || append(key)))
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let (taken, refused): (Vec<_>, Vec<_>) = appended.into_iter().partition(Result::is_ok);
+            assert!(
+                refused
+                    .into_iter()
+                    .all(|refused| kind(refused) == WouldBlock)
+            );
+            assert_eq!(taken.len(), 1);
+            assert_eq!(fake.numbers(), [0, 1]);
+            fake.sync();
+            assert!(!fake.is_stopped());
+            for id in taken.into_iter().map(Result::unwrap).chain(ids) {
+                fake.records.release(id, 32);
+            }
+            fake.check_empty();
+        }
+    }
+
+    /// Written before the failure or after it, and with nothing to sync.
+    #[test]
+    fn no_sync_but_the_retry_ends_the_stop() {
+        for before in [true, false] {
+            let fake = Fake::new(SMALL);
+            let [lost, other] = [1, 2].map(|key| fake.append(key, 700).unwrap());
+            if before {
+                fake.take_batch().write().unwrap();
+            }
+            let answer = with_failing([SYNC; 2], || fake.durable(&[lost]));
+            assert!(answer.unwrap().is_err());
+            fake.records.sync_stop.set_left(Duration::ZERO);
+            let (segment, at) = fake.segment(other);
+            assert_eq!(segment.awaits_sync(at), before);
+            for _ in 0..2 {
+                assert!(fake.durable(&[other]).unwrap().is_ok());
+                assert!(fake.is_stopped());
+                segment.sync(|| panic!("there is nothing to sync")).unwrap();
+            }
+            assert!(fake.durable(&[]).unwrap().is_ok());
+            fake.records.make_ahead();
+            assert!(fake.is_stopped(), "a segment that is made says nothing");
+
+            let retry = fake.append(3, 32).unwrap();
+            assert_ne!(fake.segment(retry).0.header().number, 1, "a new one");
+            fake.sync();
+            assert!(!fake.is_stopped());
+        }
+    }
+
+    /// The retry is synced, and before that is known another sync fails.
+    #[test]
+    fn a_sync_from_before_the_latest_failure_does_not_end_the_stop() {
+        let fake = Fake::new(SMALL);
+        let [lost, other] = [1, 2].map(|key| fake.append(key, 700).unwrap());
+        let answer = with_failing([SYNC; 2], || fake.durable(&[lost]));
+        assert!(answer.unwrap().is_err());
+        let stop = &fake.records.sync_stop;
+        stop.set_left(Duration::ZERO);
+        let retry = fake.append(3, 32).unwrap();
+        fake.take_batch().write().unwrap();
+        fake.segment(retry).0.sync(|| {}).unwrap();
+        let later = fake.segment(other).0;
+        with_failing([SYNC; 2], || later.sync(|| stop.sync_failed())).unwrap_err();
+        drop(later);
+        fake.sync();
+        assert!(fake.durable(&[retry]).unwrap().is_ok(), "it is synced");
+        assert!(fake.is_stopped());
+        assert_eq!(stop.delay().unwrap().as_millis(), 200);
+        stop.set_left(HOUR);
+        assert_eq!(kind(fake.append(4, 32)), WouldBlock);
+
+        stop.set_left(Duration::ZERO);
+        let next = fake.append(4, 32).unwrap();
+        assert_eq!(fake.numbers(), [0, 1, 2, 3]);
+        fake.sync();
+        assert!(!fake.is_stopped());
+        for (id, len) in [(lost, 700), (other, 700), (retry, 32), (next, 32)] {
+            fake.records.release(id, len);
+        }
+        fake.check_empty();
+    }
+
+    #[test]
+    fn the_retry_takes_the_segment_made_ahead_of_time() {
+        let (fake, ids) = stopped(at_most(2));
+        fake.records.make_ahead();
+        assert_eq!(fake.numbers(), [0, 1]);
+        fake.records.sync_stop.set_left(Duration::ZERO);
+        let retry = fake.append(3, 32).unwrap();
+        assert_eq!(fake.segment(retry).0.header().number, 1);
+        assert_eq!(files_with_room(&fake.records), 2);
+        fake.sync();
+        assert!(!fake.is_stopped());
+        for id in ids.into_iter().chain([retry]) {
+            fake.records.release(id, 32);
+        }
+        fake.check_empty();
+    }
+
+    #[test]
+    fn a_retry_at_the_bound_waits_for_room() {
+        let (fake, [kept, lost]) = stopped(at_most(1));
+        let stop = &fake.records.sync_stop;
+        assert_eq!(kind(fake.append(3, 32)), WouldBlock, "not yet");
+        stop.set_left(Duration::ZERO);
+        for _ in 0..3 {
+            assert_eq!(kind(fake.append(3, 32)), StorageFull);
+            assert!(fake.is_stopped());
+            assert_eq!(files_with_room(&fake.records), 1);
+        }
+        assert_eq!(stop.delay().unwrap().as_millis(), 100);
+        fake.check(kept, 1, 32);
+        fake.records.release(lost, 32);
+        fake.records.release(kept, 32);
+        let retry = fake
+            .append(3, 32)
+            .expect("there is room, and no other delay");
+        assert_eq!(fake.numbers(), [1]);
+        fake.sync();
+        assert!(!fake.is_stopped());
+        fake.records.release(retry, 32);
+        fake.check_empty();
+    }
+
+    /// Unlike one that `maxdisk` has no room for, also when the file that is left
+    /// of it takes the last room there.
+    #[test]
+    fn a_retry_that_the_device_has_no_room_for_has_failed() {
+        for left in [false, true] {
+            let (mut fake, _) = stopped(at_most(2));
+            fake.records.unlink = Box::new(|_| Err(io::Error::other("not removed")));
+            let asked = fake.check_making(move |asked| {
+                let cause = io::Error::from_raw_os_error(libc::ENOSPC);
+                let header = SegmentHeader {
+                    region: 64,
+                    align: 64,
+                    number: 100 + asked,
+                    tier_id: [7; 16],
+                };
+                let leftover = left.then_some(header);
+                Err(NotMade { cause, leftover })
+            });
+            let stop = &fake.records.sync_stop;
+            stop.set_left(Duration::ZERO);
+            assert_eq!(kind(fake.append(3, 32)), StorageFull);
+            assert_eq!(asked.load(Relaxed), if left { 1 } else { 2 });
+            assert_eq!(stop.delay().unwrap().as_millis(), 200, "left {left}");
+            stop.set_left(HOUR);
+            assert_eq!(kind(fake.append(3, 32)), WouldBlock);
+        }
+    }
+
+    #[test]
+    fn a_retry_ends_whatever_its_caller_does() {
+        for released in [true, false] {
+            let (fake, ids) = stopped(SMALL);
+            fake.records.sync_stop.set_left(Duration::ZERO);
+            let retry = fake.append(3, 32).unwrap();
+            if released {
+                fake.records.release(retry, 32);
+                fake.records.remove_unused();
+            } else {
+                drop(fake.records.durable(&[retry]));
+            }
+            fake.sync();
+            assert!(!fake.is_stopped());
+            if !released {
+                fake.records.release(retry, 32);
+            }
+            for id in ids {
+                fake.records.release(id, 32);
+            }
+            fake.check_empty();
+        }
+    }
+
+    #[test]
+    fn a_record_that_is_too_long_is_no_retry() {
+        let (fake, _) = stopped(SMALL);
+        fake.records.sync_stop.set_left(Duration::ZERO);
+        assert_eq!(kind(fake.append(3, MAX + 1)), InvalidInput);
+        assert_eq!(fake.records.sync_stop.delay().unwrap().as_millis(), 100);
+        fake.append(3, MAX).expect("the retry is this one");
+    }
+
+    #[test]
+    fn a_retry_ends_when_the_thread_that_syncs_does() {
+        let (fake, _) = stopped(SMALL);
+        fake.records.sync_stop.set_left(Duration::ZERO);
+        fake.append(3, 32).unwrap();
+        fake.records.tell(Event::Stop);
+        fake.records.sync_until_stopped(&fake.events);
+        assert!(!fake.is_stopped(), "it was synced before that");
+
+        // With the thread gone too soon, nobody keeps the retry for good.
+        let (mut fake, _) = stopped(SMALL);
+        fake.events = channel().1;
+        let stop = &fake.records.sync_stop;
+        for expected in [200, 400] {
+            stop.set_left(Duration::ZERO);
+            fake.append(3, 32).unwrap();
+            assert_eq!(stop.delay().unwrap().as_millis(), expected);
+        }
+    }
+
+    /// With the store's own threads, and a disk on which no sync succeeds.
+    #[test]
+    fn a_store_whose_syncs_fail_tries_less_and_less_often() {
+        let path = tempfile::tempdir().unwrap();
+        let dir = TierDir::create(path.path()).unwrap();
+        let start = |name: &str, run: Run| match name {
+            "kividb-tier-sync" => spawn(name, Box::new(|| with_failing([SYNC; 2], run))),
+            _ => spawn(name, run),
+        };
+        let store = DiskStore::start(dir, SMALL, |_| true, start).unwrap();
+        let tier = Tier { path, store };
+        // Before the append whose sync failed last.
+        let mut tried = now();
+        for (key, delay) in (0..).zip([0, 100, 200, 400]) {
+            let (began, id) = loop {
+                let began = now();
+                match tier.append(key, 32) {
+                    Ok(id) => break (began, id),
+                    Err(e) => assert_eq!(e.kind(), WouldBlock),
+                }
+                assert!(tried.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert!(tried.elapsed() >= Duration::from_millis(delay));
+            tried = began;
+            let error = tier.store.durable(&[id]).wait().unwrap_err();
+            assert_eq!(error.to_string(), SYNC);
+            assert!(tier.store.stats().demotion_stopped);
+            tier.store.release(id, 32);
         }
     }
 
@@ -2267,7 +2683,6 @@ mod tests {
             true => Err(io::Error::other("not made").into()),
             false => Ok(()),
         });
-        const HOUR: Duration = Duration::from_secs(3600);
         let records = &fake.records;
         for round in 0..2 {
             fake.append(round, 700).unwrap();
@@ -3336,6 +3751,7 @@ mod tests {
 #[cfg(all(test, kividb_loom))]
 pub(super) mod loom_tests {
     use super::*;
+    use crate::tier::identity::tests::with_failing;
     use loom::thread;
     use std::pin::Pin;
     use std::sync::atomic::AtomicU64;
@@ -3728,6 +4144,70 @@ pub(super) mod loom_tests {
     fn check_synced(records: &Few, id: ExtentId) {
         let (segment, at) = records.hold(id).unwrap();
         assert_eq!(segment.synced(at), Synced::Yes);
+    }
+
+    /// In a model this fails the syncs of every thread.
+    fn fail_sync(records: &Few, id: ExtentId) {
+        let (segment, offset) = records.hold(id).unwrap();
+        let mut last = LastRecords::default();
+        last.add(segment, offset);
+        let (completer, _) = completion();
+        let waiter = Waiter::Caller(completer);
+        let mut awaited = vec![Awaited {
+            records: last,
+            waiter,
+        }];
+        with_failing(["segment data sync"; 2], || {
+            records.sync_awaited(&mut awaited)
+        });
+    }
+
+    /// One of the two only appends and releases, and may be the retry.
+    #[test]
+    fn a_retry_ends_the_stop_whoever_it_is_from() {
+        explore(Some(2), 2, |records, events| {
+            let lost = append(&records, 1).unwrap();
+            fail_sync(&records, lost);
+            assert!(records.stats().demotion_stopped);
+            let syncer = {
+                let records = records.clone();
+                thread::spawn(move || records.sync_until_stopped(&events))
+            };
+            let other = {
+                let records = records.clone();
+                thread::spawn(move || match append(&records, 2) {
+                    Ok(id) => records.release(id, LEN),
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+                })
+            };
+            match append(&records, 3) {
+                Ok(id) => wait(records.durable(&[id])).unwrap(),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+            }
+            other.join().unwrap();
+            records.tell(Event::Stop);
+            syncer.join().unwrap();
+            assert!(!records.stats().demotion_stopped);
+            assert_eq!(files(&records), 2);
+        });
+    }
+
+    #[test]
+    fn who_sees_that_a_sync_failed_finds_demotion_stopped() {
+        explore(None, 2, |records, _events| {
+            let id = append(&records, 1).unwrap();
+            let syncer = {
+                let records = records.clone();
+                thread::spawn(move || fail_sync(&records, id))
+            };
+            let (segment, at) = records.hold(id).unwrap();
+            if segment.synced(at) == Synced::Never {
+                assert!(records.stats().demotion_stopped);
+            }
+            drop(segment);
+            syncer.join().unwrap();
+            assert!(records.stats().demotion_stopped);
+        });
     }
 
     #[test]

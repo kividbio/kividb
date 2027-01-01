@@ -1,6 +1,6 @@
 # Durable disk storage for tiered values (v1.4)
 
-**Status:** accepted for 1.4, aligned with the engine design in `docs/design/TIERED_STORAGE.md` (#1214, #1255 and #1258, at `fa000f88`). Step 1 (§12) is in `src/tier/`, and so is the asynchronous `read` of step 2, with positional reads on threads of the module's own. The engine does not use them yet. The rest is not implemented: `read` has one queue and one budget for all callers, without the lanes and the buffer pool of §6.3, and a worker-ring adapter is still to be measured against it (§6.2). So far, I/O is buffered (§6.1), a value too long for a segment is refused (§4.1), the file of an empty segment is unlinked and never reused (§2), `append` goes on in a new segment at once after a failed sync (§7.3), and the disk bound keeps no reserve (§10.6).\
+**Status:** accepted for 1.4, aligned with the engine design in `docs/design/TIERED_STORAGE.md` (#1214, #1255 and #1258, at `fa000f88`). Step 1 (§12) is in `src/tier/`. So are the asynchronous `read` of step 2, with positional reads on threads of the module's own, `durable()` in batches, and the stop after a failed sync with `append`'s retry (§7.3). Free chunks of the extent table are returned in the background (§5), one segment is made ahead of time (§2), and `maxdisk` counts each file at its own length (§10.6). The engine uses the store only in debug builds, for tests: there is no setting for it yet, and a release build opens none. The rest is not implemented: `read` has one queue and one budget for all callers, without the lanes and the buffer pool of §6.3, and a worker-ring adapter is still to be measured against it (§6.2). There is no compaction (§9), so the disk bound keeps no reserve (§10.6). Of captures and recovery (§8, §10), the disk store has nothing yet. So far, I/O is buffered (§6.1), a value too long for a segment is refused (§4.1), and the file of an empty segment is unlinked and never reused (§2).\
 **Author:** Parikalp Bhardwaj\
 **Scope:** the disk module (`src/tier/`) and its contract with the KiviDB engine.\
 **Companion:** [tiered-storage-disk-specification.md](tiered-storage-disk-specification.md) has the exact formats, state machines, crash cases, ownership and test tables, the benchmark method, and the engine behaviour this design relies on. The two files must agree. This one is enough to review the architecture and the interface.
@@ -14,7 +14,7 @@
 - **Pending**: an open decision. The owner is named: the maintainer, the engine side, the disk side, or both sides (§13.4).
 - **Gate**: an implementation or validation condition, such as an engine prerequisite, a native measurement or a test that must pass (§13.5).
 
-Nothing here is formally verified. The model reviewed with the engine design (74 tests, 1,000 random sequences) checks the lifetime rules in a reduced, sequential form, so it says nothing about concurrent interleavings; Loom checks are bounded models. Step 1 has its unit, fault and Loom tests, and they pass on Linux; none of them cuts the power. The tests of the later steps, crash tests included, are planned, not written or run.
+Nothing here is formally verified. The model reviewed with the engine design (74 tests, 1,000 random sequences) checks the lifetime rules in a reduced, sequential form, so it says nothing about concurrent interleavings; Loom checks are bounded models. What is in `src/tier/` has unit, fault and Loom tests, and the engine's tests of values on disk run on files too. They pass on Linux; none of them cuts the power. The tests of compaction, of records longer than a segment, and of captures and recovery in the disk store, crash tests included, are planned, not written or run.
 
 ## 1. Motivation and scope
 
@@ -409,16 +409,30 @@ The maintainer chose pipelined group sync, into reused segments (#1255).
 
 **What happens (Accepted).**
 - A `durable()` call fails if one of its records is past the synced end of the segment whose sync failed, whenever it is made. The demotions that wait for it fail: their records are released as never installed (§5), and the keys stay in memory. A call that names no such record is not affected, so a record that was released holds nobody up.
-- Demotion and compaction stop. `append` refuses with `WouldBlock` until a delay has passed, then takes records into a new segment, whose first sync is the retry. Success ends the stop, and failure doubles the delay. The engine gets no other signal; `stats()` says that demotion is stopped, for `INFO`.
+- Demotion and compaction stop. `append` refuses with `WouldBlock` until a delay has passed, then takes a record into a new segment, whose first sync is the retry. Success ends the stop, and failure doubles the delay. The engine gets no other signal; `stats()` says that demotion is stopped (`demotion_stopped`), for `INFO`.
+- There is one retry at a time, whether it comes from `append` or from compaction (#1277). Until it has ended, every other `append` gets `WouldBlock`, also once the delay has passed.
+- Only a sync that began after the latest failure, and that covers bytes written after it, ends the stop (#1277). One that had nothing to write succeeds without telling anything of the device. The retry ends the stop and nothing else: the records that the failed sync left stay failed.
 - No checkpoint, and no key already on disk, depends on the failed sync: every record an entry names was synced before the entry was installed, or before its slot was moved (§9). A checkpoint waits for no sync of an append (§10.4).
 - Compaction may empty the failed segment like any other, reading up to its synced end. Nothing past that end is ever named (§9).
 
 **Disk-side rules (Proposed).**
 - A failed sync is never treated as a success. A later sync that succeeds proves nothing about the earlier data: Linux reports a failed writeback once. So a record that was not synced before the failure is never reported as synced. A later demotion appends the value again, as a new record.
 - The module seals the segment and appends nothing more to it. Records in it that an earlier sync covered stay readable.
-- A failed write does the same to its segment: nothing past the segment's synced end is synced afterwards.
+- A failed write does the same to its segment: nothing past the segment's synced end is synced afterwards. It does not begin the stop.
 
-**Open (§13.4): a retry at the disk bound.** The retry needs a new segment. At `maxdisk` there may be no room for one: the failed segment still holds its synced records, and compaction, which would empty it, is stopped until the retry succeeds. The reserve has room for a segment, but the accepted text gives it to compaction's output and to a checkpoint's publication. What makes room for the retry, so that the stop can end, is left to step 3, which brings the reserve and compaction.
+**The retry of `append` (Proposed, within the rules above).** The states and what moves between them are in [details §11](tiered-storage-disk-specification.md#11-commit-method).
+- One record is the retry. The module syncs it without being asked: whoever appended it may release it, or never call `durable()`, and the stop must not depend on that.
+- A sync elsewhere that succeeds meanwhile, in a segment that was in use before the failure, answers its `durable()` calls and does not end the stop. Nor do the syncs that make a segment (§2), and one of those that fails does not begin it: it leaves no record unsynced.
+- A retry that cannot be written, or whose segment cannot be made, has failed as one whose sync fails.
+- The delay is 100 ms at first and 60 s at the most.
+
+**A retry at the disk bound (Accepted, #1277).**
+- `append`'s retry takes the segment made ahead of time if there is one. Otherwise it needs room for a file, as any `append` that makes a segment. When `maxdisk` has none it answers `StorageFull`, and the stop lasts until room comes. Nothing was tried then, so the delay does not grow. A device that is full gives the same error, but there the file was tried: the retry has failed, and the delay doubles (Proposed).
+- From step 3's compaction on, compaction may make the retry too, once the delay has passed. It may use the reserve's segment for it, never the manifest's part. That is safe because no slot moves before the sync. The sync of a healthy destination that is already open may count as the retry, under the same rules. This is not implemented.
+- What a failed retry of compaction leaves depends on its destination (Proposed, not implemented). In both cases the copies that were not synced are dropped, and their slots still name the victim.
+  - A new one has no slot pointing into it. Its file goes, and the reserve is whole again.
+  - One that was open before may hold records that earlier syncs covered and whose slots have moved there. They stay readable, so it is a failed segment like any other: its file stays, and keeps the room it took, until no slot points into it. Where that is the reserve's, compaction has no room for another retry, and the stop lasts until room comes some other way.
+- A segment of one long record is never the retry, and while demotion is stopped it is refused with `WouldBlock`. A failed sync of one begins the stop like any other. This is not implemented either.
 
 ## 8. Recovery
 
@@ -749,6 +763,8 @@ The engine design is accepted for 1.4 (#1214), with the commit method decided in
 | Pipelined group sync, into reused segments: an entry is installed only after its record is synced, with no setting for it | §7.2 | Engine design (#1255) |
 | `durable(ids)` completes when the records it names are synced, and fails, whenever it is called, if one of them never will be. It says nothing of other records. None of them is released before it answers | §3, §7.2, §7.3 | Engine design (#1258) |
 | After a failed sync: the demotions that wait for it fail, their records are released and the keys stay in memory; demotion and compaction stop. `append` refuses with `WouldBlock` until a delay has passed, then takes records into a new segment, whose first sync is the retry: success ends the stop, failure doubles the delay | §7.3 | Engine design (#1255, #1258) |
+| One retry at a time, from `append` or from compaction. Only a sync that began after the latest failure and covers bytes written after it ends the stop, and it changes nothing for records that are already failed | §7.3 | #1277 |
+| At `maxdisk`, compaction may make the retry in the reserve's segment, or with the next sync of a healthy destination that is open. Without a victim worth copying the stop lasts until room comes. A long record is never the retry | §7.3 | #1277 |
 | `stats()` says that demotion is stopped | §7.3 | Review (#1257) |
 | Compaction may empty a segment whose sync failed, reading up to its synced end; nothing past that end is ever named | §7.3, §9 | Engine design (#1258) |
 | A checkpoint waits for no sync of an append: the records it names were synced before their entries were installed, and a record counts as synced only once its segment's directory entry is | §10.4 | Engine design (#1258) |
@@ -774,7 +790,7 @@ The engine design is accepted for 1.4 (#1214), with the commit method decided in
 | Segment files | New and reused files written under a temporary name and renamed once their header is synced (§2) |
 | Streaming failures | End the full sync or backup; never stream wrong bytes or skip a damaged record (§10.3) |
 | Sync owner | One owner runs the syncs in rounds, and a round completes only the waiting `durable()` calls whose records are all synced (§7.2) |
-| Failed sync | Seal the segment; a later sync never makes up for a failed one (§7.3) |
+| Failed sync | Seal the segment; a later sync never makes up for a failed one. One record is the retry, synced without being asked; the delay goes from 100 ms to 60 s (§7.3) |
 | Files at start | Optional strict read of every named record (§8.2) |
 | Disabling tiering | Fails or migrates safely; never deletes data (§1) |
 
@@ -791,8 +807,6 @@ The engine design is accepted for 1.4 (#1214), with the commit method decided in
 | Decision | Owner | Waits on |
 | --- | --- | --- |
 | Where reads complete, finally: the module's threads or a worker-ring adapter (§6.2) | Both | Measuring the adapter against module threads in step 2 |
-| Which field of `stats()` says that demotion is stopped; the interface has none yet (§7.3) | Both | Step 2 |
-| What makes room for the segment of a retry when the tier is at `maxdisk`, so that a stop can end (§7.3) | Both | Step 3 |
 | The check that `append` asks before the extent table grows: it reserves nothing, so several appends can each be told that the same memory is free (§6.3) | Both | Step 3 |
 | `tier-capture-disk-timeout`, and which capture to cancel first (§10.6) | Engine | Step 4 |
 | Local snapshot file name and format; `dump.kdb` with tiering on; `--preload-file`; generation file (§10.2) | Engine | Step 4 |
