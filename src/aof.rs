@@ -5269,7 +5269,7 @@ pub fn recover_local(
 
     #[cfg(debug_assertions)]
     if let Some(dir) = std::env::var_os("KIVIDB_TEST_TIER_AT") {
-        crate::tier::keep_at(crate::tier::store::Place::Memory(dir.into()));
+        crate::tier::keep_at(crate::store::promote::place_for_test(dir.into()));
     }
 
     // `preload-file`: load exactly this, and nothing else. An operator who

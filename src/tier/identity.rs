@@ -80,6 +80,11 @@ impl TierDir {
         Ok(tier)
     }
 
+    /// Whether the directory has an identity file, damaged or not.
+    pub fn is_in(path: &Path) -> io::Result<bool> {
+        path.join(IDENTITY).try_exists()
+    }
+
     /// Opens a tier that has held nothing yet, and changes nothing there.
     /// `NotFound` when the directory holds none, `WouldBlock` while another has it
     /// open. `Unsupported` when it holds more than its identity: that is for

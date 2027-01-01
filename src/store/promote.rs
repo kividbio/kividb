@@ -491,10 +491,13 @@ impl Captured {
 /// The record that `read` reads for a snapshot. One the disk had no time for is
 /// asked for `again`: a busy disk makes a snapshot slow, and does not fail it. Not
 /// once `wanted` is an error, which is the answer then.
+///
+/// A pause is not longer than what is left until `until`.
 pub fn wait_for_capture(
     mut read: Completion<Buf>,
     again: impl Fn() -> Completion<Buf>,
     wanted: impl Fn() -> std::io::Result<()>,
+    until: Option<Instant>,
 ) -> std::io::Result<Buf> {
     let began = Instant::now();
     let mut pause = CAPTURE_PAUSE;
@@ -505,11 +508,17 @@ pub fn wait_for_capture(
                     && began.elapsed() < CAPTURE_REFUSED => {}
             answer => return answer,
         }
-        std::thread::sleep(pause);
+        std::thread::sleep(pause_within(pause, until));
         wanted()?;
         pause = (pause * 2).min(Duration::from_secs(1));
         read = again();
     }
+}
+
+fn pause_within(pause: Duration, until: Option<Instant>) -> Duration {
+    until.map_or(pause, |until| {
+        pause.min(until.saturating_duration_since(Instant::now()))
+    })
 }
 
 /// How often a record is read that [`read_each`] could not have, and the pause before
@@ -555,7 +564,7 @@ pub fn read_each<'a>(
         bytes -= one.on_disk_len();
         let mut tried = 1;
         let value = loop {
-            let record = wait_for_capture(read, || one.read(), in_time);
+            let record = wait_for_capture(read, || one.read(), in_time, until);
             let value = record.and_then(|record| {
                 crate::snapshot::value_of_record(&record).ok_or_else(|| {
                     std::io::Error::new(
@@ -575,7 +584,8 @@ pub fn read_each<'a>(
                 }
                 Err(_) => {}
             }
-            std::thread::sleep(EACH_PAUSE * (1 << (tried - 1)));
+            std::thread::sleep(pause_within(EACH_PAUSE * (1 << (tried - 1)), until));
+            in_time()?;
             tried += 1;
             read = one.read();
         };
@@ -1064,6 +1074,21 @@ pub fn open_for_test() -> &'static crate::tier::Store {
     tier
 }
 
+/// Where a start keeps the store tests run on: of the same kind, in `dir`.
+#[cfg(debug_assertions)]
+pub fn place_for_test(dir: std::path::PathBuf) -> crate::tier::store::Place {
+    use crate::tier::store::Place;
+    #[cfg(unix)]
+    if std::env::var_os("KIVIDB_TEST_TIER").is_some_and(|tier| tier == "disk") {
+        return Place::Disk(crate::tier::disk::DiskPlace {
+            path: dir,
+            options: crate::tier::disk::Options::new(4 << 30),
+            may_grow: Box::new(|_| true),
+        });
+    }
+    Place::Memory(dir)
+}
+
 #[cfg(all(unix, any(test, debug_assertions)))]
 fn disk_for_test() -> std::io::Result<crate::tier::disk::DiskStore> {
     use crate::tier::{disk, identity::TierDir};
@@ -1178,5 +1203,23 @@ mod tests {
             Ok(())
         });
         assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        // A disk that refuses, or fails, is not waited for past it either. Without a
+        // bound, the pause that it ends in would be twice as long as all before.
+        use crate::tier::store::faults::Faults;
+        let tier = open_for_test();
+        let ends = |longest: u64| {
+            let began = Instant::now();
+            let until = began + Duration::from_millis(longest);
+            let ended = read_each(&keys, Some(until), |_, _| Ok(()));
+            assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            began.elapsed()
+        };
+        Faults::refuse(&tier.faults, 1_000_000);
+        let took = ends(700);
+        Faults::refuse(&tier.faults, 0);
+        assert!(took >= Duration::from_millis(700) && took < Duration::from_millis(1200));
+        Faults::fail(&tier.faults, 1_000_000);
+        ends(120);
+        Faults::fail(&tier.faults, 0);
     }
 }

@@ -1,15 +1,24 @@
 # Tiered storage: design
 
-Status: accepted for 1.4. Nothing here is implemented yet.
+Status: accepted for 1.4, and being built. There is no setting for it yet: a
+release build opens no tier, and a debug build opens one for the tests.
+
+| | In the tree | Not yet |
+|---|---|---|
+| Commands | every command on a value on disk, parked on both I/O models; transactions, scripts, blocking commands, a replica's stream and the log's replay | replies from the record of a string that stay on disk |
+| Demotion | by a thread of its own, every type but vector sets, time series linked to others and documents that an index covers; strings up to 32 MB, other values up to 8 MB | longer values; the settings |
+| Captures, saves and starts | checkpoints that name places, full syncs and backups that read the records, starts from the snapshot a dump names, on the real disk store | loading in bounded memory, a full sync streamed as it is laid out; the rounds of [Reclaiming at the bound](#reclaiming-at-the-bound) |
+| Disk module | segments, asynchronous reads, syncs in batches, the stop after a failed sync, captures, snapshots, recovery | segment compaction and the reserve; segments of one long record; direct I/O |
+| Around it | | configuration, `INFO`, metrics, user documentation, the measurements against the targets below |
 
 Tiered storage lets a dataset be larger than memory: values that are rarely
 used live on a local NVMe disk, and the keys, and the values in use, stay in
 memory. It is off unless configured. With it off, the server runs the code it
 runs today.
 
-This page fixes three things before any code: the targets, the engine side
-(how commands meet a value that is on disk), and the interface of the disk
-module, so that the two halves can be built side by side.
+This page fixes three things: the targets, the engine side (how commands
+meet a value that is on disk), and the interface of the disk module, so that
+the two halves can be built side by side.
 
 ## Targets
 
@@ -959,9 +968,6 @@ Linux NVMe; the hot-path check runs on every one.
 
 ## Open points
 
-- Which types 1.4 demotes: strings first, with collections once their
-  write generation exists (see [Demotion and `maxmemory`](#demotion-and-maxmemory)),
-  or all of them in 1.4.
 - Whether a first read of a string on disk replies from the record by
   default, or promotes: decided by the skewed-read measurement in step 3.
 - Encryption of segments at rest: not in 1.4.

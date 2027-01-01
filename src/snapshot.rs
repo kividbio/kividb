@@ -7368,7 +7368,8 @@ pub fn freeze_dataset(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
 ) -> std::io::Result<FrozenDataset> {
-    freeze_dataset_at(&mut on_disk::Turn::default(), store, index_store)
+    let mut turn = on_disk::Turn::take(crate::tier::capture::CaptureKind::FullSync)?;
+    freeze_dataset_at(&mut turn, store, index_store)
 }
 
 /// [`freeze_dataset`], with the turn its capture took before writes were held. It is
@@ -7535,7 +7536,7 @@ fn freeze_with_threads(
                     scope.spawn_released(move || {
                         let started = std::time::Instant::now();
                         let captured = capture_slot(
-                            (at, turn),
+                            turn,
                             run,
                             out,
                             failed,
@@ -7692,7 +7693,7 @@ impl ShardShare {
 /// A slot leaves the scan just once, even when it takes a second run.
 /// The two runs reuse one spill stream but keep separate output positions.
 fn capture_slot(
-    db: (usize, bool),
+    turn: bool,
     run: &[&store::Shard],
     out: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
@@ -7701,10 +7702,12 @@ fn capture_slot(
 ) -> io::Result<(FrozenPart, Option<FrozenPart>)> {
     let ((scanning, _), (spill, slot, stream)) = match (team, out) {
         (Some(team), Some(out)) => (team, out),
-        (_, out) => return capture_run(db, run, out, failed, None, None).map(|part| (part, None)),
+        (_, out) => {
+            return capture_run(turn, run, out, failed, None, None).map(|part| (part, None));
+        }
     };
     let mut part = capture_run(
-        db,
+        turn,
         run,
         Some((spill, slot, stream)),
         failed,
@@ -7725,7 +7728,7 @@ fn capture_slot(
         let tail = ranges.take_suffix(slot);
         if !tail.is_empty() {
             let suffix = capture_run(
-                db,
+                turn,
                 &shards[tail],
                 Some((spill, slot, stream)),
                 failed,
@@ -7742,7 +7745,7 @@ fn capture_slot(
 /// with writes held. `turn`: its capture has one (`on_disk`).
 /// It stops at the next shard once another thread has failed (`failed`).
 fn capture_run(
-    (db, turn): (usize, bool),
+    turn: bool,
     run: &[&store::Shard],
     spill: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
@@ -7762,7 +7765,7 @@ fn capture_run(
     let mut encoded = SpillingBuf::new(spill);
     let mut sketches = Vec::new();
     let mut timed = Vec::new();
-    let mut on_disk = on_disk::Kept::new(turn);
+    let mut on_disk = on_disk::Kept::default();
     let mut counted = crate::memory_use::NotCounted::default();
     let mut series_links = SeriesLinks::default();
     for shard in run {
@@ -7787,7 +7790,10 @@ fn capture_run(
                 ValueRef::String(_) => strings.push(entry.hold()),
                 // Nor does it wait for the disk.
                 ValueRef::OnDisk(_) => {
-                    on_disk.push(&entry, db);
+                    if !turn {
+                        return Err(on_disk::no_turn());
+                    }
+                    on_disk.push(&entry);
                     counted.set(part_bytes(&strings, &sketches, &timed, &on_disk));
                 }
                 // A sketch kept out of eviction is written as the values
@@ -12474,7 +12480,7 @@ mod spill_tests {
                     &shards[mid..]
                 };
                 let (_, suffix) = capture_slot(
-                    (0, false),
+                    false,
                     run,
                     Some((&config, slot, &mut stream)),
                     &failed,
@@ -12758,7 +12764,7 @@ mod spill_tests {
                 let scanning = std::sync::atomic::AtomicUsize::new(scanners);
                 let mut stream = SpillStream::default();
                 let (mut part, suffix) = capture_slot(
-                    (0, false),
+                    false,
                     &run,
                     Some((&config, 0, &mut stream)),
                     &AtomicBool::new(false),
@@ -13275,7 +13281,7 @@ mod spill_tests {
         let scanning = std::sync::atomic::AtomicUsize::new(1);
         let mut streams = [SpillStream::default(), SpillStream::default()];
         let (mut part, _) = capture_slot(
-            (0, false),
+            false,
             &[&store[0][shard]],
             Some((&config, 0, &mut streams[0])),
             &failed,
@@ -13355,7 +13361,7 @@ mod spill_tests {
             let scanning = std::sync::atomic::AtomicUsize::new(scanners);
             let mut streams: Vec<_> = (0..slots).map(|_| SpillStream::default()).collect();
             let (mut part, _) = capture_slot(
-                (0, false),
+                false,
                 &run,
                 Some((&config, 0, &mut streams[0])),
                 &failed,

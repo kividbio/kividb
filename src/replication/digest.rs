@@ -388,6 +388,12 @@ pub fn dataset_digest(store: &crate::store::Store, longest: Duration) -> io::Res
         });
         total = total.wrapping_add(keys_sum?);
     }
+    // What was in time on each thread need not be for all of it. One with every value in
+    // memory takes what it takes.
+    let some = crate::tier::store().map(crate::tier::SegmentStore::stats);
+    if some.is_some_and(|there| there.records > 0) && Instant::now() > until {
+        return Err(io::Error::other("the values on disk take too long to read"));
+    }
     Ok(total)
 }
 
