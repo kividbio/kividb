@@ -10,6 +10,10 @@
 //!   before. What is later is of that save, or of one after it that did not end
 //!   either.
 //!
+//! The mark says which temporary file is to become the dump, before it does. That file is
+//! there until it is the dump, in one step: so a start knows from the mark alone whether
+//! a save got as far, also if the dump is gone since and the mark was not removed.
+//!
 //! Any other is a dataset whose dump is not here: the data directory is not mounted, or
 //! is another's, or the dump in it was put back from before. The start is refused then,
 //! and nothing was removed or written.
@@ -29,9 +33,15 @@ const MAGIC: &str = "kividb-saving-1";
 /// for one up to it.
 static IN_PLACE: AtomicU64 = AtomicU64::new(0);
 
-/// The snapshots of this tier after this one are of saves that did not end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Mark(SnapshotId);
+/// The snapshots of `tier` after the one numbered `before` are of saves that did not end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Mark {
+    tier: [u8; 16],
+    before: u64,
+    /// The snapshot whose dump is being put in place, and the name that has until then:
+    /// once that is gone, no snapshot up to this one is of such a save.
+    installing: Option<(u64, String)>,
+}
 
 impl Mark {
     /// The one in the data directory. None that can be read is as none: what it was for
@@ -47,13 +57,37 @@ impl Mark {
             return None;
         }
         let tier = u128::from_str_radix(lines.next()?, 16).ok()?.to_be_bytes();
-        let number = lines.next()?.parse().ok()?;
-        Some(Mark(SnapshotId { tier, number }))
+        let before = lines.next()?.parse().ok()?;
+        let installing = match lines.next() {
+            Some(number) => Some((number.parse().ok()?, lines.next()?.to_string())),
+            None => None,
+        };
+        Some(Mark {
+            tier,
+            before,
+            installing,
+        })
     }
 
-    fn write(self) -> io::Result<()> {
-        let tier = u128::from_be_bytes(self.0.tier);
-        let body = format!("{MAGIC}\n{tier:032x}\n{}", self.0.number);
+    /// What it says now: no dump is being put in place.
+    fn settled(self) -> Mark {
+        let before = match &self.installing {
+            Some((number, name)) if !Path::new(name).exists() => *number,
+            _ => self.before,
+        };
+        Mark {
+            before,
+            installing: None,
+            ..self
+        }
+    }
+
+    fn write(&self) -> io::Result<()> {
+        let tier = u128::from_be_bytes(self.tier);
+        let mut body = format!("{MAGIC}\n{tier:032x}\n{}", self.before);
+        if let Some((number, name)) = &self.installing {
+            body += &format!("\n{number}\n{name}");
+        }
         let text = format!("{body}\n{}\n", Self::sum(&body));
         crate::aof::write_file_durably(PATH, text.as_bytes())
     }
@@ -61,34 +95,77 @@ impl Mark {
     fn sum(body: &str) -> String {
         format!("{:016x}", xxhash_rust::xxh3::xxh3_64(body.as_bytes()))
     }
+
+    /// Have the file say this, on disk.
+    fn keep(&self) -> io::Result<()> {
+        if Mark::read().as_ref() == Some(self) {
+            // It may be there without being on disk, after a sync that failed.
+            return crate::aof::sync_dir();
+        }
+        self.write()
+    }
 }
 
-/// A save is about to publish a snapshot with values: once this has returned, a start
-/// that finds it without its dump knows it for what it is. A mark that is there stays,
-/// as the save that left it is not settled either.
-pub(super) fn begins(tier: &Store) -> io::Result<()> {
+/// A save is about to publish a snapshot, with `values` or not: once this has returned,
+/// a start that finds it without its dump knows it for what it is. A mark that is there
+/// stays, as the save that left it is not settled either.
+pub(super) fn begins(tier: &Store, values: bool) -> io::Result<()> {
     let newest = tier.published().last().map_or(0, |there| there.number);
-    let in_place = IN_PLACE.load(Relaxed);
     let id = tier.tier_id();
-    let before = Mark::read()
-        .filter(|Mark(mark)| mark.tier == id && mark.number <= newest)
-        .map_or(newest, |Mark(mark)| mark.number)
-        .max(in_place);
-    let mark = Mark(SnapshotId {
-        tier: id,
-        number: before,
-    });
-    if Mark::read() == Some(mark) {
+    let mark = Mark::read()
+        .filter(|mark| mark.tier == id)
+        .map(Mark::settled)
+        .filter(|mark| mark.before <= newest);
+    if mark.is_none() && !values {
         return Ok(());
     }
-    mark.write()
+    let before = mark.map_or(newest, |mark| mark.before);
+    Mark {
+        tier: id,
+        before: before.max(IN_PLACE.load(Relaxed)),
+        installing: None,
+    }
+    .keep()
+}
+
+/// The dump of `snapshot` is written and synced as `name`, and is to be put in its place
+/// next.
+pub fn installs(snapshot: SnapshotId, name: &str) -> io::Result<()> {
+    match Mark::read() {
+        Some(mark) if mark.tier == snapshot.tier => Mark {
+            installing: Some((snapshot.number, name.to_string())),
+            ..mark
+        }
+        .write(),
+        _ => Ok(()),
+    }
+}
+
+/// Before the temporary files of dumps are removed: whether they may be.
+pub fn settles() -> bool {
+    match Mark::read() {
+        Some(mark) if mark.installing.is_some() => match mark.settled().write() {
+            Ok(()) => true,
+            Err(e) => {
+                log_warn!(
+                    "{PATH} could not be written: {e}: the dumps of saves that did not end stay"
+                );
+                false
+            }
+        },
+        _ => true,
+    }
 }
 
 /// The dump of `snapshot` is in place, and on disk: no save before it matters any more.
 pub(super) fn ended(snapshot: SnapshotId) {
     IN_PLACE.store(snapshot.number, Relaxed);
-    if let Err(e) = crate::aof::remove_durably(PATH) {
-        // The next save, or start, has it say what is so.
+    let removed = match crate::aof::injected_failure("mark-stays") {
+        true => Err(io::Error::other("it was to stay")),
+        false => crate::aof::remove_durably(PATH),
+    };
+    if let Err(e) = removed {
+        // It says the same as none would.
         log_warn!("{PATH} could not be removed: {e}");
     }
 }
@@ -111,12 +188,13 @@ pub(super) fn known(tier: &Store, dir: &Path, from: From<'_>) -> io::Result<()> 
         From::Dump(_, named) => named.map(|named| named.number),
         From::Nothing | From::Preload => None,
     };
-    let mark = Mark::read().filter(|Mark(mark)| mark.tier == tier.tier_id());
+    let mark = Mark::read().filter(|mark| mark.tier == tier.tier_id());
+    let mark = mark.map(Mark::settled);
     let explained = |number: u64| match from {
         From::Preload => false,
         _ => {
             named.is_some_and(|named| number <= named)
-                || mark.is_some_and(|Mark(before)| number > before.number)
+                || mark.as_ref().is_some_and(|mark| number > mark.before)
         }
     };
     let there = tier.published();
@@ -134,10 +212,12 @@ pub(super) fn known(tier: &Store, dir: &Path, from: From<'_>) -> io::Result<()> 
                 .iter()
                 .any(|there| there.values && there.number > number)
             {
-                let mark = Mark(SnapshotId { tier, number });
-                if Mark::read() != Some(mark) {
-                    mark.write()?;
+                Mark {
+                    tier,
+                    before: number,
+                    installing: None,
                 }
+                .keep()?;
             } else {
                 crate::aof::remove_durably(PATH)?;
             }

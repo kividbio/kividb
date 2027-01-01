@@ -399,9 +399,7 @@ impl Resolved {
         let Some(tier) = crate::tier::store().filter(|tier| tier.keeps_snapshots()) else {
             return Ok(None);
         };
-        if self.dbs.iter().any(|db| db.count > 0) {
-            unfinished::begins(tier)?;
-        }
+        unfinished::begins(tier, self.dbs.iter().any(|db| db.count > 0))?;
         let publish = |capture| {
             tier.publish(capture).map_err(|e| {
                 let why = format!("the storage tier could not keep the snapshot: {e}");

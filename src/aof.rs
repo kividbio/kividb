@@ -2747,7 +2747,7 @@ pub(crate) fn remove_durably(path: &str) -> std::io::Result<()> {
 
 /// Make the renames in the data directory durable before what depends on
 /// them: a power cut must not keep a later step and lose an earlier one.
-fn sync_dir() -> std::io::Result<()> {
+pub(crate) fn sync_dir() -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::fs::File::open(".")?.sync_all()?;
@@ -3870,6 +3870,9 @@ fn is_temp_dump(name: &str) -> bool {
 /// before it saves anything: every such file is then another process's, one
 /// with this pid included, as every start in a container has the same.
 pub fn remove_cut_short_dumps() {
+    if !crate::snapshot::on_disk::unfinished::settles() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(".") else {
         return;
     };
@@ -3906,15 +3909,21 @@ pub(crate) fn write_and_install(
     if injected_failure_for_now("checkpoint-fails") {
         return Err(std::io::Error::other("the checkpoint was to fail"));
     }
+    use crate::snapshot::on_disk::unfinished;
     let tmp = temp_dump_name();
     let snapshot = frozen
         .write_file(&tmp)
         .and_then(|snapshot| {
+            if let Some(snapshot) = snapshot {
+                unfinished::installs(snapshot, &tmp)?;
+            }
             install_dump(&tmp, generation, alone)?;
             Ok(snapshot)
         })
         .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
+            if unfinished::settles() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         })?;
     if let Some(snapshot) = snapshot {
         failpoint("dump-installed");
@@ -3945,6 +3954,9 @@ fn install_dump(tmp: &str, generation: u64, alone: bool) -> std::io::Result<()> 
     }
     sync_dir()?;
     failpoint("dump-installing");
+    if injected_failure_for_now("dump-not-installed") {
+        return Err(eio());
+    }
     std::fs::rename(tmp, "dump.kdb")?;
     // On disk before the old log goes.
     sync_dir()

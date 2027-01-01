@@ -119,7 +119,8 @@ pub trait Captures: SegmentStore {
     fn tier_id(&self) -> [u8; 16];
 
     /// The snapshots that are there, by their numbers from the lowest: those a start
-    /// might find, one whose [`publish`](Captures::publish) gave an error among them.
+    /// might find. One whose [`publish`](Captures::publish) gave an error is among
+    /// them, and one that is to go, until its files have gone. May wait for that.
     /// Also between [`recover`](Restart::recover) and [`bound`](Restart::bound), when
     /// the engine asks whether it is to go on: until then nothing is removed.
     fn published(&self) -> Vec<Published>;

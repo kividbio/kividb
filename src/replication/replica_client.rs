@@ -1813,9 +1813,22 @@ async fn run_replication_session(
                 let _read = match tiered {
                     true => {
                         let whole = transaction.as_ref().map(|whole| &whole.commands[..]);
-                        read_before_turn(store, selected_db, whole, &repl_buf[head..])
-                            .await
-                            .map_err(|e| not_applied(e.into()))?
+                        match read_before_turn(store, selected_db, whole, &repl_buf[head..]).await {
+                            Ok(pins) => pins,
+                            Err(e) => {
+                                // The position is another session's to let go of, if
+                                // this node was pointed elsewhere meanwhile.
+                                let _applying = repl_state.apply_lock.lock();
+                                if repl_state.generation() != my_generation {
+                                    log_info!(
+                                        "Replication: Command stream from {addr} superseded \
+                                         (epoch {my_generation}) — dropping connection"
+                                    );
+                                    return Ok(SessionEnd::Superseded);
+                                }
+                                return Err(not_applied(e.into()));
+                            }
+                        }
                     }
                     false => Default::default(),
                 };

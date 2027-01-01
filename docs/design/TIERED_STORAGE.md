@@ -459,8 +459,14 @@ move is decided from Linux RSS measurements, not ahead of them.
     values, it writes and syncs `dump.kdb.saving` in the data directory, with
     the tier's id and the newest snapshot there is: later ones of that tier
     are its own. A mark that is there stays, and explains those of the saves
-    after it too; it goes once a dump is installed and synced. It never
-    reaches back to the snapshot of a dump that was installed.
+    after it too; it goes once a dump is installed and synced. Before a dump
+    takes its place, the mark is written again with the snapshot's number and
+    the dump's temporary name. That name is there until the dump has its
+    place, in one step, so the mark says for itself whether the save got as
+    far: if it did, neither that snapshot nor an earlier one is of a save
+    that did not end, also when the dump is gone by the next start and the
+    mark is still there. A start settles this before it removes temporary
+    files.
 
   Any other belongs to a dump that is not here: there is none, as with a
   volume that is not mounted, or it names no values, or those of another
@@ -755,7 +761,8 @@ pub trait SegmentStore: Send + Sync {
 
     /// The tier's id, and the snapshots that are there, each with its number and
     /// whether it holds records (one that is damaged counts as one that does).
-    /// Asked at a start before `bound()`, with nothing removed until then.
+    /// One that is to go is listed until its files have gone. Asked at a start
+    /// before `bound()`, with nothing removed until then.
     fn tier_id(&self) -> [u8; 16];
     fn published(&self) -> Vec<Published>;
 

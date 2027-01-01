@@ -41,6 +41,8 @@ struct Table {
     last_published: u64,
     /// Those of `published` whose file cannot be read.
     damaged: BTreeSet<u64>,
+    /// Those that are to go, and whose files could not be removed.
+    to_go: Vec<Published>,
     /// Of a start: ids are being bound.
     binding: Option<Held>,
     /// A start or the load of a full sync, which may go past the bound.
@@ -48,6 +50,15 @@ struct Table {
 }
 
 impl Table {
+    /// Those published.
+    fn all(&self) -> Vec<Published> {
+        let of = |(&number, held): (&u64, &Held)| Published {
+            number,
+            values: !held.is_empty() || self.damaged.contains(&number),
+        };
+        self.published.iter().map(of).collect()
+    }
+
     /// Released while a capture has the turn: its record is there still.
     fn is_released(&self, extent: ExtentId) -> bool {
         let released = self.released.as_ref();
@@ -156,6 +167,11 @@ fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(&tmp, dir.join(name))?;
+    if crate::aof::injected_failure_for_now("tier-does-not-sync") {
+        return Err(io::Error::other(
+            "the tier's directory was not to be synced",
+        ));
+    }
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
@@ -453,13 +469,24 @@ impl Captures for MemoryStore {
             table.last_published += 1;
             (table.last_published, table.appended)
         };
-        if let Some(dir) = &self.dir {
-            write_snapshot(dir, self.tier, number, &capture.held, appended)?;
-        }
+        let written = match &self.dir {
+            Some(dir) => {
+                let written = write_snapshot(dir, self.tier, number, &capture.held, appended);
+                // With an error it may be there all the same.
+                if !dir.join(format!("snapshot-{number}")).exists() {
+                    written?;
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                written
+            }
+            None => Ok(()),
+        };
         let bytes = bytes_of(&capture.held);
         let mut table = self.shared.table.lock();
         table.published_bytes += bytes;
         table.published.insert(number, capture.held);
+        drop(table);
+        written?;
         Ok(SnapshotId {
             tier: self.tier,
             number,
@@ -471,17 +498,25 @@ impl Captures for MemoryStore {
         let SnapshotId { tier, number } = snapshot;
         let there = tier == self.tier && table.published.contains_key(&number);
         assert!(there, "no such snapshot");
+        let mut to_go = std::mem::take(&mut table.to_go);
+        let all = table.all();
+        to_go.extend(all.into_iter().filter(|one| one.number < number));
         // Let go of with the table free.
         let kept = table.published.split_off(&number);
         let gone = std::mem::replace(&mut table.published, kept);
         table.published_bytes -= gone.values().map(bytes_of).sum::<u64>();
         table.damaged = table.damaged.split_off(&number);
         drop(table);
-        // One that stays is found again by the next start, and goes then.
-        for number in gone.keys() {
-            if let Some(dir) = &self.dir {
-                let _ = std::fs::remove_file(dir.join(format!("snapshot-{number}")));
-            }
+        drop(gone);
+        if let Some(dir) = &self.dir {
+            // Tried again with the next one, or by the next start's.
+            to_go.retain(|one| {
+                let file = dir.join(format!("snapshot-{}", one.number));
+                crate::aof::injected_failure_for_now("tier-keeps-snapshots")
+                    || std::fs::remove_file(file)
+                        .is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+            });
+            self.shared.table.lock().to_go = to_go;
         }
     }
 
@@ -491,11 +526,10 @@ impl Captures for MemoryStore {
 
     fn published(&self) -> Vec<Published> {
         let table = self.shared.table.lock();
-        let of = |(&number, held): (&u64, &Held)| Published {
-            number,
-            values: !held.is_empty() || table.damaged.contains(&number),
-        };
-        table.published.iter().map(of).collect()
+        // Those have lower numbers.
+        let mut all = table.to_go.clone();
+        all.extend(table.all());
+        all
     }
 }
 

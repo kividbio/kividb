@@ -585,6 +585,10 @@ fn kill(mut server: Server) {
     server.child.wait().unwrap();
 }
 
+fn on_files() -> bool {
+    std::env::var("KIVIDB_TEST_TIER").is_ok_and(|tier| tier == "disk")
+}
+
 /// The snapshots the tier has.
 fn snapshots(dir: &Dir) -> Vec<String> {
     let files = std::fs::read_dir(dir.path().join("tier")).unwrap();
@@ -1436,10 +1440,24 @@ fn saves_that_did_not_end_are_told_from_others() {
                 if first != "no dump" {
                     assert_eq!(conn.cmd("GET first"), value(1), "{case}");
                 }
+                let values = |conn: &mut Conn| {
+                    assert_eq!(number(conn, "DBSIZE"), wanted, "{case}");
+                    for n in 0..3 {
+                        let there = if aof == "yes" {
+                            value(n)
+                        } else {
+                            "(nil)".into()
+                        };
+                        assert_eq!(conn.cmd(&format!("GET k{n}")), there, "{case}");
+                    }
+                    if first != "no dump" {
+                        assert_eq!(conn.cmd("GET first"), value(1), "{case}");
+                    }
+                };
+                values(&mut conn);
                 kill(server);
                 let server = kept(&dir, io, &extra);
-                let now = number(&mut server.conn(), "DBSIZE");
-                assert_eq!(now, wanted, "{case}");
+                values(&mut server.conn());
             }
         }
     }
@@ -1515,6 +1533,128 @@ fn a_mark_does_not_outlive_the_dump_it_was_for() {
         std::fs::remove_file(dir.path().join("dump.kdb")).unwrap();
         let said = refusal(&dir, &extra, &[KEPT]);
         assert!(said.contains("there is no dump.kdb"), "AOF {aof}: {said}");
+    }
+}
+
+/// Once a dump is in its place its snapshot is not taken for one of a save that did not
+/// end, whatever became of the mark: the dump alone may go before the next start.
+#[test]
+fn a_dump_that_was_in_place_is_missed_whenever_it_goes() {
+    let io = io_models()[0];
+    for aof in ["no", "yes"] {
+        for stays in [false, true] {
+            let case = format!("AOF {aof}, the mark stays: {stays}");
+            let dir = new_dir();
+            let extra = ["--appendonly", aof, "--appendfsync", "always"];
+            let step = if stays {
+                "mark-stays"
+            } else {
+                "dump-installed"
+            };
+            let env = [KEPT, ("KIVIDB_TEST_FAILPOINTS", step)];
+            let server = Server::start_with(dir.clone(), io, &extra, &env);
+            let mut conn = server.conn();
+            fill(&mut conn);
+            if stays {
+                checkpoint(&dir, &mut conn, aof);
+                kill(server);
+            } else {
+                killed_at(&dir, server, aof, step, 1);
+            }
+            assert!(dir.path().join("dump.kdb.saving").exists(), "{case}");
+            let (dump, moved) = (dir.path().join("dump.kdb"), dir.path().join("moved"));
+            std::fs::rename(&dump, &moved).unwrap();
+            for _ in 0..2 {
+                let said = refusal(&dir, &extra, &[KEPT]);
+                assert!(said.contains("there is no dump.kdb"), "{case}: {said}");
+            }
+            std::fs::rename(&moved, &dump).unwrap();
+            let server = Server::start_with(dir.clone(), io, &extra, &env[..1]);
+            assert_eq!(dataset(&mut server.conn()).len(), 19, "{case}");
+        }
+    }
+}
+
+/// A save that fails as its dump is to take its place did not end either.
+#[test]
+fn a_dump_that_could_not_be_put_in_place_was_not() {
+    let io = io_models()[0];
+    for aof in ["no", "yes"] {
+        for first in [true, false] {
+            let case = format!("AOF {aof}, first {first}");
+            let dir = new_dir();
+            let extra = ["--appendonly", aof, "--appendfsync", "always"];
+            let env = [KEPT, ("KIVIDB_TEST_FAILPOINTS", "dump-not-installed")];
+            let server = Server::start_with(dir.clone(), io, &extra, &env);
+            let mut conn = server.conn();
+            fill(&mut conn);
+            if !first {
+                checkpoint(&dir, &mut conn, aof);
+            }
+            let fails = dir.path().join("inject.dump-not-installed");
+            std::fs::write(&fails, "").unwrap();
+            let all = dataset_on_disk(&mut conn);
+            if aof == "yes" {
+                conn.cmd("BGREWRITEAOF");
+                wait_until(&case, || {
+                    conn.cmd("INFO persistence")
+                        .contains("aof_last_bgrewrite_status:err")
+                });
+            } else {
+                assert!(conn.cmd("SAVE").starts_with('-'), "{case}");
+            }
+            kill(server);
+            std::fs::remove_file(fails).unwrap();
+            let server = kept(&dir, io, &extra);
+            let mut conn = server.conn();
+            let wanted = if first && aof == "no" { vec![] } else { all };
+            assert_eq!(dataset(&mut conn), wanted, "{case}");
+            checkpoint(&dir, &mut conn, aof);
+            assert_eq!(snapshots(&dir).len(), 1, "{case}");
+        }
+    }
+}
+
+/// Snapshots that could not be removed are older than the dump, which says so: also one
+/// with every value in it.
+#[test]
+fn a_start_knows_of_snapshots_that_could_not_be_removed() {
+    let io = io_models()[0];
+    for aof in ["no", "yes"] {
+        let dir = new_dir();
+        let extra = ["--appendonly", aof, "--appendfsync", "always"];
+        // Of the stand-in: `tier::disk` has a test of its own.
+        let steps = "tier-keeps-snapshots,tier-does-not-sync";
+        let env = [KEPT, ("KIVIDB_TEST_FAILPOINTS", steps)];
+        let server = Server::start_with(dir.clone(), io, &extra, &env);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        if aof == "no" {
+            // One that is there though it was not said to be, before the first dump.
+            let fails = dir.path().join("inject.tier-does-not-sync");
+            std::fs::write(&fails, "").unwrap();
+            let failed = conn.cmd("SAVE").starts_with('-');
+            assert!(failed || on_files(), "AOF {aof}");
+            std::fs::remove_file(fails).unwrap();
+        } else {
+            checkpoint(&dir, &mut conn, aof);
+        }
+        let keeps = dir.path().join("inject.tier-keeps-snapshots");
+        std::fs::write(&keeps, "").unwrap();
+        conn.cmd("FLUSHALL");
+        conn.cmd("SET a b");
+        for _ in 0..3 {
+            checkpoint(&dir, &mut conn, aof);
+        }
+        kill(server);
+        std::fs::remove_file(keeps).unwrap();
+        let server = kept(&dir, io, &extra);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("GET a"), "b", "AOF {aof}");
+        checkpoint(&dir, &mut conn, aof);
+        checkpoint(&dir, &mut conn, aof);
+        assert_eq!(snapshots(&dir).len(), 1, "AOF {aof}");
+        assert!(dump_of(&dir).starts_with(b"KIVIDB01"), "AOF {aof}");
     }
 }
 

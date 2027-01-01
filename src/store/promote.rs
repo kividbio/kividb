@@ -547,7 +547,10 @@ pub fn read_each<'a>(
             reading.push_back((one, one.read()));
         }
         let Some((one, mut read)) = reading.pop_front() else {
-            return Ok(());
+            return match keys.is_empty() {
+                true => Ok(()),
+                false => in_time(),
+            };
         };
         bytes -= one.on_disk_len();
         let mut tried = 1;
@@ -576,6 +579,8 @@ pub fn read_each<'a>(
             tried += 1;
             read = one.read();
         };
+        // A read that was ready did not wait.
+        in_time()?;
         each(one, value)?;
     }
 }
@@ -1137,4 +1142,41 @@ fn demote_once(store: &Store, db: usize, key: &[u8]) -> std::io::Result<Option<b
         tier.release(extent, len);
     }
     Ok(went.then_some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Also where no read has to be waited for.
+    #[test]
+    fn no_value_is_given_after_the_time_is_up() {
+        let store = crate::store::new_store(1);
+        let text = vec![b'v'; 1000];
+        let value = KiviDBValue::String(crate::types::SharedBytes::from(&text[..]));
+        crate::write_lock!(get_shard(&store[0], "k")).insert("k", value);
+        assert!(demote_for_test(&store, 0, b"k").unwrap());
+        let mut keys = Vec::new();
+        for entry in crate::read_lock!(get_shard(&store[0], "k")).entries() {
+            keys.push(Captured::new(&entry, 0));
+        }
+        let given = |until: Option<Instant>| {
+            let mut given = 0;
+            let ended = read_each(&keys, until, |_, _| {
+                given += 1;
+                Ok(())
+            });
+            (given, ended.map_err(|e| e.kind()))
+        };
+        assert_eq!(given(None), (1, Ok(())));
+        let past = Instant::now() - Duration::from_millis(1);
+        assert_eq!(given(Some(past)), (0, Err(std::io::ErrorKind::TimedOut)));
+        // Nor is what was given in time enough, if the last took too long.
+        let soon = Instant::now() + Duration::from_millis(300);
+        let ended = read_each(&keys, Some(soon), |_, _| {
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(())
+        });
+        assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
 }
