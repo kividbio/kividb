@@ -21,6 +21,8 @@ mod large_collection;
 pub(crate) mod lzf;
 pub mod on_disk;
 mod rdb_812;
+#[cfg(target_os = "linux")]
+pub(crate) use rdb_812::machine_memory;
 #[cfg(test)]
 pub(crate) use rdb_812::with_expansion_limit;
 mod rdb_dialect;
@@ -1338,7 +1340,12 @@ fn write_series(w: &mut impl Write, inner: &TsInner, links: &mut SeriesLinks) ->
     w.write_all(&inner.retention.to_le_bytes())?;
     // A u64 on every target, so a 32-bit build reads a 64-bit one's
     // snapshot (and compiles: usize is 4 bytes there).
-    w.write_all(&(inner.chunk_size as u64).to_le_bytes())?;
+    // A chunk size is a multiple of 8: the lowest bit says `ENCODING
+    // UNCOMPRESSED`. Up to 1.3.x it is read as part of the size, which
+    // decides nothing there but what `TS.INFO` says.
+    let uncompressed = inner.uncompressed && inner.chunk_size.is_multiple_of(8);
+    let chunk_size = inner.chunk_size as u64 | u64::from(uncompressed);
+    w.write_all(&chunk_size.to_le_bytes())?;
     // Labels: write as count + (key, value) pairs
     w.write_all(&(inner.labels.len() as u32).to_le_bytes())?;
     for (lk, lv) in inner.labels.iter() {
@@ -3440,8 +3447,12 @@ fn read_image_body(
                     ts.retention = u64::from_le_bytes(ret_buf);
                     let mut cs_buf = [0u8; 8];
                     r.read_exact(&mut cs_buf)?;
-                    ts.chunk_size =
+                    let chunk_size =
                         usize::try_from(u64::from_le_bytes(cs_buf)).unwrap_or(usize::MAX);
+                    // 1.2.0 took any size: one it could not have written for
+                    // an uncompressed series stays as it is.
+                    ts.uncompressed = chunk_size % 8 == 1;
+                    ts.chunk_size = chunk_size - usize::from(ts.uncompressed);
                     let mut lcount_buf = [0u8; 4];
                     r.read_exact(&mut lcount_buf)?;
                     let lcount = u32::from_le_bytes(lcount_buf) as usize;

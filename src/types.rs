@@ -371,7 +371,7 @@ impl Clone for VectorSetInner {
 // ── Time Series types ────────────────────────────────────────────────────────
 
 /// The error of a sample at a timestamp that has one, under BLOCK.
-pub const BLOCKED_DUPLICATE: &str = "TSDB: Duplicate sample in BLOCK policy";
+pub const BLOCKED_DUPLICATE: &str = "ERR TSDB: Duplicate sample in BLOCK policy";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DuplicatePolicy {
@@ -607,6 +607,10 @@ pub struct TsInner {
     /// Chunk size hint (we store it but use the BTreeMap regardless).
     pub chunk_size: usize,
 
+    /// Made with `ENCODING UNCOMPRESSED`: for `TS.INFO` to say, the samples
+    /// are stored one way.
+    pub uncompressed: bool,
+
     /// User-defined label pairs, in the order they were given (TS.INFO,
     /// WITHLABELS, snapshots and DUMP keep it).
     pub labels: Labels,
@@ -644,6 +648,7 @@ impl TsInner {
             retention: 0,
             duplicate_policy: DuplicatePolicy::Last,
             chunk_size: 4096,
+            uncompressed: false,
             labels: Labels::default(),
             rules: Vec::new(),
             last_ts: None,

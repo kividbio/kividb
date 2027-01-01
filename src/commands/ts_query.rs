@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
-const NO_KEY: &str = "TSDB: the key does not exist";
+const NO_KEY: &str = "ERR TSDB: the key does not exist";
 
 /// `EMPTY` can ask for a bucket per millisecond across years. Past this many
 /// buckets in one series the query is refused rather than attempted.
@@ -81,7 +81,7 @@ fn parse_aggregators(arg: &[u8]) -> Result<Vec<TsAggregation>, Vec<u8>> {
     let list: Option<Vec<TsAggregation>> = text(arg).split(',').map(TsAggregation::parse).collect();
     match list {
         Some(list) if !list.is_empty() => Ok(list),
-        _ => Err(resp_error("TSDB: Unknown aggregation type")),
+        _ => Err(resp_error("ERR TSDB: Unknown aggregation type")),
     }
 }
 
@@ -118,7 +118,7 @@ impl RangeOptions {
             }
             if list.is_empty() {
                 return Err(resp_error(
-                    "TSDB: FILTER_BY_TS one or more arguments are missing",
+                    "ERR TSDB: FILTER_BY_TS one or more arguments are missing",
                 ));
             }
             self.filter_ts = Some(list);
@@ -131,7 +131,7 @@ impl RangeOptions {
                     self.filter_value = Some((min, max));
                     Ok(Some(i + 3))
                 }
-                _ => Err(resp_error("TSDB: Couldn't parse MIN or MAX")),
+                _ => Err(resp_error("ERR TSDB: Couldn't parse MIN or MAX")),
             };
         }
         if is(tok, "COUNT") {
@@ -140,7 +140,7 @@ impl RangeOptions {
                     self.count = Some(n);
                     Ok(Some(i + 2))
                 }
-                None => Err(resp_error("TSDB: Couldn't parse COUNT")),
+                None => Err(resp_error("ERR TSDB: Couldn't parse COUNT")),
             };
         }
         if is(tok, "ALIGN") {
@@ -152,7 +152,7 @@ impl RangeOptions {
             } else {
                 match text(value).parse::<u64>() {
                     Ok(ts) => Align::At(ts),
-                    Err(_) => return Err(resp_error("TSDB: unknown ALIGN parameter")),
+                    Err(_) => return Err(resp_error("ERR TSDB: unknown ALIGN parameter")),
                 }
             };
             return Ok(Some(i + 2));
@@ -161,14 +161,14 @@ impl RangeOptions {
             let mut lists = Vec::with_capacity(agg_lists);
             for n in 1..=agg_lists {
                 let list = arg(n).ok_or_else(|| {
-                    resp_error("TSDB: wrong number of aggregators for the number of keys")
+                    resp_error("ERR TSDB: wrong number of aggregators for the number of keys")
                 })?;
                 lists.push(parse_aggregators(list)?);
             }
             let bucket = arg(agg_lists + 1)
                 .and_then(|a| text(a).parse::<u64>().ok())
                 .filter(|d| *d > 0)
-                .ok_or_else(|| resp_error("TSDB: Couldn't parse bucketDuration"))?;
+                .ok_or_else(|| resp_error("ERR TSDB: Couldn't parse bucketDuration"))?;
             self.aggregators = lists;
             self.bucket = bucket;
             return Ok(Some(i + agg_lists + 2));
@@ -182,7 +182,7 @@ impl RangeOptions {
             } else if is(value, "mid") || value == b"~" {
                 BucketTimestamp::Mid
             } else {
-                return Err(resp_error("TSDB: unknown BUCKETTIMESTAMP parameter"));
+                return Err(resp_error("ERR TSDB: unknown BUCKETTIMESTAMP parameter"));
             };
             return Ok(Some(i + 2));
         }
@@ -195,10 +195,12 @@ impl RangeOptions {
             Align::Zero => Ok(0),
             Align::At(ts) => Ok(ts),
             Align::Start => from.ok_or_else(|| {
-                resp_error("TSDB: start alignment can only be used with explicit start timestamp")
+                resp_error(
+                    "ERR TSDB: start alignment can only be used with explicit start timestamp",
+                )
             }),
             Align::End => to.ok_or_else(|| {
-                resp_error("TSDB: end alignment can only be used with explicit end timestamp")
+                resp_error("ERR TSDB: end alignment can only be used with explicit end timestamp")
             }),
         }
     }
@@ -213,7 +215,7 @@ fn parse_bound(arg: &[u8], open: &[u8], what: &str) -> Result<Option<u64>, Vec<u
     text(arg)
         .parse::<u64>()
         .map(Some)
-        .map_err(|_| resp_error(&format!("TSDB: wrong {what}")))
+        .map_err(|_| resp_error(&format!("ERR TSDB: wrong {what}")))
 }
 
 // ── Aggregation ──────────────────────────────────────────────────────────────
@@ -519,7 +521,7 @@ pub(super) fn query_series(
                 let last = bucket_start(hi, align, bucket);
                 if ((last - first) / bucket as i128) as u128 >= MAX_EMPTY_BUCKETS {
                     return Err(resp_error(
-                        "TSDB: EMPTY would report too many buckets; narrow the range or use a \
+                        "ERR TSDB: EMPTY would report too many buckets; narrow the range or use a \
                          longer bucketDuration",
                     ));
                 }
@@ -532,8 +534,17 @@ pub(super) fn query_series(
         }
     }
 
+    // A bucket is there for an aggregator that counts one of its samples: a
+    // NaN for `countnan`, any for `countall`, a number for the others. With
+    // `EMPTY` every one is, and one with nothing to count is an empty one.
+    let counts = |agg: &TsAggregation, samples: &[(u64, f64)]| match agg {
+        TsAggregation::CountAll => !samples.is_empty(),
+        TsAggregation::CountNan => samples.iter().any(|(_, v)| v.is_nan()),
+        _ => samples.iter().any(|(_, v)| !v.is_nan()),
+    };
     Ok(buckets
         .into_iter()
+        .filter(|(_, samples)| opts.empty || aggregators.iter().any(|agg| counts(agg, samples)))
         .map(|(start, samples)| {
             let end = start + bucket as i128;
             let reported = match opts.bucket_ts {
@@ -544,7 +555,14 @@ pub(super) fn query_series(
             .clamp(0, u64::MAX as i128) as u64;
             let values = aggregators
                 .iter()
-                .map(|agg| aggregate_bucket(agg, &samples, series, start, end, oldest))
+                .map(|agg| {
+                    let counted = if counts(agg, &samples) {
+                        &samples[..]
+                    } else {
+                        &[]
+                    };
+                    aggregate_bucket(agg, counted, series, start, end, oldest)
+                })
                 .collect();
             (reported, values)
         })
@@ -697,7 +715,7 @@ pub(super) fn ts_range(ctx: &mut Ctx, reverse: bool) -> Option<Vec<u8>> {
 
 // ── TS.MRANGE / TS.MREVRANGE ─────────────────────────────────────────────────
 
-enum LabelSelection {
+pub(super) enum LabelSelection {
     None,
     All,
     Selected(Vec<String>),
@@ -705,7 +723,7 @@ enum LabelSelection {
 
 /// Label pairs for a reply: `[[name, value], ...]` under RESP2, a map under
 /// RESP3. A selected label the series does not have is reported as null.
-fn labels_reply(resp: u8, pairs: Vec<(String, Option<String>)>) -> Vec<u8> {
+pub(super) fn labels_reply(resp: u8, pairs: Vec<(String, Option<String>)>) -> Vec<u8> {
     if resp >= 3 {
         resp_map(
             pairs
@@ -733,7 +751,7 @@ fn labels_reply(resp: u8, pairs: Vec<(String, Option<String>)>) -> Vec<u8> {
     }
 }
 
-fn selected_labels(
+pub(super) fn selected_labels(
     selection: &LabelSelection,
     labels: &crate::types::Labels,
 ) -> Vec<(String, Option<String>)> {
@@ -756,9 +774,11 @@ fn selected_labels(
 pub(super) fn ts_mrange(ctx: &mut Ctx, reverse: bool) -> Option<Vec<u8>> {
     let cmd = &ctx.cmd;
     if cmd.len() < 5 {
-        return Some(resp_error(
-            "ERR wrong number of arguments for TS.MRANGE/MREVRANGE",
-        ));
+        return Some(resp_error(if reverse {
+            "ERR wrong number of arguments for 'ts.mrevrange' command"
+        } else {
+            "ERR wrong number of arguments for 'ts.mrange' command"
+        }));
     }
 
     let mut selection = LabelSelection::None;
@@ -801,7 +821,7 @@ pub(super) fn ts_mrange(ctx: &mut Ctx, reverse: bool) -> Option<Vec<u8>> {
                 }
                 if names.is_empty() {
                     return Err(resp_error(
-                        "TSDB: SELECTED_LABELS one or more arguments are missing",
+                        "ERR TSDB: SELECT_LABELS should have at least 1 parameter",
                     ));
                 }
                 selection = LabelSelection::Selected(names);
@@ -810,7 +830,7 @@ pub(super) fn ts_mrange(ctx: &mut Ctx, reverse: bool) -> Option<Vec<u8>> {
                 while i < cmd.len() && !is(cmd[i], "GROUPBY") && !is(cmd[i], "EXCLUDEEMPTY") {
                     match LabelFilter::parse(text(cmd[i])) {
                         Some(filter) => filters.push(filter),
-                        None => return Err(resp_error("TSDB: failed parsing labels")),
+                        None => return Err(resp_error("ERR TSDB: failed parsing labels")),
                     }
                     i += 1;
                 }
@@ -833,7 +853,7 @@ pub(super) fn ts_mrange(ctx: &mut Ctx, reverse: bool) -> Option<Vec<u8>> {
                             TsAggregation::First | TsAggregation::Last | TsAggregation::Twa
                         )
                     })
-                    .ok_or_else(|| resp_error("TSDB: failed parsing reducer"))?;
+                    .ok_or_else(|| resp_error("ERR TSDB: Invalid reducer type"))?;
                 group_by = Some((text(label).to_string(), reducer));
                 i += 4;
             } else if is(cmd[i], "EXCLUDEEMPTY") {
@@ -857,12 +877,12 @@ pub(super) fn ts_mrange(ctx: &mut Ctx, reverse: bool) -> Option<Vec<u8>> {
     if group_by.is_some() {
         if exclude_empty {
             return Some(resp_error(
-                "TSDB: EXCLUDEEMPTY cannot be used together with GROUPBY",
+                "ERR TSDB: EXCLUDEEMPTY cannot be used together with GROUPBY",
             ));
         }
         if aggregators.is_some_and(|list| list.len() > 1) {
             return Some(resp_error(
-                "TSDB: GROUPBY/REDUCE is not permitted when multiple aggregators are specified",
+                "ERR TSDB: GROUPBY/REDUCE is not permitted when multiple aggregators are specified",
             ));
         }
     }
@@ -871,7 +891,7 @@ pub(super) fn ts_mrange(ctx: &mut Ctx, reverse: bool) -> Option<Vec<u8>> {
     let mut keys = keys_matching_filters(ctx.store, *ctx.selected_db, ctx.ts_index, &filters);
     keys.sort_unstable();
 
-    // (key, labels, rows) per matching series, ascending.
+    // (key, labels, rows) per matching series, by key.
     let mut results: Vec<(String, crate::types::Labels, Vec<Row>)> = Vec::new();
     for key in keys {
         let Ok(Some(series)) = series_at(ctx, &crate::key_bytes::bytes_of(&key)) else {
@@ -1022,7 +1042,7 @@ pub(super) fn ts_mrange(ctx: &mut Ctx, reverse: bool) -> Option<Vec<u8>> {
 
 /// The outer shape of a multi-series reply: an array of `[name, ...]` under
 /// RESP2, a map from name to the rest under RESP3.
-fn series_reply(resp: u8, series: Vec<(Vec<u8>, Vec<Vec<u8>>)>) -> Vec<u8> {
+pub(super) fn series_reply(resp: u8, series: Vec<(Vec<u8>, Vec<Vec<u8>>)>) -> Vec<u8> {
     if resp >= 3 {
         resp_map(
             series
@@ -1058,12 +1078,12 @@ pub(super) fn ts_nrange(ctx: &mut Ctx, reverse: bool) -> Option<Vec<u8>> {
     }
     let numkeys = match text(cmd[1]).parse::<usize>() {
         Ok(n) if n > 0 => n,
-        _ => return Some(resp_error("TSDB: numkeys must be a positive integer")),
+        _ => return Some(resp_error("ERR TSDB: numkeys must be a positive integer")),
     };
     // numkeys keys, then from and to.
     if numkeys > cmd.len() - 4 {
         return Some(resp_error(
-            "TSDB: numkeys does not match the number of keys given",
+            "ERR TSDB: numkeys does not match the number of keys given",
         ));
     }
     let keys = &cmd[2..2 + numkeys];
@@ -1161,10 +1181,10 @@ pub(super) fn ts_read(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 return Some(arity());
             }
             let Some(ms) = number(1) else {
-                return Some(resp_error("TSDB: invalid BLOCK milliseconds"));
+                return Some(resp_error("ERR TSDB: invalid BLOCK milliseconds"));
             };
             let Some(min_count) = number(2).filter(|n| *n > 0) else {
-                return Some(resp_error("TSDB: min_count must be a positive integer"));
+                return Some(resp_error("ERR TSDB: min_count must be a positive integer"));
             };
             block = Some((ms, min_count as usize));
             i += 3;
@@ -1173,7 +1193,7 @@ pub(super) fn ts_read(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 return Some(arity());
             }
             let Some(n) = number(1).filter(|n| *n > 0) else {
-                return Some(resp_error("TSDB: max_count must be a positive integer"));
+                return Some(resp_error("ERR TSDB: max_count must be a positive integer"));
             };
             max_count = Some(n as usize);
             i += 2;
@@ -1185,7 +1205,7 @@ pub(super) fn ts_read(ctx: &mut Ctx) -> Option<Vec<u8>> {
         && min_count > max_count
     {
         return Some(resp_error(
-            "TSDB: min_count cannot be greater than max_count",
+            "ERR TSDB: min_count cannot be greater than max_count",
         ));
     }
     if block.is_some() && ctx.blocking.as_ref().is_none_or(|slot| !slot.awaitable) {
@@ -1244,7 +1264,7 @@ pub(super) fn ts_read(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 b"$" => latest.map_or(0, |ts| ts.saturating_add(1)),
                 other => match text(other).parse::<u64>() {
                     Ok(ts) => ts,
-                    Err(_) => return Some(resp_error("TSDB: invalid timestamp")),
+                    Err(_) => return Some(resp_error("ERR TSDB: invalid timestamp")),
                 },
             };
             let deadline = block
@@ -1332,10 +1352,10 @@ pub(super) fn ts_querylabels(ctx: &mut Ctx) -> Option<Vec<u8>> {
     } else if is(cmd[1], "VALUES") {
         match cmd.get(2) {
             Some(label) => (Some(text(label)), 3),
-            None => return Some(resp_error("TSDB: VALUES requires a label")),
+            None => return Some(resp_error("ERR TSDB: VALUES requires a label")),
         }
     } else {
-        return Some(resp_error("TSDB: expected LABELS or VALUES"));
+        return Some(resp_error("ERR TSDB: expected LABELS or VALUES"));
     };
 
     let mut filters: Vec<LabelFilter> = Vec::new();
@@ -1347,7 +1367,7 @@ pub(super) fn ts_querylabels(ctx: &mut Ctx) -> Option<Vec<u8>> {
         while i < cmd.len() {
             match LabelFilter::parse(text(cmd[i])) {
                 Some(filter) => filters.push(filter),
-                None => return Some(resp_error("TSDB: failed parsing labels")),
+                None => return Some(resp_error("ERR TSDB: failed parsing labels")),
             }
             i += 1;
         }

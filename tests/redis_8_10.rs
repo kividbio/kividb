@@ -2263,16 +2263,16 @@ fn time_series_options_reach_a_replica() {
         );
     }
     let info = m.cmd(&["TS.INFO", "rp:ts:c"]);
-    assert_eq!(info.field("retentionTime").s(), "100000000");
-    assert_eq!(info.field("chunkSize").s(), "128");
+    assert_eq!(info.field("retentionTime").i(), 100_000_000);
+    assert_eq!(info.field("chunkSize").i(), 128);
     assert_eq!(
         r.cmd(&["TS.QUERYINDEX", "kind=TIMESTAMP"]).strings(),
         ["rp:ts:c"]
     );
     assert_eq!(m.cmd(&["TS.RANGE", "rp:ts:r", "-", "+"]).arr().len(), 1);
     let altered = r.cmd(&["TS.INFO", "rp:ts:a"]);
-    assert_eq!(altered.field("retentionTime").s(), "0");
-    assert_eq!(altered.field("chunkSize").s(), "4096");
+    assert_eq!(altered.field("retentionTime").i(), 0);
+    assert_eq!(altered.field("chunkSize").i(), 4096);
     assert_eq!(altered.field("labels"), &V::Arr(vec![]));
     // The labels `TS.ALTER` took away are out of the index, on both.
     for c in [&mut m, &mut r] {

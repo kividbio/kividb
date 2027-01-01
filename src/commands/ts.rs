@@ -10,9 +10,8 @@
 
 use crate::commands::ctx::Ctx;
 use crate::commands::ts_query;
-use crate::resp::write::{
-    resp_array, resp_bulk, resp_bulk_str, resp_error, resp_integer, resp_null_bulk, resp_simple,
-};
+use crate::commands::ts_query::{LabelSelection, labels_reply, selected_labels, series_reply};
+use crate::resp::write::*;
 use crate::store::ValueRef;
 use crate::store::{self, SharedTsIndex, Store};
 use crate::types::{CompactionRule, DuplicatePolicy, KiviDBValue, TsAggregation, TsInner};
@@ -46,14 +45,14 @@ impl LabelFilter {
         // l!=(v1,v2)
         if let Some(pos) = s.find("!=(") {
             let label = s[..pos].to_string();
-            let vals_str = s[pos + 3..].trim_end_matches(')');
+            let vals_str = s[pos + 3..].strip_suffix(')')?;
             let vals = vals_str.split(',').map(|v| v.to_string()).collect();
             return Some(LabelFilter::NotIn(label, vals));
         }
         // l=(v1,v2)
         if let Some(pos) = s.find("=(") {
             let label = s[..pos].to_string();
-            let vals_str = s[pos + 2..].trim_end_matches(')');
+            let vals_str = s[pos + 2..].strip_suffix(')')?;
             let vals = vals_str.split(',').map(|v| v.to_string()).collect();
             return Some(LabelFilter::In(label, vals));
         }
@@ -100,6 +99,16 @@ impl LabelFilter {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/// The filters of `FILTER` or `TS.QUERYINDEX`; its error for a word that is
+/// none.
+fn label_filters(words: &[&[u8]]) -> Result<Vec<LabelFilter>, Vec<u8>> {
+    words
+        .iter()
+        .map(|word| std::str::from_utf8(word).ok().and_then(LabelFilter::parse))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| resp_error("ERR TSDB: failed parsing labels"))
+}
+
 /// The command whose options are read: a few are one command's own.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OptionsOf {
@@ -117,6 +126,8 @@ enum OptionsOf {
 struct TsOptions {
     retention: Option<u64>,
     chunk_size: Option<usize>,
+    /// `ENCODING` (or the older word alone): whether `UNCOMPRESSED`.
+    uncompressed: Option<bool>,
     /// `DUPLICATE_POLICY` (and KiviDB's `ON DUPLICATE`): the series' policy.
     duplicate_policy: Option<DuplicatePolicy>,
     /// `ON_DUPLICATE` (`TS.ADD`): the policy for this one sample, as in
@@ -134,7 +145,7 @@ struct TsOptions {
 
 /// RedisTimeSeries's error for a `CHUNK_SIZE` out of its bounds.
 const CHUNK_SIZE_RANGE: &str =
-    "TSDB: CHUNK_SIZE value must be a multiple of 8 in the range [48 .. 1048576]";
+    "ERR TSDB: CHUNK_SIZE value must be a multiple of 8 in the range [48 .. 1048576]";
 
 /// The word after an option's name: its value.
 fn option_value<'t>(tokens: &[&'t [u8]], at: usize) -> Result<&'t [u8], Vec<u8>> {
@@ -178,7 +189,7 @@ fn option_chunk_size(value: &[u8], strict: bool) -> Result<usize, Vec<u8>> {
     let size = std::str::from_utf8(value)
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .ok_or_else(|| resp_error("TSDB: Couldn't parse CHUNK_SIZE"))?;
+        .ok_or_else(|| resp_error("ERR TSDB: Couldn't parse CHUNK_SIZE"))?;
     if strict && (!(48..=1_048_576).contains(&size) || !size.is_multiple_of(8)) {
         return Err(resp_error(CHUNK_SIZE_RANGE));
     }
@@ -187,7 +198,7 @@ fn option_chunk_size(value: &[u8], strict: bool) -> Result<usize, Vec<u8>> {
 
 fn option_policy(value: &[u8]) -> Result<DuplicatePolicy, Vec<u8>> {
     DuplicatePolicy::parse(std::str::from_utf8(value).unwrap_or(""))
-        .ok_or_else(|| resp_error("ERR invalid DUPLICATE POLICY"))
+        .ok_or_else(|| resp_error("ERR TSDB: Unknown DUPLICATE_POLICY"))
 }
 
 /// Whether `tokens[at]` starts an option, which ends a `LABELS` list: its
@@ -254,7 +265,7 @@ fn parse_ts_options(tokens: &[&[u8]], of: OptionsOf, strict: bool) -> Result<TsO
                 let value = option_value(tokens, i + 1)?;
                 options.retention = Some(
                     option_number(value)
-                        .ok_or_else(|| resp_error("ERR invalid RETENTION value"))?,
+                        .ok_or_else(|| resp_error("ERR TSDB: Couldn't parse RETENTION"))?,
                 );
                 i += 2;
             }
@@ -290,24 +301,29 @@ fn parse_ts_options(tokens: &[&[u8]], of: OptionsOf, strict: bool) -> Result<TsO
                 options.on_duplicate = Some(option_policy(option_value(tokens, i + 1)?)?);
                 i += 2;
             }
-            // Accepted: KiviDB stores every series one way.
+            // KiviDB stores every series one way: kept for `TS.INFO` to say.
             b"ENCODING" => {
                 let value = option_value(tokens, i + 1)?;
                 if strict
                     && !value.eq_ignore_ascii_case(b"COMPRESSED")
                     && !value.eq_ignore_ascii_case(b"UNCOMPRESSED")
                 {
-                    return Err(resp_error("TSDB: unknown ENCODING parameter"));
+                    return Err(resp_error("ERR TSDB: unknown ENCODING parameter"));
                 }
+                options.uncompressed = Some(value.eq_ignore_ascii_case(b"UNCOMPRESSED"));
                 i += 2;
             }
-            b"UNCOMPRESSED" | b"COMPRESSED" => i += 1,
+            b"UNCOMPRESSED" | b"COMPRESSED" => {
+                options.uncompressed = Some(word == b"UNCOMPRESSED");
+                i += 1;
+            }
             b"TIMESTAMP" if of == OptionsOf::IncrBy => {
                 let value = option_value(tokens, i + 1)?;
                 let at = if value == b"*" {
                     TsInner::now_ms()
                 } else {
-                    sample_time(value, strict).ok_or_else(|| resp_error("ERR invalid TIMESTAMP"))?
+                    sample_time(value, strict)
+                        .ok_or_else(|| resp_error("ERR TSDB: invalid timestamp"))?
                 };
                 options.timestamp = Some(at);
                 options.timestamp_at.push(i);
@@ -328,25 +344,25 @@ fn parse_ts_options(tokens: &[&[u8]], of: OptionsOf, strict: bool) -> Result<TsO
                 let parse_ignore = || -> Result<(u64, f64), Vec<u8>> {
                     let t_raw = tokens
                         .get(i + 1)
-                        .ok_or_else(|| resp_error("TSDB: Couldn't parse IGNORE"))?;
+                        .ok_or_else(|| resp_error("ERR TSDB: Couldn't parse IGNORE"))?;
                     let v_raw = tokens
                         .get(i + 2)
-                        .ok_or_else(|| resp_error("TSDB: Couldn't parse IGNORE"))?;
+                        .ok_or_else(|| resp_error("ERR TSDB: Couldn't parse IGNORE"))?;
                     let t_str = std::str::from_utf8(t_raw)
-                        .map_err(|_| resp_error("TSDB: Couldn't parse IGNORE"))?;
+                        .map_err(|_| resp_error("ERR TSDB: Couldn't parse IGNORE"))?;
                     let v_str = std::str::from_utf8(v_raw)
-                        .map_err(|_| resp_error("TSDB: Couldn't parse IGNORE"))?;
+                        .map_err(|_| resp_error("ERR TSDB: Couldn't parse IGNORE"))?;
                     if t_str.starts_with('-') || v_str.starts_with('-') {
-                        return Err(resp_error("TSDB: IGNORE arguments cannot be negative"));
+                        return Err(resp_error("ERR TSDB: IGNORE arguments cannot be negative"));
                     }
                     let time_diff: u64 = t_str
                         .parse()
-                        .map_err(|_| resp_error("TSDB: Couldn't parse IGNORE"))?;
+                        .map_err(|_| resp_error("ERR TSDB: Couldn't parse IGNORE"))?;
                     let val_diff: f64 = v_str
                         .parse()
-                        .map_err(|_| resp_error("TSDB: Couldn't parse IGNORE"))?;
+                        .map_err(|_| resp_error("ERR TSDB: Couldn't parse IGNORE"))?;
                     if val_diff.is_nan() || val_diff < 0.0 {
-                        return Err(resp_error("TSDB: IGNORE arguments cannot be negative"));
+                        return Err(resp_error("ERR TSDB: IGNORE arguments cannot be negative"));
                     }
                     Ok((time_diff, val_diff))
                 };
@@ -378,6 +394,7 @@ fn configure_new(ts: &mut TsInner, options: &TsOptions) {
     if let Some(chunk_size) = options.chunk_size {
         ts.chunk_size = chunk_size;
     }
+    ts.uncompressed = options.uncompressed.unwrap_or(false);
     if let Some(policy) = &options.duplicate_policy {
         ts.duplicate_policy = policy.clone();
     }
@@ -984,7 +1001,7 @@ fn ts_create(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let mut map = write_lock!(shard);
 
     if map.contains_key(key.as_slice()) {
-        return Some(resp_error("TSDB: key already exists"));
+        return Some(resp_error("ERR TSDB: key already exists"));
     }
 
     let mut ts = TsInner::new();
@@ -1060,7 +1077,7 @@ fn ts_alter(ctx: &mut Ctx) -> Option<Vec<u8>> {
         Some(_) => Some(resp_error(
             "WRONGTYPE Operation against a key holding the wrong kind of value",
         )),
-        None => Some(resp_error("TSDB: the key does not exist")),
+        None => Some(resp_error("ERR TSDB: the key does not exist")),
     }
 }
 
@@ -1088,7 +1105,7 @@ fn ts_add(ctx: &mut Ctx) -> Option<Vec<u8>> {
     } else {
         match sample_time(cmd[2], strict) {
             Some(n) => n,
-            None => return Some(resp_error("ERR invalid timestamp")),
+            None => return Some(resp_error("ERR TSDB: invalid timestamp")),
         }
     };
 
@@ -1097,7 +1114,7 @@ fn ts_add(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .and_then(|s| s.parse().ok())
     {
         Some(v) => v,
-        None => return Some(resp_error("ERR invalid value")),
+        None => return Some(resp_error("ERR TSDB: invalid value")),
     };
 
     let options = match parse_ts_options(&cmd[4..], OptionsOf::Add, strict) {
@@ -1197,7 +1214,7 @@ fn ts_madd(ctx: &mut Ctx) -> Option<Vec<u8>> {
             match sample_time(triple[1], strict) {
                 Some(n) => n,
                 None => {
-                    results.push(resp_error("ERR invalid timestamp"));
+                    results.push(resp_error("ERR TSDB: invalid timestamp"));
                     continue;
                 }
             }
@@ -1206,7 +1223,7 @@ fn ts_madd(ctx: &mut Ctx) -> Option<Vec<u8>> {
             .ok()
             .and_then(|s| s.parse::<f64>().ok())
         else {
-            results.push(resp_error("ERR invalid value"));
+            results.push(resp_error("ERR TSDB: invalid value"));
             continue;
         };
 
@@ -1218,7 +1235,7 @@ fn ts_madd(ctx: &mut Ctx) -> Option<Vec<u8>> {
             match read_lock!(shard).get(key) {
                 Some(ValueRef::TimeSeries(inner)) => Ok(Arc::clone(inner)),
                 Some(_) => Err(resp_error(WRONGTYPE)),
-                None => Err(resp_error("TSDB: the key does not exist")),
+                None => Err(resp_error("ERR TSDB: the key does not exist")),
             }
         };
         let series = match existing {
@@ -1274,7 +1291,7 @@ fn ts_incrby(ctx: &mut Ctx, sign: f64) -> Option<Vec<u8>> {
         .and_then(|s| s.parse::<f64>().ok())
     {
         Some(v) => v * sign,
-        None => return Some(resp_error("ERR invalid value")),
+        None => return Some(resp_error("ERR TSDB: invalid value")),
     };
 
     // TIMESTAMP, and the options a series it creates is made with, as in
@@ -1308,7 +1325,7 @@ fn ts_incrby(ctx: &mut Ctx, sign: f64) -> Option<Vec<u8>> {
         // latest one, building on its value (or on 0 for an empty series).
         if ts.last_ts.is_some_and(|last| timestamp < last) {
             return Some(resp_error(
-                "TSDB: timestamp must be equal to or higher than the maximum existing timestamp",
+                "ERR TSDB: timestamp must be equal to or higher than the maximum existing timestamp",
             ));
         }
         replaced |= ts.last_ts == Some(timestamp);
@@ -1379,19 +1396,19 @@ fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .and_then(|s| s.parse().ok())
     {
         Some(v) => v,
-        None => return Some(resp_error("ERR invalid from-timestamp")),
+        None => return Some(resp_error("ERR TSDB: wrong fromTimestamp")),
     };
     let to: u64 = match std::str::from_utf8(cmd[3])
         .ok()
         .and_then(|s| s.parse().ok())
     {
         Some(v) => v,
-        None => return Some(resp_error("ERR invalid to-timestamp")),
+        None => return Some(resp_error("ERR TSDB: wrong toTimestamp")),
     };
 
     let series = match ts_query::series_at(ctx, &key) {
         Ok(Some(series)) => series,
-        Ok(None) => return Some(resp_error("TSDB: the key does not exist")),
+        Ok(None) => return Some(resp_error("ERR TSDB: the key does not exist")),
         Err(e) => return Some(e),
     };
     // `BTreeMap::range` panics on a range that ends before it starts.
@@ -1404,7 +1421,7 @@ fn ts_del(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let may_refuse = strict_options(ctx) && !ctx.bypass_cluster_check;
     if may_refuse && needs_trimmed_samples(ctx, &series, &live, from, to) {
         return Some(resp_error(
-            "TSDB: When a series has compactions, deleting samples or compaction buckets \
+            "ERR TSDB: When a series has compactions, deleting samples or compaction buckets \
              beyond the series retention period is not possible",
         ));
     }
@@ -1530,11 +1547,11 @@ fn ts_get(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let latest = match cmd.get(2) {
         None => false,
         Some(arg) if arg.eq_ignore_ascii_case(b"LATEST") && cmd.len() == 3 => true,
-        Some(_) => return Some(resp_error("ERR syntax error")),
+        Some(_) => return Some(resp_error("ERR TSDB: wrong 3rd argument")),
     };
     let inner = match ts_query::series_read(ctx, key) {
         Ok(Some(inner)) => inner,
-        Ok(None) => return Some(resp_null_bulk()),
+        Ok(None) => return Some(resp_error("ERR TSDB: the key does not exist")),
         Err(e) => return Some(e),
     };
     // A compaction's bucket still open, with `LATEST` (#128).
@@ -1561,207 +1578,241 @@ fn ts_get(ctx: &mut Ctx) -> Option<Vec<u8>> {
 fn ts_mget(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let resp = crate::commands::handler::effective_resp_for_reply(ctx);
     let cmd = &ctx.cmd;
-    let mut withlabels = false;
-    let mut selected_labels: Vec<String> = Vec::new();
+    if cmd.len() < 3 {
+        return Some(resp_error(
+            "ERR wrong number of arguments for 'ts.mget' command",
+        ));
+    }
+    let is = |at: usize, word: &str| cmd[at].eq_ignore_ascii_case(word.as_bytes());
+    let mut selection = LabelSelection::None;
     let mut filters: Vec<LabelFilter> = Vec::new();
-    let mut filter_started = false;
     let mut latest = false;
 
     let mut i = 1;
     while i < cmd.len() {
-        let tok = std::str::from_utf8(cmd[i])
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        match tok.as_str() {
-            "LATEST" => latest = true,
-            "WITHLABELS" => {
-                withlabels = true;
+        if is(i, "FILTER") {
+            filters = match label_filters(&cmd[i + 1..]) {
+                Ok(filters) => filters,
+                Err(e) => return Some(e),
+            };
+            break;
+        }
+        let both = "ERR TSDB: cannot accept WITHLABELS and SELECT_LABELS together";
+        if is(i, "LATEST") {
+            latest = true;
+        } else if is(i, "WITHLABELS") {
+            if matches!(selection, LabelSelection::Selected(_)) {
+                return Some(resp_error(both));
             }
-            "SELECTED_LABELS" => {
+            selection = LabelSelection::All;
+        } else if is(i, "SELECTED_LABELS") {
+            if matches!(selection, LabelSelection::All) {
+                return Some(resp_error(both));
+            }
+            let mut names = Vec::new();
+            while i + 1 < cmd.len() && !is(i + 1, "FILTER") && !is(i + 1, "WITHLABELS") {
                 i += 1;
-                while i < cmd.len() {
-                    let t = std::str::from_utf8(cmd[i])
-                        .unwrap_or("")
-                        .to_ascii_uppercase();
-                    if t == "FILTER" {
-                        break;
-                    }
-                    selected_labels.push(std::str::from_utf8(cmd[i]).unwrap_or("").to_string());
-                    i += 1;
-                }
-                continue;
+                names.push(std::str::from_utf8(cmd[i]).unwrap_or("").to_string());
             }
-            "FILTER" => {
-                filter_started = true;
-                i += 1;
-                while i < cmd.len() {
-                    if let Some(f) = LabelFilter::parse(std::str::from_utf8(cmd[i]).unwrap_or("")) {
-                        filters.push(f);
-                    }
-                    i += 1;
-                }
-                continue;
+            if names.is_empty() {
+                return Some(resp_error(
+                    "ERR TSDB: SELECT_LABELS should have at least 1 parameter",
+                ));
             }
-            _ => {}
+            selection = LabelSelection::Selected(names);
         }
         i += 1;
     }
-
-    if !filter_started || filters.is_empty() {
+    if filters.is_empty() {
         return Some(resp_error("ERR FILTER is required for TS.MGET"));
     }
 
-    let matching_keys = keys_matching_filters(ctx.store, *ctx.selected_db, ctx.ts_index, &filters);
+    // By key, as Redis lists them.
+    let mut keys = keys_matching_filters(ctx.store, *ctx.selected_db, ctx.ts_index, &filters);
+    keys.sort_by(|a, b| crate::key_bytes::bytes_of(a).cmp(&crate::key_bytes::bytes_of(b)));
     let mut results = Vec::new();
-
-    for k in &matching_keys {
+    for k in &keys {
         // The series, and no shard held while it is read: `LATEST` reads its
         // source's as well.
-        if let Ok(Some(inner)) = ts_query::series_at(ctx, &crate::key_bytes::bytes_of(k)) {
-            let open = if latest {
-                ts_query::open_bucket(ctx, &inner, k)
-            } else {
-                None
-            };
-            let ts = inner.read();
-
-            // Labels portion
-            let labels_resp = if withlabels {
-                let pairs: Vec<Vec<u8>> = ts
-                    .labels
-                    .iter()
-                    .map(|(lk, lv)| resp_array(vec![resp_bulk_str(lk), resp_bulk_str(lv)]))
-                    .collect();
-                resp_array(pairs)
-            } else if !selected_labels.is_empty() {
-                let pairs: Vec<Vec<u8>> = selected_labels
-                    .iter()
-                    .filter_map(|lk| {
-                        ts.labels
-                            .get(lk)
-                            .map(|lv| resp_array(vec![resp_bulk_str(lk), resp_bulk_str(lv)]))
-                    })
-                    .collect();
-                resp_array(pairs)
-            } else {
-                resp_array(vec![])
-            };
-
-            // Latest sample: with `LATEST`, a compaction's open bucket.
-            let sample_resp = match (open, ts.last_ts) {
-                (Some((at, value)), _) => ts_query::sample_reply(resp, at, value),
-                (None, Some(lt)) => {
-                    let val = ts.samples.get(&lt).copied().unwrap_or(0.0);
-                    ts_query::sample_reply(resp, lt, val)
-                }
-                (None, None) => resp_array(vec![]),
-            };
-
-            results.push(resp_array(vec![
-                resp_bulk(&crate::key_bytes::bytes_of(k)),
-                labels_resp,
-                sample_resp,
-            ]));
-        }
+        let raw = crate::key_bytes::bytes_of(k);
+        let Ok(Some(inner)) = ts_query::series_at(ctx, &raw) else {
+            continue;
+        };
+        let open = if latest {
+            ts_query::open_bucket(ctx, &inner, k)
+        } else {
+            None
+        };
+        let ts = inner.read();
+        // Latest sample: with `LATEST`, a compaction's open bucket.
+        let sample = match (open, ts.last_ts) {
+            (Some((at, value)), _) => ts_query::sample_reply(resp, at, value),
+            (None, Some(lt)) => {
+                let val = ts.samples.get(&lt).copied().unwrap_or(0.0);
+                ts_query::sample_reply(resp, lt, val)
+            }
+            (None, None) => resp_array(vec![]),
+        };
+        let labels = labels_reply(resp, selected_labels(&selection, &ts.labels));
+        results.push((raw.into_owned(), vec![labels, sample]));
     }
-
-    Some(resp_array(results))
+    Some(series_reply(resp, results))
 }
 
 // ── TS.INFO ───────────────────────────────────────────────────────────────────
 
+/// `TS.INFO key [DEBUG]`, in Redis's shapes: numbers as integers, and in
+/// RESP3 a map, with maps for the labels and the rules.
+///
+/// The samples of a series are not kept in chunks. `chunkCount`, and the
+/// `Chunks` of `DEBUG`, are the chunks Redis would keep them in uncompressed:
+/// of `chunkSize` bytes, 16 to a sample. `chunkType` is the `ENCODING` the
+/// series was made with.
 fn ts_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let resp = crate::commands::handler::effective_resp_for_reply(ctx);
     let cmd = &ctx.cmd;
-    if cmd.len() < 2 {
+    if cmd.len() < 2 || cmd.len() > 3 {
         return Some(resp_error(
             "ERR wrong number of arguments for 'ts.info' command",
         ));
     }
     let key: &[u8] = cmd[1];
+    let debug = cmd
+        .get(2)
+        .is_some_and(|word| word.eq_ignore_ascii_case(b"DEBUG"));
 
     // Its links that hold, read before the series is, with no lock held.
-    let (live_source, live_dests) = match ts_query::series_at(ctx, key) {
-        Ok(Some(series)) => live_links(ctx, key, &series),
-        _ => (None, Vec::new()),
+    let series = match ts_query::series_at(ctx, key) {
+        Ok(Some(series)) => series,
+        Ok(None) => return Some(resp_error("ERR TSDB: the key does not exist")),
+        Err(e) => return Some(e),
+    };
+    let (live_source, live_dests) = live_links(ctx, key, &series);
+    let ts = series.read();
+
+    let number = |n: u64| resp_integer(n as i64);
+    let real = |n: f64| {
+        if resp >= 3 {
+            resp_double_resp3(n)
+        } else {
+            resp_bulk_str(&n.to_string())
+        }
+    };
+    let samples = ts.samples.len() - ts.held_back();
+    let per_chunk = (ts.chunk_size / 16).max(1);
+    let chunks = samples.div_ceil(per_chunk).max(1);
+    let first = ts.samples.range(ts.visible_from()..).next();
+    let all = LabelSelection::All;
+    let rules = ts
+        .rules
+        .iter()
+        .filter(|rule| live_dests.contains(&rule.dest_key))
+        .map(|rule| {
+            let dest = resp_bulk(&crate::key_bytes::bytes_of(&rule.dest_key));
+            let fed = vec![
+                number(rule.bucket_duration),
+                resp_simple(&rule.aggregation.name().to_uppercase()),
+                number(rule.align_timestamp),
+            ];
+            (dest, fed)
+        });
+    let rules = if resp >= 3 {
+        resp_map(
+            rules
+                .flat_map(|(dest, fed)| [dest, resp_array(fed)])
+                .collect(),
+        )
+    } else {
+        resp_array(
+            rules
+                .map(|(dest, mut fed)| {
+                    fed.insert(0, dest);
+                    resp_array(fed)
+                })
+                .collect(),
+        )
     };
 
-    let db = &ctx.store[*ctx.selected_db];
-    let shard = store::get_shard(db, key);
-    let map = read_lock!(shard);
-
-    match map.get(key) {
-        Some(ValueRef::TimeSeries(inner)) => {
-            let ts = inner.read();
-            let mut out = Vec::new();
-
-            macro_rules! kv {
-                ($k:expr, $v:expr) => {
-                    out.push(resp_bulk_str($k));
-                    out.push(resp_bulk_str(&$v.to_string()));
-                };
-            }
-
-            kv!("totalSamples", ts.samples.len() - ts.held_back());
-            kv!("memoryUsage", ts.samples.len() * 16); // rough estimate
-            kv!(
-                "firstTimestamp",
-                ts.samples
-                    .range(ts.visible_from()..)
-                    .next()
-                    .map_or(0, |(&at, _)| at)
-            );
-            kv!("lastTimestamp", ts.last_ts.unwrap_or(0));
-            kv!("retentionTime", ts.retention);
-            kv!("chunkSize", ts.chunk_size);
-            kv!(
-                "duplicatePolicy",
-                format!("{:?}", ts.duplicate_policy).to_lowercase()
-            );
-
-            // Labels
-            out.push(resp_bulk_str("labels"));
-            let label_pairs: Vec<Vec<u8>> = ts
-                .labels
-                .iter()
-                .map(|(lk, lv)| resp_array(vec![resp_bulk_str(lk), resp_bulk_str(lv)]))
-                .collect();
-            out.push(resp_array(label_pairs));
-
-            out.push(resp_bulk_str("sourceKey"));
-            out.push(match &live_source {
-                Some(source) => resp_bulk(&crate::key_bytes::bytes_of(source)),
-                // RESP3's null to a RESP3 client: `$-1` there breaks it.
-                None => crate::resp::write::resp_null_for(resp),
-            });
-
-            // Rules
-            out.push(resp_bulk_str("rules"));
-            let rules_resp: Vec<Vec<u8>> = ts
-                .rules
-                .iter()
-                .filter(|r| live_dests.contains(&r.dest_key))
-                .map(|r| {
-                    resp_array(vec![
-                        resp_bulk(&crate::key_bytes::bytes_of(&r.dest_key)),
-                        resp_bulk_str(&r.bucket_duration.to_string()),
-                        resp_bulk_str(&format!("{:?}", r.aggregation).to_uppercase()),
-                        resp_bulk_str(&r.align_timestamp.to_string()),
-                    ])
-                })
-                .collect();
-            out.push(resp_array(rules_resp));
-
-            kv!("ignoreMaxTimeDiff", ts.ignore_max_time_diff);
-            kv!("ignoreMaxValDiff", ts.ignore_max_val_diff);
-
-            Some(resp_array(out))
-        }
-        Some(_) => Some(resp_error(
-            "WRONGTYPE Operation against a key holding the wrong kind of value",
-        )),
-        None => Some(resp_error("TSDB: the key does not exist")),
+    let mut fields = vec![
+        ("totalSamples", number(samples as u64)),
+        (
+            "memoryUsage",
+            number((ts.samples.len() * 16 + key.len() + 200) as u64),
+        ),
+        ("firstTimestamp", number(first.map_or(0, |(&at, _)| at))),
+        ("lastTimestamp", number(ts.last_ts.unwrap_or(0))),
+        ("retentionTime", number(ts.retention)),
+        ("chunkCount", number(chunks as u64)),
+        ("chunkSize", number(ts.chunk_size as u64)),
+        (
+            "chunkType",
+            resp_simple(if ts.uncompressed {
+                "uncompressed"
+            } else {
+                "compressed"
+            }),
+        ),
+        (
+            "duplicatePolicy",
+            resp_simple(&ts.duplicate_policy.as_str().to_lowercase()),
+        ),
+        (
+            "labels",
+            labels_reply(resp, selected_labels(&all, &ts.labels)),
+        ),
+        (
+            "sourceKey",
+            live_source.as_ref().map_or_else(
+                || resp_null_for(resp),
+                |source| resp_bulk(&crate::key_bytes::bytes_of(source)),
+            ),
+        ),
+        ("rules", rules),
+        ("ignoreMaxTimeDiff", number(ts.ignore_max_time_diff)),
+        ("ignoreMaxValDiff", real(ts.ignore_max_val_diff)),
+    ];
+    if debug {
+        let times: Vec<u64> = ts
+            .samples
+            .range(ts.visible_from()..)
+            .map(|(&at, _)| at)
+            .collect();
+        let chunk = |times: &[u64]| {
+            let at = |time: Option<&u64>| resp_integer(time.map_or(-1, |&at| at as i64));
+            let per_sample = if times.is_empty() {
+                0.0
+            } else {
+                ts.chunk_size as f32 / times.len() as f32
+            };
+            let fields = [
+                ("startTimestamp", at(times.first())),
+                ("endTimestamp", at(times.last())),
+                ("samples", number(times.len() as u64)),
+                ("size", number(ts.chunk_size as u64)),
+                ("bytesPerSample", real(f64::from(per_sample))),
+            ];
+            named(resp, fields)
+        };
+        let chunks = if times.is_empty() {
+            vec![chunk(&[])]
+        } else {
+            times.chunks(per_chunk).map(chunk).collect()
+        };
+        fields.push(("keySelfName", resp_bulk(key)));
+        fields.push(("Chunks", resp_array(chunks)));
     }
+    Some(named(resp, fields))
+}
+
+/// Named values: a map in RESP3, else name after value in an array.
+fn named(resp: u8, fields: impl IntoIterator<Item = (&'static str, Vec<u8>)>) -> Vec<u8> {
+    resp_map_for(
+        resp,
+        fields
+            .into_iter()
+            .flat_map(|(name, value)| [resp_simple(name), value])
+            .collect(),
+    )
 }
 
 // ── TS.QUERYINDEX ─────────────────────────────────────────────────────────────
@@ -1769,17 +1820,14 @@ fn ts_info(ctx: &mut Ctx) -> Option<Vec<u8>> {
 fn ts_queryindex(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let cmd = &ctx.cmd;
     if cmd.len() < 2 {
-        return Some(resp_error("ERR FILTER is required for TS.QUERYINDEX"));
+        return Some(resp_error(
+            "ERR wrong number of arguments for 'ts.queryindex' command",
+        ));
     }
-
-    let filters: Vec<LabelFilter> = cmd[1..]
-        .iter()
-        .filter_map(|t| LabelFilter::parse(std::str::from_utf8(t).unwrap_or("")))
-        .collect();
-
-    if filters.is_empty() {
-        return Some(resp_error("ERR FILTER is required for TS.QUERYINDEX"));
-    }
+    let filters = match label_filters(&cmd[1..]) {
+        Ok(filters) => filters,
+        Err(e) => return Some(e),
+    };
 
     // Names: the keys are their bytes_of, sorted as bytes.
     let mut keys: Vec<Vec<u8>> =
@@ -1790,7 +1838,8 @@ fn ts_queryindex(ctx: &mut Ctx) -> Option<Vec<u8>> {
     keys.sort();
 
     let items: Vec<Vec<u8>> = keys.iter().map(|k| resp_bulk(k)).collect();
-    Some(resp_array(items))
+    let resp = crate::commands::handler::effective_resp_for_reply(ctx);
+    Some(resp_set_for(resp, items))
 }
 
 // ── TS.CREATERULE ─────────────────────────────────────────────────────────────
@@ -1809,7 +1858,7 @@ fn ts_createrule(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // cmd[3] is "AGGREGATION"
     let agg = match TsAggregation::parse(std::str::from_utf8(cmd[4]).unwrap_or("")) {
         Some(a) => a,
-        None => return Some(resp_error("ERR invalid AGGREGATION")),
+        None => return Some(resp_error("ERR TSDB: Unknown aggregation type")),
     };
     if !cmd[3].eq_ignore_ascii_case(b"AGGREGATION") {
         return Some(resp_error("ERR syntax error"));
@@ -1820,16 +1869,16 @@ fn ts_createrule(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .and_then(|s| s.parse().ok())
     {
         Some(b) if b > 0 => b,
-        _ => return Some(resp_error("TSDB: Couldn't parse bucketDuration")),
+        _ => return Some(resp_error("ERR TSDB: Couldn't parse bucketDuration")),
     };
     if src_key == dest_key {
         return Some(resp_error(
-            "TSDB: the source key and destination key should be different",
+            "ERR TSDB: the source key and destination key should be different",
         ));
     }
     let dest = match ts_query::series_at(ctx, dest_key.as_slice()) {
         Ok(Some(dest)) => dest,
-        Ok(None) => return Some(resp_error("TSDB: the key does not exist")),
+        Ok(None) => return Some(resp_error("ERR TSDB: the key does not exist")),
         Err(e) => return Some(e),
     };
     // As RedisTimeSeries: a compaction has one source, one that still has
@@ -1842,7 +1891,7 @@ fn ts_createrule(ctx: &mut Ctx) -> Option<Vec<u8>> {
         .is_some_and(|source| feeds(ctx, source, &dest_name))
     {
         return Some(resp_error(
-            "TSDB: the destination key already has a src rule",
+            "ERR TSDB: the destination key already has a src rule",
         ));
     }
     let align: u64 = cmd
@@ -1872,7 +1921,7 @@ fn ts_createrule(ctx: &mut Ctx) -> Option<Vec<u8>> {
             // one (#593).
             if let Some(at) = ts.rules.iter().position(|r| r.dest_key == rule.dest_key) {
                 if source.as_deref() == Some(src_name.as_str()) {
-                    return Some(resp_error("TSDB: compaction rule already exists"));
+                    return Some(resp_error("ERR TSDB: compaction rule already exists"));
                 }
                 ts.rules.remove(at);
             }
@@ -1885,7 +1934,7 @@ fn ts_createrule(ctx: &mut Ctx) -> Option<Vec<u8>> {
         Some(_) => Some(resp_error(
             "WRONGTYPE Operation against a key holding the wrong kind of value",
         )),
-        None => Some(resp_error("TSDB: the key does not exist")),
+        None => Some(resp_error("ERR TSDB: the key does not exist")),
     }
 }
 
@@ -1917,7 +1966,7 @@ fn ts_deleterule(ctx: &mut Ctx) -> Option<Vec<u8>> {
         Some(ValueRef::TimeSeries(inner)) => {
             let mut ts = inner.write();
             if !live {
-                return Some(resp_error("TSDB: compaction rule does not exist"));
+                return Some(resp_error("ERR TSDB: compaction rule does not exist"));
             }
             let before = ts.rules.len();
             let visible = ts.visible_from();
@@ -1927,7 +1976,7 @@ fn ts_deleterule(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 ts.trim_before(visible);
             }
             if ts.rules.len() == before {
-                Some(resp_error("TSDB: compaction rule does not exist"))
+                Some(resp_error("ERR TSDB: compaction rule does not exist"))
             } else {
                 drop(ts);
                 drop(map);
@@ -1946,6 +1995,6 @@ fn ts_deleterule(ctx: &mut Ctx) -> Option<Vec<u8>> {
         Some(_) => Some(resp_error(
             "WRONGTYPE Operation against a key holding the wrong kind of value",
         )),
-        None => Some(resp_error("TSDB: the key does not exist")),
+        None => Some(resp_error("ERR TSDB: the key does not exist")),
     }
 }

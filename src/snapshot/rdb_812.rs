@@ -168,7 +168,7 @@ impl Expansion {
 
 /// The memory this machine has: `MemTotal` on Linux. Elsewhere, and should
 /// it not read, 64 GiB.
-fn machine_memory() -> u64 {
+pub(crate) fn machine_memory() -> u64 {
     const ELSE: u64 = 64 << 30;
     #[cfg(target_os = "linux")]
     {
