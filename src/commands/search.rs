@@ -2244,13 +2244,13 @@ fn keep_present(p: &Postings, ids: &mut Bits, gone: &GoneKeys, served: Option<&[
 /// where the documents are to be read.
 ///
 /// The postings are held once, for the walk: every document is counted
-/// once, as it was at that moment, whatever is written meanwhile. No write
-/// waits for it (see `PostingsLock`).
-#[allow(clippy::too_many_arguments)]
+/// once, whatever is written meanwhile. One written again between the plan
+/// and the walk, or the walk and its read, is counted by what it holds then,
+/// and is not tried against the filter again: as where the documents are
+/// read. No write waits for the walk (see `PostingsLock`).
 pub(crate) fn count_by_number(
     ctx: &Ctx,
     def: &IndexDef,
-    filter: &Filter,
     plan: &Plan,
     stream: &mut crate::commands::aggregate_pipeline::StreamGroups,
     served: Option<&[u64]>,
@@ -2265,7 +2265,7 @@ pub(crate) fn count_by_number(
     let field = stream.counts_by_number()?.to_string();
     let gone = gone_keys(ctx, plan.ids.count())?;
     let mut ids = plan.ids.clone();
-    let mut clock = Clock::new(deadline);
+    let mut walk = Clock::new(deadline);
     /// The documents that hold a number: how many, the least number of
     /// their last writes, and the least id.
     struct Counted {
@@ -2287,7 +2287,7 @@ pub(crate) fn count_by_number(
         let numbers = p.numbers(&field)?;
         keep_present(&p, &mut ids, &gone, served);
         for id in ids.iter() {
-            if clock.ran_out() {
+            if walk.ran_out() {
                 break;
             }
             let written = p.written(id);
@@ -2312,32 +2312,36 @@ pub(crate) fn count_by_number(
         }
     }
     drop(places);
+    #[cfg(test)]
+    crate::test_hooks::at("count_by_number: counted");
     for group in groups {
         stream.add_counted(group.x, group.members, group.first, group.met);
     }
+    if walk.out {
+        return Some(true);
+    }
+    // A clock of its own: these were counted by the walk's already.
+    let mut read = Clock::new(deadline);
     let db = &ctx.store[*ctx.selected_db];
     for (key, written, id) in others {
-        if clock.ran_out() {
+        if read.ran_out() {
             break;
         }
         with_doc(db, def, &key, now, |fields, _| {
-            // Written since the postings were read, it may match no more.
-            if filter::eval(filter, fields) {
-                stream.add(written, id, |name| {
-                    // What its row would hold, as `ft_aggregate` adds it.
-                    match fields
-                        .get_bytes(name)
-                        .and_then(|v| std::str::from_utf8(v).ok())
-                    {
-                        Some(v) => Some(v),
-                        None if name == "__key" => Some(&key),
-                        None => None,
-                    }
-                });
-            }
+            stream.add(written, id, |name| {
+                // What its row would hold, as `ft_aggregate` adds it.
+                match fields
+                    .get_bytes(name)
+                    .and_then(|v| std::str::from_utf8(v).ok())
+                {
+                    Some(v) => Some(v),
+                    None if name == "__key" => Some(&key),
+                    None => None,
+                }
+            });
         });
     }
-    Some(clock.out)
+    Some(read.out)
 }
 
 /// FT.SEARCH's page and count from postings, reading only the documents of

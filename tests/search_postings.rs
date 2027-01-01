@@ -1572,7 +1572,7 @@ fn counts_by_a_number_from_postings_are_those_of_the_documents() {
         c.cmd(&["DEL", key]);
         let m = rng.below(20).to_string();
         let mut args = vec!["HSET", key, "m", &m, "c", rng.pick(&["red", "blue"])];
-        args.extend(["t", rng.pick(&["hello", "world"])]);
+        args.extend(["t", rng.pick(&["hello", "world", "the"])]);
         if rng.chance(90) {
             args.extend(["o", rng.pick(&values)]);
         }
@@ -1599,12 +1599,15 @@ fn counts_by_a_number_from_postings_are_those_of_the_documents() {
                 _ => write(&mut c, &mut rng, &key),
             }
         }
-        // Later rounds: a field with a time to live, past it or not.
-        if round >= 8 {
-            let key = format!("gn:{}", rng.below(600));
-            c.cmd(&["HPEXPIRE", &key, "5", "FIELDS", "1", "o"]);
-            let key = format!("gn:{}", rng.below(600));
-            c.cmd(&["HEXPIRE", &key, "600", "FIELDS", "1", "o"]);
+        // Every third round: a field with a time to live, past it or not.
+        // The documents are read then, so those two are gone by the next.
+        let mut with_ttl = Vec::new();
+        if round % 3 == 2 {
+            for (command, ttl) in [("HPEXPIRE", "5"), ("HEXPIRE", "600")] {
+                let key = format!("gn:{}", rng.below(600));
+                c.cmd(&[command, &key, ttl, "FIELDS", "1", "o"]);
+                with_ttl.push(key);
+            }
         }
         thread::sleep(Duration::from_millis(15));
         for query in [
@@ -1613,6 +1616,7 @@ fn counts_by_a_number_from_postings_are_those_of_the_documents() {
             "@c:{red}",
             "-@o:[0 5]",
             "hello",
+            "-th*",
             "@m:[50 60]",
         ] {
             for (by, after) in [
@@ -1642,8 +1646,9 @@ fn counts_by_a_number_from_postings_are_those_of_the_documents() {
                         }
                         assert_eq!(counted, read, "round {round}: {cmd:?}");
                         // Trying every document meets those numbered alike
-                        // in no order.
-                        if index == "gn" {
+                        // in no order, and a prefix on the stopwords too,
+                        // which the TEXT index leaves out.
+                        if index == "gn" && query != "-th*" {
                             assert_eq!(counted, tried, "round {round}: {cmd:?}");
                         }
                         break;
@@ -1651,11 +1656,25 @@ fn counts_by_a_number_from_postings_are_those_of_the_documents() {
                 }
             }
         }
+        for key in with_ttl {
+            c.cmd(&["DEL", &key]);
+        }
+    }
+}
+
+/// Sets its flag when dropped, a panic's unwinding too: threads that run
+/// until it is set end with their scope either way.
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// Documents moved from group to group while the groups are counted: each
-/// is in one group, so the counts always add up to all of them.
+/// is in one group, so the counts always add up to all of them. Some have
+/// no number, or lose theirs, and are read after the others are counted.
 #[test]
 fn counts_by_a_number_add_up_while_documents_change_groups() {
     const DOCS: usize = 5000;
@@ -1674,7 +1693,14 @@ fn counts_by_a_number_add_up_while_documents_change_groups() {
         .ok()
     );
     for i in 0..DOCS {
-        c.cmd(&["HSET", &format!("gm:{i}"), "o", &(i % 50).to_string()]);
+        // With a field that stays: a hash left with none is deleted.
+        let o = (i % 50).to_string();
+        let key = format!("gm:{i}");
+        let mut args = vec!["HSET", &key, "x", "1"];
+        if i % 10 != 0 {
+            args.extend(["o", &o]);
+        }
+        c.cmd(&args);
     }
     let stop = std::sync::atomic::AtomicBool::new(false);
     thread::scope(|s| {
@@ -1685,11 +1711,15 @@ fn counts_by_a_number_add_up_while_documents_change_groups() {
                 let mut rng = Rng(0xa54f_f53a_5f1d_36f1 ^ w);
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let key = format!("gm:{}", rng.below(DOCS));
-                    c.cmd(&["HSET", &key, "o", &rng.below(50).to_string()]);
+                    match rng.below(10) {
+                        0 => c.cmd(&["HDEL", &key, "o"]),
+                        1 => c.cmd(&["HSET", &key, "o", "none"]),
+                        _ => c.cmd(&["HSET", &key, "o", &rng.below(50).to_string()]),
+                    };
                 }
             });
         }
-        let mut totals = Vec::new();
+        let _stop = StopOnDrop(&stop);
         for _ in 0..200 {
             let reply = c.cmd(&[
                 "FT.AGGREGATE",
@@ -1707,11 +1737,9 @@ fn counts_by_a_number_add_up_while_documents_change_groups() {
                 "0",
                 "100",
             ]);
-            totals.push(reply.arr()[1..].iter().map(|g| g.get("n").i()).sum::<i64>());
+            let total: i64 = reply.arr()[1..].iter().map(|g| g.get("n").i()).sum();
+            assert_eq!(total, DOCS as i64);
         }
-        // Before anything can panic: the writers end with the scope.
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(totals.iter().all(|&n| n == DOCS as i64), "{totals:?}");
     });
 }
 

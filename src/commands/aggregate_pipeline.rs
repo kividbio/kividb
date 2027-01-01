@@ -1299,8 +1299,8 @@ impl StreamGroups {
     /// `met`. Only where [`Self::counts_by_number`], and once for a number,
     /// before any document of it is [added](Self::add).
     pub fn add_counted(&mut self, x: f64, members: usize, first: u64, met: u32) {
-        let key = number_key_bytes(x);
-        let key = std::str::from_utf8(&key).unwrap_or("");
+        let held = number_key_bytes(x);
+        let text = std::str::from_utf8(&held).unwrap_or("");
         let Self {
             reducers,
             hasher,
@@ -1310,13 +1310,13 @@ impl StreamGroups {
         } = self;
         let g = groups.len() as u32;
         groups.push(StreamGroup {
-            key: Box::new([Box::from(key)]),
+            key: Box::new([Box::from(text)]),
             members,
             running: reducers.iter().map(|_| Running::Count).collect(),
             first,
             met,
         });
-        index.insert_unique(Self::hash(hasher, std::iter::once(key)), g, |&g| {
+        index.insert_unique(Self::hash(hasher, std::iter::once(text)), g, |&g| {
             Self::hash(hasher, groups[g as usize].key.iter().map(|k| &**k))
         });
     }
