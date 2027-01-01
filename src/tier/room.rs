@@ -101,6 +101,11 @@ impl Charge {
         &self.room
     }
 
+    /// How long the file is now.
+    pub fn length(&self) -> u32 {
+        self.len.load(Relaxed)
+    }
+
     /// The file is this long now. One caller at a time.
     pub fn set_len(&self, len: u32) {
         let before = self.len.swap(len, Relaxed);

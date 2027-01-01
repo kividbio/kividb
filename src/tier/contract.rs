@@ -369,8 +369,17 @@ fn only_a_checkpoint_is_published<S: Captures>(store: S, _: Start<S>) {
         let refused = store.publish(capture).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{kind:?}");
     }
+    let (a, is) = append(&store, b'a', b"value").unwrap();
+    store.durable(&[a]).wait().unwrap();
     let (first, _) = publish(&store, &[]);
-    let (second, _) = publish(&store, &[]);
+    assert_eq!(store.stats().snapshot_bytes, 0, "it names nothing");
+    let (second, _) = publish(&store, &[a]);
+    let bytes = store.stats().snapshot_bytes;
+    assert!(bytes >= 5);
+    publish(&store, &[a]);
+    assert_eq!(store.stats().snapshot_bytes, bytes, "each once");
+    store.release(a, is.len);
+    assert_eq!(store.stats().snapshot_bytes, bytes, "they hold it");
     assert_eq!(first.tier, second.tier);
     assert!(first.number < second.number);
 }
@@ -485,6 +494,7 @@ fn a_start_without_a_snapshot_has_no_records<S: Captures + Restart>(store: S, st
     let store = start(store, None).unwrap();
     store.bound();
     assert_eq!((held(&store), store.stats().snapshots), ((0, 0), 1));
+    assert!(store.stats().snapshot_bytes >= 900);
     let store = start(store, Some(snapshot)).unwrap();
     store.bind(a, at[0], is.len).unwrap();
     store.bound();

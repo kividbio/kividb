@@ -372,7 +372,8 @@ type FreeBytes = Box<dyn Fn() -> io::Result<u64> + Send + Sync>;
 /// the files in it.
 struct LinkedDir {
     number: u64,
-    _files: Vec<Arc<Charge>>,
+    segments: Vec<Arc<Charge>>,
+    _manifest: Option<Arc<Charge>>,
 }
 
 /// What a start found, until its ids are bound.
@@ -999,12 +1000,21 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
 
     fn stats(&self) -> TierStats {
         let totals = self.segments.totals();
+        let (snapshots, snapshot_bytes) = {
+            let published = self.published.lock();
+            let files = published.iter().flat_map(|snapshot| &snapshot.segments);
+            let each: HashMap<_, _> = files
+                .map(|file| (Arc::as_ptr(file), u64::from(file.length())))
+                .collect();
+            (published.len() as u64, each.values().sum())
+        };
         TierStats {
             records: totals.records,
             live_bytes: totals.live_bytes,
             disk_bytes: self.room.lengths(),
             table_bytes: self.table.bytes() as u64,
-            snapshots: self.published.lock().len() as u64,
+            snapshots,
+            snapshot_bytes,
             demotion_stopped: self.sync_stop.is_stopped(),
             ..TierStats::default()
         }

@@ -69,9 +69,14 @@ impl Links {
         Ok(self.dir.as_ref().expect("it was just made"))
     }
 
-    fn charges(&self) -> Vec<Arc<Charge>> {
-        let files = self.segments.values().map(|segment| segment.charge());
-        files.chain(&self.manifest).cloned().collect()
+    /// The directory with what is in it, by its number now.
+    fn linked_dir(&self, number: u64) -> LinkedDir {
+        let segments = self.segments.values().map(|segment| segment.charge());
+        LinkedDir {
+            number,
+            segments: segments.cloned().collect(),
+            _manifest: self.manifest.clone(),
+        }
     }
 }
 
@@ -104,10 +109,10 @@ impl Drop for Capture {
         let Some(number) = links.dir.as_ref().map(CaptureDir::number) else {
             return;
         };
-        let _files = links.charges();
+        let dir = links.linked_dir(number);
         // Closes the files, which then go with their last links.
         drop(links);
-        self.records.doom([LinkedDir { number, _files }]);
+        self.records.doom([dir]);
     }
 }
 
@@ -200,9 +205,7 @@ impl Captures for DiskStore {
         let last_id = capture.last_id.load(Relaxed);
         let number = self.dir.publish_capture(dir, last_id, segments, |number| {
             // From here on a start may find it, whatever comes next.
-            let _files = links.charges();
-            let snapshot = LinkedDir { number, _files };
-            self.records.published.lock().push(snapshot);
+            self.records.published.lock().push(links.linked_dir(number));
         })?;
         Ok(SnapshotId {
             tier: self.dir.tier_id(),
@@ -246,11 +249,18 @@ impl Files<'_> {
 
     /// Of a snapshot, or of a capture that was not published.
     fn linked_dir(&mut self, dir: &TierDir, number: u64, published: bool) -> io::Result<LinkedDir> {
-        let files = dir.files_of(number, published)?;
-        let charges = files.iter().map(|file| self.charge(file.inode, file.len));
+        let (mut segments, mut manifest) = (Vec::new(), None);
+        for file in dir.files_of(number, published)? {
+            let charge = self.charge(file.inode, file.len)?;
+            match file.segment {
+                Some(_) => segments.push(charge),
+                None => manifest = Some(charge),
+            }
+        }
         Ok(LinkedDir {
             number,
-            _files: charges.collect::<io::Result<_>>()?,
+            segments,
+            _manifest: manifest,
         })
     }
 }
