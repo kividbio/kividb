@@ -958,8 +958,8 @@ mod tests {
                 if let Ok(Some(Sketch::CountMin(read))) =
                     super::read(CMS_TYPE, CMS_ENCVER_CELL_SIZE, &mut &bad[..])
                 {
-                    assert!(read.counters.len() > 0);
-                    assert_eq!(read.counters.len() as u64, read.width * read.depth);
+                    assert!(read.counters.count() > 0);
+                    assert_eq!(read.counters.count() as u64, read.width * read.depth);
                 }
             }
         }
@@ -1005,8 +1005,8 @@ mod tests {
                 }
             }
             if let Ok(Some(Sketch::CountMin(read))) = super::read(CMS_TYPE, 0, &mut &bad[..]) {
-                assert!(read.counters.len() > 0);
-                assert_eq!(read.counters.len() as u64, read.width * read.depth);
+                assert!(read.counters.count() > 0);
+                assert_eq!(read.counters.count() as u64, read.width * read.depth);
             }
         }
         // The counters LZF-compressed, as Redis writes them: read as the
@@ -1033,7 +1033,7 @@ mod tests {
         let Ok(Some(Sketch::CountMin(read_back))) = read(lzf_value(240, clen, &compressed)) else {
             panic!("compressed counters not read");
         };
-        assert_eq!(read_back.counters.len(), 60);
+        assert_eq!(read_back.counters.count(), 60);
         for (original, clen) in [
             (239, clen),
             (241, clen),
@@ -1057,7 +1057,7 @@ mod tests {
             }
             let n = data.len() as u64;
             if let Ok(Some(Sketch::CountMin(got))) = read(lzf_value(240, n, &data)) {
-                assert_eq!(got.counters.len(), 60);
+                assert_eq!(got.counters.count(), 60);
             }
         }
     }

@@ -137,6 +137,15 @@ test suite in `ci.yml` stays at Redis 8.10.2 (see
   every bitmap KiviDB holds does. One longer than 512 MiB is refused.
 * The GCRA type of an 8.12 file (RDB type 36) is refused by name.
 * An array's ring size from an 8.12 file is not carried.
+* `BGREWRITEAOF` is an error while the AOF is off; Redis writes one.
+* A time series made without `DUPLICATE_POLICY` takes `last`, unless
+  `ts-duplicate-policy` says otherwise; Redis's default is `block`. `TS.INFO`
+  reports the policy the series has. A filter with no matcher (`TS.MGET FILTER
+  a!=1`) is taken, and a compaction writes a bucket whose samples are all NaN.
+* `FT.HYBRID` and `FT.SEARCH` refuse `EXPLAINSCORE`. `FT.HYBRID` orders by a
+  `SORTABLE` field as by any other, and shows it.
+* Scripts run on Lua 5.4: whole numbers are 64-bit integers, which wrap where
+  Redis's doubles round (see [SCRIPTS.md](SCRIPTS.md)).
 * Every KiviDB node behind a Redis 8.12 master needs a release with this
   support, because a sub-replica receives the master's bytes as they came.
 

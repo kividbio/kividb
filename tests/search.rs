@@ -2722,7 +2722,8 @@ fn a_json_score_field_need_not_be_in_the_schema() {
                 .iter()
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>(),
-            ["title"],
+            // The document, whole, as in Redis.
+            ["$"],
             "{row:?}"
         );
     }

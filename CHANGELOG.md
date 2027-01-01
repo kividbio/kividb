@@ -266,11 +266,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Redis has**, so `9223372036854775807` compares as the score a sorted set
   keeps for it.
 - **`VADD`, `VREM`, `VSETATTR` and `VISMEMBER` answer a boolean in RESP3**, as in
-  Redis, and `VINFO` of a missing key a null array in RESP2.
+  Redis, and `VINFO` of no key a null array in RESP2.
 - **`FUNCTION LIST` gives the flags as simple strings in RESP2 too.**
 - **A message a script publishes on a master reaches the subscribers of its
   replicas**, as one from a client or a transaction does, and as in Redis. The
   stream carries the `PUBLISH`, which every version applies.
+- **`FT.AGGREGATE` and `FT.HYBRID` give values of any bytes as they are**, and
+  group, sort and measure by them, text or not. `FT.SEARCH` sorts by them too.
+- **`FT.AGGREGATE` and `FT.HYBRID` over JSON load what the path finds**, as
+  `FT.SEARCH` returns it: an array as JSON, and the first of several values.
+  `LOAD` takes a path the schema does not have, and `LOAD *` gives the document
+  under `$`.
+- **`DIALECT 3` and 4 give every value a path finds, as a JSON array**, in
+  `RETURN`, `LOAD` and the document under `$`; a `SORTABLE` field stays the value
+  it is sorted by. A JSON boolean is `1` or `0` in the other dialects.
+- **Expressions pass over a `:` between tokens**, as in Redis: `@score: > 3` is
+  `@score > 3`.
+- **A node's part of a clustered search is counted in `INFO commandstats` as
+  `_ft.search` or `_ft.aggregate`**, apart from the searches clients sent to it.
 
 ### Changed
 
@@ -302,7 +315,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   publishes nothing. `K` and `E` need not be there. Add `h` to a setting that has
   only `S`, `T`, `I` or `V` before upgrading.
 - **Errors of `TS.*` start with `ERR TSDB:`**, as in Redis 8.12, `TS.GET` of a
-  missing key is one, and `TS.QUERYINDEX` answers a set in RESP3.
+  key that is not there is one, and `TS.QUERYINDEX` answers a set in RESP3.
 
 ## [1.3.3] - 2027-01-01
 

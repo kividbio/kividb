@@ -835,6 +835,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         skip_shapes: false,
         shape_allowance: Default::default(),
     };
+    let dialect = options.dialect;
     if let Some(at) = option("LANGUAGE") {
         match value_of(at).and_then(crate::vector::stem::Language::parse) {
             Some(language) => options.language = Some(language),
@@ -991,6 +992,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // add up the same in any order (`COUNT`, `MIN`, `MAX`,
     // `COUNT_DISTINCT`), reads them in any (by id): its groups come out in
     // the order of their first documents written all the same.
+    let wanted = crate::commands::aggregate_pipeline::Wanted::of(cmd, 3);
     let in_order = !stream.as_ref().is_some_and(|stream| stream.order_free());
     let numbered = stream.is_some();
     let mut add_row = |key: &str,
@@ -998,17 +1000,12 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                        inner: &crate::vector::Fields,
                        json_doc: Option<&crate::json_tree::Value>| {
         if let Some(stream) = stream.as_mut() {
-            // What the row would hold: each field that is text, and the
+            // What the row would hold: each field, and the
             // key as `__key` unless the hash has a field of that name.
-            stream.add(number, |name| {
-                match inner
-                    .get_bytes(name)
-                    .and_then(|v| std::str::from_utf8(v).ok())
-                {
-                    Some(v) => Some(v),
-                    None if name == "__key" => Some(key),
-                    None => None,
-                }
+            stream.add(number, |name| match inner.get_bytes(name) {
+                Some(v) => Some(crate::key_bytes::text_of(v)),
+                None if name == "__key" => Some(key.into()),
+                None => None,
             });
             return;
         }
@@ -1040,35 +1037,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         {
             unseen.insert(key.to_string());
         }
-        for (field, val) in inner.iter() {
-            // Text only: a vector's bytes are not a value a row can show
-            // or a pipeline can compute with.
-            let Ok(s) = std::str::from_utf8(&val) else {
-                continue;
-            };
-            // A row's names are text (`key_bytes::text_of`).
-            let field = crate::key_bytes::text_of(field);
-            let field: &str = &field;
-            // A field of a JSON document goes by the name the schema
-            // gives its path.
-            let shown = match def.fields.iter().find(|f| json && f.name == field) {
-                Some(f) => f.attribute().to_string(),
-                None => field.to_string(),
-            };
-            // A NUMERIC field's value is a number in the row, and written
-            // as Redis writes one.
-            if !numeric.is_empty()
-                && numeric.contains(&shown)
-                && let Ok(x) = s.trim().parse::<f64>()
-            {
-                row.insert(shown, crate::commands::aggregate_pipeline::number_value(x));
-                continue;
-            }
-            row.insert(
-                shown,
-                crate::commands::aggregate_pipeline::escaped(s).into_owned(),
-            );
-        }
+        crate::commands::aggregate_pipeline::load_document(
+            &mut row, &def, inner, json_doc, &numeric, &wanted, dialect,
+        );
         if !range_yields.is_empty() {
             for (name, distance) in crate::vector::filter::yielded(&filter, inner) {
                 row.insert(

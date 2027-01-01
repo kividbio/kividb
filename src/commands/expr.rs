@@ -215,7 +215,9 @@ impl<'a> Tokenizer<'a> {
     fn skip_ws(&mut self) {
         while match self.peek() {
             Some(b' ' | b'\t' | b'\n' | b'\r') => true,
-            Some(b'\x0b' | b'\x0c') => self.reading == Reading::Given,
+            // A `:` between tokens is passed over too, as in Redis, where
+            // `@score:` is `@score`.
+            Some(b'\x0b' | b'\x0c' | b':') => self.reading == Reading::Given,
             _ => false,
         } {
             self.pos += 1;
@@ -1348,10 +1350,11 @@ impl Eval<'_> {
                     .map(|v| v.as_str().to_lowercase())
                     .unwrap_or_default(),
             ),
+            // In bytes, of a value of any bytes too (`key_bytes::text_of`).
             "strlen" | "length" => Value::Num(
                 eargs
                     .first()
-                    .map(|v| v.as_str().len() as f64)
+                    .map(|v| crate::key_bytes::bytes_of(&v.as_str()).len() as f64)
                     .unwrap_or(0.0),
             ),
 

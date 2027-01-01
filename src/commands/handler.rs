@@ -1336,7 +1336,17 @@ pub fn execute_command(mut ctx: Ctx) -> Vec<u8> {
     crate::cmdstats::note_last_command(elapsed);
     crate::latency::note_command(ctx.latency, name, elapsed);
     if !crate::commands::blocking::parked(ctx) {
-        crate::cmdstats::record(name, &ctx.cmd, &reply, elapsed);
+        if ctx.cluster.enabled
+            && name.starts_with("FT.")
+            && crate::cluster::search::is_forwarded(ctx)
+        {
+            // This node's part of a search another coordinates: counted by
+            // the name Redis gives it (`_ft.search`), apart from the
+            // searches clients sent here.
+            crate::cmdstats::record(&format!("_{name}"), &ctx.cmd, &reply, elapsed);
+        } else {
+            crate::cmdstats::record(name, &ctx.cmd, &reply, elapsed);
+        }
     }
     // An index definition goes to the rest of the cluster once it is made
     // here, with nothing held: see `cluster::ddl`.

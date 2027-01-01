@@ -70,6 +70,134 @@ pub(crate) fn escaped(raw: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A document's value as a row holds it: text as it is, and any other bytes
+/// as [`crate::key_bytes::text_of`] keeps them, which the reply writes back
+/// as they were.
+pub(crate) fn document_value(raw: &[u8]) -> String {
+    escaped(&crate::key_bytes::text_of(raw)).into_owned()
+}
+
+/// What the steps of a command read of each document, by the words of its
+/// clauses: a row holds no more of what is costly to hold (bytes that are not
+/// text, such as a vector's, and the values of a JSON document).
+pub(crate) struct Wanted {
+    names: ahash::AHashSet<String>,
+    /// JSONPaths a `LOAD` names.
+    paths: Vec<String>,
+    /// `LOAD *`.
+    pub all: bool,
+}
+
+impl Wanted {
+    /// Of the clauses from `cmd[start]` on.
+    pub fn of(cmd: &[&[u8]], start: usize) -> Self {
+        let mut wanted = Wanted {
+            names: ahash::AHashSet::new(),
+            paths: Vec::new(),
+            all: false,
+        };
+        let clauses = cmd.get(start..).unwrap_or_default();
+        for (i, raw) in clauses.iter().enumerate() {
+            let Ok(text) = std::str::from_utf8(raw) else {
+                continue;
+            };
+            // `@name` in a clause or an expression.
+            for (at, _) in text.match_indices('@') {
+                let rest = &text[at + 1..];
+                let end = rest
+                    .find(|c: char| {
+                        c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' && c != '-'
+                    })
+                    .unwrap_or(rest.len());
+                wanted.names.insert(rest[..end].to_string());
+                wanted.names.insert(rest.to_string());
+            }
+            if text.eq_ignore_ascii_case("LOAD") {
+                if clauses.get(i + 1).is_some_and(|a| *a == b"*") {
+                    wanted.all = true;
+                }
+                for raw in clauses.iter().skip(i + 2).take(count_at(clauses, i + 1)) {
+                    let name = String::from_utf8_lossy(raw);
+                    let name = name.trim_start_matches('@');
+                    if name.starts_with('$') {
+                        wanted.paths.push(name.to_string());
+                    }
+                    wanted.names.insert(name.to_string());
+                }
+            }
+        }
+        wanted
+    }
+
+    pub fn names(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+}
+
+/// The fields of a document into its row: of a hash, its fields, by their
+/// names; of a JSON document (`doc`), the values of the schema's fields, by
+/// their attributes, and of the paths a `LOAD` names, as `FT.SEARCH` returns
+/// them, and the document itself as `$` with `LOAD *`. A NUMERIC field's
+/// value is a number in the row (`numeric` has the names of those), and
+/// written as Redis writes one.
+pub(crate) fn load_document(
+    row: &mut Row,
+    def: &crate::vector::IndexDef,
+    fields: &crate::vector::Fields,
+    doc: Option<&crate::json_tree::Value>,
+    numeric: &ahash::AHashSet<String>,
+    wanted: &Wanted,
+    dialect: u8,
+) {
+    let number = |name: &str, text: &str| -> Option<String> {
+        if numeric.is_empty() || !numeric.contains(name) {
+            return None;
+        }
+        text.trim().parse::<f64>().ok().map(number_value)
+    };
+    let Some(doc) = doc else {
+        for (name, value) in fields.iter() {
+            // A row's names are text (`key_bytes::text_of`).
+            let name = crate::key_bytes::text_of(name);
+            let held = match std::str::from_utf8(&value) {
+                Ok(text) => number(&name, text).unwrap_or_else(|| document_value(text.as_bytes())),
+                Err(_) if wanted.all || wanted.names(&name) => document_value(&value),
+                // A vector, as a rule, that nothing reads.
+                Err(_) => continue,
+            };
+            row.insert(name.into_owned(), held);
+        }
+        return;
+    };
+    for field in &def.fields {
+        let name = field.attribute();
+        if !wanted.names(name) {
+            continue;
+        }
+        let Some(value) =
+            crate::vector::json_return_value(doc, &field.name, dialect, field.options.sortable)
+        else {
+            continue;
+        };
+        let held = std::str::from_utf8(&value)
+            .ok()
+            .and_then(|text| number(name, text))
+            .unwrap_or_else(|| document_value(&value));
+        row.insert(name.to_string(), held);
+    }
+    for path in &wanted.paths {
+        if !row.contains_key(path)
+            && let Some(value) = crate::vector::json_return_value(doc, path, dialect, false)
+        {
+            row.insert(path.clone(), document_value(&value));
+        }
+    }
+    if wanted.all {
+        let whole = crate::vector::json_whole(doc, dialect);
+        row.insert("$".to_string(), document_value(&whole));
+    }
+}
+
 /// A row value as a number: one held as a number, or text that reads as one.
 pub(crate) fn as_number(value: &str) -> Option<f64> {
     held_number(value).or_else(|| value.parse::<f64>().ok())
@@ -219,10 +347,11 @@ fn nested(value: &serde_json::Value) -> String {
 /// value arrays within arrays (an entry of a `COLLECT` is name, value, name,
 /// value … under RESP2 and a map under RESP3).
 pub fn value_reply(value: &str, resp: u8) -> Vec<u8> {
-    use crate::resp::write::{resp_array, resp_bulk_str, resp_map_for};
+    use crate::key_bytes::bytes_of;
+    use crate::resp::write::{resp_array, resp_bulk, resp_bulk_str, resp_map_for};
     fn write(value: &serde_json::Value, resp: u8) -> Vec<u8> {
         match value {
-            serde_json::Value::String(s) => resp_bulk_str(s),
+            serde_json::Value::String(s) => resp_bulk(&bytes_of(s)),
             serde_json::Value::Array(items) => {
                 resp_array(items.iter().map(|item| write(item, resp)).collect())
             }
@@ -241,7 +370,7 @@ pub fn value_reply(value: &str, resp: u8) -> Vec<u8> {
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
     {
         Some(value) => write(&value, resp),
-        None => resp_bulk_str(&text_of(value)),
+        None => resp_bulk(&bytes_of(&text_of(value))),
     }
 }
 
@@ -262,8 +391,9 @@ pub(crate) fn write_value_reply(out: &mut Vec<u8>, value: &str, resp: u8, scratc
     } else {
         value
     };
-    push_header(out, b'$', text.len());
-    out.extend_from_slice(text.as_bytes());
+    let bytes = crate::key_bytes::bytes_of(text);
+    push_header(out, b'$', bytes.len());
+    out.extend_from_slice(&bytes);
     out.extend_from_slice(b"\r\n");
 }
 
@@ -279,7 +409,10 @@ fn compare_rows(a: &Row, b: &Row, keys: &[(String, bool)]) -> std::cmp::Ordering
         let vb = b.get(field).map(|s| s.as_str()).unwrap_or("");
         let ord = match (as_number(va), as_number(vb)) {
             (Some(na), Some(nb)) => na.total_cmp(&nb),
-            _ => text_of(va).cmp(&text_of(vb)),
+            _ => {
+                let (ta, tb) = (text_of(va), text_of(vb));
+                crate::key_bytes::bytes_of(&ta).cmp(&crate::key_bytes::bytes_of(&tb))
+            }
         };
         let ord = if *ascending { ord } else { ord.reverse() };
         if ord != std::cmp::Ordering::Equal {
@@ -1285,7 +1418,11 @@ impl StreamGroups {
     /// A document into its group: `value(name)` is what its row would hold
     /// under `name`, and `number` the number of its last write.
     #[inline]
-    pub fn add<'a>(&mut self, number: u64, value: impl Fn(&str) -> Option<&'a str>) {
+    pub fn add<'a>(
+        &mut self,
+        number: u64,
+        value: impl Fn(&str) -> Option<std::borrow::Cow<'a, str>>,
+    ) {
         let Self {
             props,
             reducers,
@@ -1300,23 +1437,23 @@ impl StreamGroups {
         // a row holds it (held in a buffer on the stack: this is the
         // per-document path); one that starts with a marker is escaped, as
         // a row has it.
-        let mut raws: [Option<&'a str>; MAX_KEYS] = [None; MAX_KEYS];
+        let mut raws: [Option<std::borrow::Cow<'a, str>>; MAX_KEYS] = [const { None }; MAX_KEYS];
         let mut held = [[0u8; 17]; MAX_KEYS];
         let mut is_held = [false; MAX_KEYS];
         let mut escaped_keys: Vec<(usize, String)> = Vec::new();
         for (i, p) in props.iter().enumerate() {
             let raw = value(p);
-            raws[i] = raw;
             if numeric_props.get(i).copied().unwrap_or(false)
-                && let Some(x) = raw.and_then(|v| v.trim().parse::<f64>().ok())
+                && let Some(x) = raw.as_ref().and_then(|v| v.trim().parse::<f64>().ok())
             {
                 held[i] = number_key_bytes(x);
                 is_held[i] = true;
-            } else if let Some(v) = raw
+            } else if let Some(v) = &raw
                 && v.starts_with([NUMBER, NESTED, ESCAPE])
             {
                 escaped_keys.push((i, escaped(v).into_owned()));
             }
+            raws[i] = raw;
         }
         let of = |i: usize| -> &str {
             if is_held[i] {
@@ -1327,7 +1464,7 @@ impl StreamGroups {
             {
                 return text;
             }
-            raws[i].unwrap_or("")
+            raws[i].as_deref().unwrap_or("")
         };
         let hash = Self::hash(hasher, (0..props.len()).map(of));
         let found = index
@@ -1367,12 +1504,12 @@ impl StreamGroups {
             }
             let raw = value(reducer.field());
             if numeric_distinct.get(at).copied().unwrap_or(false)
-                && let Some(x) = raw.and_then(|v| v.trim().parse::<f64>().ok())
+                && let Some(x) = raw.as_ref().and_then(|v| v.trim().parse::<f64>().ok())
             {
                 let number = number_key_bytes(x);
                 running.add(std::str::from_utf8(&number).ok());
             } else {
-                running.add(raw);
+                running.add(raw.as_deref());
             }
         }
     }
@@ -1831,7 +1968,9 @@ mod tests {
             assert!(!cut);
             let mut stream = StreamGroups::plan(&cmd, 3).expect(line);
             for (number, doc) in docs.iter().enumerate() {
-                stream.add(number as u64, |name| doc.get(name).map(String::as_str));
+                stream.add(number as u64, |name| {
+                    doc.get(name).map(|text| text.as_str().into())
+                });
             }
             let end = stream.end();
             let made = stream.finish();
@@ -1885,7 +2024,9 @@ mod tests {
                 ]
                 .into_iter()
                 .collect();
-                stream.add(number, |name| doc.get(name).map(String::as_str));
+                stream.add(number, |name| {
+                    doc.get(name).map(|text| text.as_str().into())
+                });
             }
             let groups: Vec<String> = stream
                 .finish()

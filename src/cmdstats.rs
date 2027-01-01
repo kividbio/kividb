@@ -130,7 +130,7 @@ pub fn add_time(name: &str, extra: std::time::Duration) {
             counters.usec.fetch_add(usec, Ordering::Relaxed);
             return;
         }
-        if !crate::commands::server::is_registered_command(name) {
+        if !is_counted(name) {
             return;
         }
         let counters = Arc::new(Counters::default());
@@ -139,6 +139,13 @@ pub fn add_time(name: &str, extra: std::time::Duration) {
             .push((name.to_ascii_lowercase(), Arc::clone(&counters)));
         mine.borrow_mut().insert(name.to_string(), counters);
     });
+}
+
+/// Whether `name` is a command, or a node's part of a search of the cluster's
+/// (`_FT.SEARCH`, as Redis names it).
+fn is_counted(name: &str) -> bool {
+    let part = name.strip_prefix('_').filter(|n| n.starts_with("FT."));
+    crate::commands::server::is_registered_command(part.unwrap_or(name))
 }
 
 /// Count one call. `name` is the command's name in upper case, `cmd` the
@@ -215,7 +222,7 @@ pub fn record(name: &str, cmd: &[&[u8]], reply: &[u8], elapsed: std::time::Durat
         }
         // First call of this command on this thread. Only real commands get
         // an entry: a client sending nonsense must not grow the table.
-        if !crate::commands::server::is_registered_command(name) {
+        if !is_counted(name) {
             return;
         }
         let counters = Arc::new(Counters::default());

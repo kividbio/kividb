@@ -135,9 +135,6 @@ impl RespValue {
     fn is_error(&self) -> bool {
         matches!(self, RespValue::Error(_))
     }
-    fn is_nil(&self) -> bool {
-        matches!(self, RespValue::Nil)
-    }
 }
 
 // ── Server fixture ────────────────────────────────────────────────────────────

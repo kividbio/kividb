@@ -6,7 +6,8 @@
 // keyspace on a connection of its own. `> ` is a command (words parted by
 // spaces, or in double quotes; `\xNN` is a byte), `< ` its reply, as it is on
 // the wire with each CRLF a space, and `~ ` an event it announced, as
-// `channel payload`. `@ RESP3` changes the protocol. `:?` is any number, and `#` a comment.
+// `channel payload`. `@ RESP3` changes the protocol. `:?` is any number, `?`
+// anything, and `#` a comment.
 
 mod common;
 
@@ -157,12 +158,15 @@ fn words(line: &str) -> Vec<Vec<u8>> {
     words
 }
 
-/// Whether the answer is the one recorded, where `?` is any number.
+/// Whether the answer is the one recorded, where `?` is any word and `:?` any
+/// number.
 fn agrees(got: &str, recorded: &str) -> bool {
     let (got, recorded) = (got.split(' '), recorded.split(' '));
     got.clone().count() == recorded.clone().count()
         && got.zip(recorded).all(|(got, recorded)| {
-            got == recorded || recorded == ":?" && got[1..].parse::<u64>().is_ok()
+            got == recorded
+                || recorded == "?"
+                || recorded == ":?" && got[1..].parse::<u64>().is_ok()
         })
 }
 
@@ -242,6 +246,13 @@ fn time_series() {
 #[test]
 fn count_min_sketches() {
     replay("cms.replies");
+}
+
+/// Values of any bytes and of JSON paths, in `FT.SEARCH`, `FT.AGGREGATE` and
+/// `FT.HYBRID`.
+#[test]
+fn searches() {
+    replay("searches.replies");
 }
 
 /// `V*` in RESP3, and their events there.

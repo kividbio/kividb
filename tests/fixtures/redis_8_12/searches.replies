@@ -1,0 +1,91 @@
+# Values that are not text, as they are.
+> FT.CREATE idx ON HASH PREFIX 1 doc: SCHEMA t1 TEXT t2 TEXT
+< +OK
+> HSET doc:1 t1 \x01\xff\xfename1\x00 t2 \x01\xff\xfename2\x80
+< :2
+> HSET doc:2 t1 \x01\xff\xfdname3 t2 \xf0(name4
+< :2
+> FT.AGGREGATE idx * LOAD 2 @t1 @t2
+< *3 :2 *4 $2 t1 $9 \x01\xff\xfename1\x00 $2 t2 $9 \x01\xff\xfename2\x80 *4 $2 t1 $8 \x01\xff\xfdname3 $2 t2 $7 \xf0(name4
+> FT.AGGREGATE idx * LOAD *
+< *3 :2 *4 $2 t1 $9 \x01\xff\xfename1\x00 $2 t2 $9 \x01\xff\xfename2\x80 *4 $2 t1 $8 \x01\xff\xfdname3 $2 t2 $7 \xf0(name4
+> FT.AGGREGATE idx * LOAD 2 @t1 @t2 SORTBY 1 @t1
+< *3 :2 *4 $2 t1 $8 \x01\xff\xfdname3 $2 t2 $7 \xf0(name4 *4 $2 t1 $9 \x01\xff\xfename1\x00 $2 t2 $9 \x01\xff\xfename2\x80
+> FT.AGGREGATE idx * LOAD 2 @t1 @t2 SORTBY 2 @t1 DESC
+< *3 :2 *4 $2 t1 $9 \x01\xff\xfename1\x00 $2 t2 $9 \x01\xff\xfename2\x80 *4 $2 t1 $8 \x01\xff\xfdname3 $2 t2 $7 \xf0(name4
+> FT.AGGREGATE idx * LOAD 2 @t1 @t2 GROUPBY 1 @t1 REDUCE COUNT 0 AS count REDUCE MIN 1 @t1 AS min
+< *3 :2 *6 $2 t1 $9 \x01\xff\xfename1\x00 $5 count $1 1 $3 min $3 inf *6 $2 t1 $8 \x01\xff\xfdname3 $5 count $1 1 $3 min $3 inf
+> FT.AGGREGATE idx * LOAD 2 @t1 @t2 WITHCURSOR
+< *2 *3 :2 *4 $2 t1 $9 \x01\xff\xfename1\x00 $2 t2 $9 \x01\xff\xfename2\x80 *4 $2 t1 $8 \x01\xff\xfdname3 $2 t2 $7 \xf0(name4 :0
+> FT.AGGREGATE idx * LOAD 1 @t1 APPLY "strlen(@t1)" AS n APPLY "upper(@t1)" AS u
+< *3 :2 *6 $2 t1 $9 \x01\xff\xfename1\x00 $1 n $1 9 $1 u $9 \x01\xff\xfeNAME1\x00 *6 $2 t1 $8 \x01\xff\xfdname3 $1 n $1 8 $1 u $8 \x01\xff\xfdNAME3
+> FT.SEARCH idx * SORTBY t1
+< *5 :2 $5 doc:2 *4 $2 t1 $8 \x01\xff\xfdname3 $2 t2 $7 \xf0(name4 $5 doc:1 *4 $2 t1 $9 \x01\xff\xfename1\x00 $2 t2 $9 \x01\xff\xfename2\x80
+@ RESP3
+> FT.AGGREGATE idx * LOAD 2 @t1 @t2
+< %5 +attributes *0 +format +STRING +results *2 %2 +extra_attributes %2 $2 t1 $9 \x01\xff\xfename1\x00 $2 t2 $9 \x01\xff\xfename2\x80 +values *0 %2 +extra_attributes %2 $2 t1 $8 \x01\xff\xfdname3 $2 t2 $7 \xf0(name4 +values *0 +total_results :2 +warning *0
+
+# The values of JSON paths.
+> FT.CREATE idx ON JSON PREFIX 1 doc: SCHEMA $..arr AS arr NUMERIC $..val AS val TEXT
+< +OK
+> JSON.SET doc:1 $ "[{\x22arr\x22:[1,2,3]},{\x22val\x22:\x22hello\x22},{\x22val\x22:\x22world\x22}]"
+< +OK
+> FT.AGGREGATE idx * LOAD 2 arr val
+< *2 :1 *4 $3 arr $7 [1,2,3] $3 val $5 hello
+> FT.AGGREGATE idx * LOAD 2 @arr @val DIALECT 3
+< *2 :1 *4 $3 arr $9 [[1,2,3]] $3 val $17 ["hello","world"]
+> FT.AGGREGATE idx * LOAD 3 $..val AS v
+< *2 :1 *2 $1 v $5 hello
+> FT.AGGREGATE idx * LOAD *
+< *2 :1 *2 $1 $ $49 [{"arr":[1,2,3]},{"val":"hello"},{"val":"world"}]
+> FT.AGGREGATE idx * LOAD 1 @val GROUPBY 1 @val
+< *2 :1 *2 $3 val $5 hello
+> FT.SEARCH idx * RETURN 2 arr val
+< *3 :1 $5 doc:1 *4 $3 arr $7 [1,2,3] $3 val $5 hello
+> FT.SEARCH idx * RETURN 2 arr val DIALECT 3
+< *3 :1 $5 doc:1 *4 $3 arr $9 [[1,2,3]] $3 val $17 ["hello","world"]
+> FT.SEARCH idx * DIALECT 3
+< *3 :1 $5 doc:1 *2 $1 $ $51 [[{"arr":[1,2,3]},{"val":"hello"},{"val":"world"}]]
+@ RESP3
+> FT.AGGREGATE idx * LOAD 2 arr val
+< %5 +attributes *0 +format +STRING +results *1 %2 +extra_attributes %2 $3 arr $7 [1,2,3] $3 val $5 hello +values *0 +total_results :1 +warning *0
+
+> FT.CREATE i ON JSON PREFIX 1 d: SCHEMA $.n AS n NUMERIC SORTABLE $.t AS t TEXT SORTABLE $.g[*] AS g TAG $.b AS b TAG $.ns AS ns NUMERIC
+< +OK
+> JSON.SET d:1 $ "{\x22n\x22:1.50,\x22t\x22:\x22Hi There\x22,\x22g\x22:[\x22a\x22,\x22b\x22],\x22b\x22:true,\x22ns\x22:[3,4],\x22x\x22:{\x22y\x22:[1]}}"
+< +OK
+> FT.SEARCH i * RETURN 5 n t g b ns
+< *3 :1 $3 d:1 *10 $1 n $3 1.5 $1 t $8 Hi There $1 g $1 a $1 b $1 1 $2 ns $5 [3,4]
+> FT.SEARCH i * RETURN 5 n t g b ns DIALECT 3
+< *3 :1 $3 d:1 *10 $1 n $3 1.5 $1 t $8 Hi There $1 g $9 ["a","b"] $1 b $6 [true] $2 ns $7 [[3,4]]
+> FT.AGGREGATE i * LOAD 5 n t g b ns
+< *2 :1 *10 $1 n $3 1.5 $1 t $8 Hi There $1 g $1 a $1 b $1 1 $2 ns $5 [3,4]
+> FT.AGGREGATE i * LOAD 5 n t g b ns DIALECT 3
+< *2 :1 *10 $1 n $3 1.5 $1 t $8 Hi There $1 g $9 ["a","b"] $1 b $6 [true] $2 ns $7 [[3,4]]
+> FT.AGGREGATE i * LOAD 3 $.x AS x SORTBY 2 @n DESC
+< *2 :1 *4 $1 x $9 {"y":[1]} $1 n $3 1.5
+
+# A `:` between tokens is passed over.
+> FT.CREATE i ON HASH PREFIX 1 p: SCHEMA name TEXT price NUMERIC
+< +OK
+> HSET p:1 name laptop price 1299.5
+< :2
+> FT.AGGREGATE i * LOAD 2 @name @price FILTER "@price: > 3"
+< *2 :1 *4 $4 name $6 laptop $5 price $6 1299.5
+> FT.AGGREGATE i * LOAD 2 @name @price FILTER "!@price:"
+< *1 :0
+> FT.AGGREGATE i * LOAD 2 @name @price APPLY "@price: + 1" AS x APPLY "lower(@name:)" AS l
+< *2 :1 *8 $4 name $6 laptop $5 price $6 1299.5 $1 x $6 1300.5 $1 l $6 laptop
+
+> FT.CREATE i ON HASH PREFIX 1 p: SCHEMA name TEXT price NUMERIC v VECTOR FLAT 6 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2
+< +OK
+> HSET p:1 name laptop price 3 v \x00\x00\x80\x3f\x00\x00\x80\x3f
+< :3
+> HSET p:2 name desktop price 2 v \x00\x00\x00\x40\x00\x00\x80\x3f
+< :3
+> FT.HYBRID i SEARCH laptop VSIM @v $q KNN 2 K 10 YIELD_SCORE_AS s FILTER "@s:" LIMIT 0 10 PARAMS 2 q \x00\x00\x80\x3f\x00\x00\x80\x3f
+< *8 +total_results :2 +results *2 *6 $5 __key $3 p:1 $7 __score $15 0.0327868852459 $1 s $1 1 *6 $5 __key $3 p:2 $7 __score $15 0.0161290322581 $1 s $3 0.5 +warnings *0 +execution_time ? ?
+> FT.HYBRID i SEARCH laptop VSIM @v $q SORTBY 2 @price ASC PARAMS 2 q \x00\x00\x80\x3f\x00\x00\x80\x3f
+< *8 +total_results :2 +results *2 *6 $5 __key $3 p:2 $7 __score $15 0.0161290322581 $5 price $1 2 *6 $5 __key $3 p:1 $7 __score $15 0.0327868852459 $5 price $1 3 +warnings *0 +execution_time ? ?
+> FT.HYBRID i SEARCH laptop VSIM @v $q LOAD 2 @name @price SORTBY 2 @price ASC PARAMS 2 q \x00\x00\x80\x3f\x00\x00\x80\x3f
+< *8 +total_results :2 +results *2 *4 $4 name $7 desktop $5 price $1 2 *4 $4 name $6 laptop $5 price $1 3 +warnings *0 +execution_time ? ?

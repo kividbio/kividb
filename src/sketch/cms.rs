@@ -132,7 +132,8 @@ impl Counters {
         self.cell
     }
 
-    pub fn len(&self) -> usize {
+    /// How many there are.
+    pub fn count(&self) -> usize {
         self.bytes.len() / usize::from(self.cell)
     }
 
@@ -349,7 +350,7 @@ pub fn merged(sources: &[(&CountMin, i64)], cell: u8) -> Result<Option<(Counters
     if !(0..=i128::from(i64::MAX)).contains(&count) {
         return Ok(None);
     }
-    let n = sources.first().map_or(0, |(s, _)| s.counters.len());
+    let n = sources.first().map_or(0, |(s, _)| s.counters.count());
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(n * usize::from(cell))
         .map_err(|_| CmsError::NoMemory)?;
@@ -675,9 +676,9 @@ mod tests {
                     bad[at..at + 8].copy_from_slice(&rng(&mut seed).to_le_bytes());
                 }
             }
-            if let Ok(read) = read_kdb(&mut &bad[..]) {
-                assert!(fits(read.width, read.depth));
-                assert_eq!(read.counters.len() as u64, read.width * read.depth);
+            if let Ok(read) = read_kdb(&mut &bad[..], false) {
+                assert!(fits(read.width, read.depth, 4));
+                assert_eq!(read.counters.count() as u64, read.width * read.depth);
             }
         }
     }
