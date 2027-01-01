@@ -467,15 +467,16 @@ All of it counts against `maxmemory`; there is no separate metadata cap.
 - A delta whose save number does not match the snapshot is left out or refused ([PERSISTENCE.md, "How recovery works"](../PERSISTENCE.md#how-recovery-works)).
 - Cut-short temporary dumps are removed at startup.
 
-### 7.2 Captures mapped onto it (Proposed; the sequence is the engine's)
+### 7.2 Captures mapped onto it (as built; the sequence is the engine's)
 
 With the local snapshot as the recovery base:
 - **Before step 3's cut,** with `CHECKPOINT_LOCK` held, the engine calls `capture`, which waits for the previous capture's sweep and takes the turn. Whether steps 1 and 2 come before or after this is the engine's choice.
 - **At step 3,** under the cut, the engine freezes the dataset; keys on disk are frozen as their entries. No I/O.
 - **After the cut,** the engine calls `resolve` for each frozen id and writes each location to the spill file, then `resolved`, which runs the sweep and passes the turn on.
+- **Before step 5,** the engine marks the save in `dump.kdb.saving`, synced, if it has values on disk, and the module publishes the directory: files and directory synced, renamed into place, parent synced (design §10.4). The records it names are synced already. So the snapshot is there before anything names it.
 - **During step 5,** the snapshot's temporary file takes its locations from the spill file. Nothing is read for keys on disk.
-- **Before step 6,** the module publishes the directory: files and directory synced, renamed into place, parent synced (design §10.4). The records it names are synced already. That is, before `dump.kdb.gen` is written or anything naming the new snapshot is renamed.
-- **After step 6's final directory sync** returns without an error, the checkpoint is installed, and the engine calls `installed(snapshot)`, which removes the snapshot directories before it. Before that, the interrupted-checkpoint path can still choose an earlier snapshot. If any part of step 6 fails, the engine does not call it.
+- **Before step 6,** the mark is written again with the snapshot's number and the temporary file's name. That name is gone once the dump is in place, so a start knows from the mark whether the save got as far (engine design, "Persistence, restart, replication").
+- **After step 6's final directory sync** returns without an error, the checkpoint is installed, and the engine calls `installed(snapshot)`, which removes the snapshot directories before it; the mark goes first. Before that, the interrupted-checkpoint path can still choose an earlier snapshot. If any part of step 6 fails, the engine does not call it.
 - **AOF ordering is unchanged.** The AOF that goes with an earlier snapshot stays as long as a start might find that snapshot (Accepted).
 
 A full sync or backup takes the turn and the cut, without `CHECKPOINT_LOCK`, resolves and sweeps the same way, streams through its links, and removes its directory when it ends.
