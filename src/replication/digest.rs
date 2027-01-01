@@ -17,8 +17,16 @@
 // which keys are stored; members of hashes and sets, whose order also
 // differs from node to node, are summed the same way.
 
+//
+// The values on disk are read for it, from where they are (`promote::read_each`), if
+// that is soon done. Otherwise there is none, as when one cannot be read: the replica is
+// sent everything then, never taken for one that holds the same.
+
 use crate::cpus::ScopeExt as _;
 use crate::store::ValueRef;
+use crate::store::promote::{self, Captured};
+use std::io;
+use std::time::{Duration, Instant};
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 /// One field of a hash, with its deadline if it has one, to be summed with
@@ -139,7 +147,9 @@ fn stream_digest(h: &mut Xxh3, stream: &crate::types::StreamInner) {
     h.update(&producers.to_le_bytes());
 }
 
-fn value_digest(h: &mut Xxh3, value: crate::store::ValueRef<'_>) {
+/// An error for a value it does not have, one on disk: what was fed to `h` is then no
+/// digest of anything.
+fn value_digest(h: &mut Xxh3, value: crate::store::ValueRef<'_>) -> io::Result<()> {
     match value {
         ValueRef::String(bytes) => {
             h.update(b"s");
@@ -247,7 +257,7 @@ fn value_digest(h: &mut Xxh3, value: crate::store::ValueRef<'_>) {
             h.update(b"o");
             h.update(&0u32.to_le_bytes());
             h.update(&[crate::sketch::TAG_SKETCH]);
-            let _ = crate::sketch::write_kdb(&mut Feed(h), &copy);
+            crate::sketch::write_kdb(&mut Feed(h), &copy)?;
         }
         // The rest as they are laid out in a snapshot. Where that depends on
         // a node's own order, the fingerprints differ and the replica is
@@ -256,12 +266,12 @@ fn value_digest(h: &mut Xxh3, value: crate::store::ValueRef<'_>) {
         // that a value's digest is what it was, on nodes of either version.
         other => {
             let mut laid_out = 0u32.to_le_bytes().to_vec();
-            if crate::snapshot::write_kdb_value(&mut laid_out, other).is_ok() {
-                h.update(b"o");
-                h.update(&laid_out);
-            }
+            crate::snapshot::write_kdb_value(&mut laid_out, other)?;
+            h.update(b"o");
+            h.update(&laid_out);
         }
     }
+    Ok(())
 }
 
 /// `DEBUG DIGEST-VALUE`: a digest of one value, 40 hex digits as Redis's are
@@ -272,15 +282,87 @@ fn value_digest(h: &mut Xxh3, value: crate::store::ValueRef<'_>) {
 /// `redis-cli --cluster fix` compares a key's two copies with it when it
 /// finds the key on two nodes, and answered `OK` it failed an assertion and
 /// stopped half-way (#295).
-pub fn value_hex(value: ValueRef<'_>) -> String {
+///
+/// An error for a value on disk: it is read back first.
+pub fn value_hex(value: ValueRef<'_>) -> io::Result<String> {
     let mut h = Xxh3::new();
-    value_digest(&mut h, value);
-    format!("{:040x}", h.digest128())
+    value_digest(&mut h, value)?;
+    Ok(format!("{:040x}", h.digest128()))
+}
+
+/// The most that is read from disk for a fingerprint, each record counted as
+/// [`A_READ`] bytes besides its own: with more, it is not begun.
+const MOST_READ: u64 = 1 << 30;
+const A_READ: u64 = 4096;
+/// How long a start takes for a fingerprint with values on disk. No client is served
+/// meanwhile, and a start is to take a time that does not grow with what is there: a
+/// full sync reads it all too, but later.
+pub const AT_START: Duration = Duration::from_secs(2);
+/// How long a replica does, which is sent everything if it has none.
+pub const TO_COMPARE: Duration = Duration::from_secs(20);
+
+/// What a key adds to the fingerprint.
+fn key_digest(db: usize, key: &[u8], value: ValueRef<'_>, expires: Option<u64>) -> io::Result<u64> {
+    let mut h = Xxh3::new();
+    h.update(&(db as u64).to_le_bytes());
+    h.update(&(key.len() as u64).to_le_bytes());
+    h.update(key);
+    value_digest(&mut h, value)?;
+    let mut sum = h.digest();
+    // Its time to live, if it has one.
+    if let Some(ms) = expires {
+        let mut h = Xxh3::new();
+        h.update(b"ttl");
+        h.update(&(db as u64).to_le_bytes());
+        h.update(key);
+        h.update(&ms.to_le_bytes());
+        sum = sum.wrapping_add(h.digest());
+    }
+    Ok(sum)
+}
+
+/// What the keys of `shards`, of the database at `db`, add to it.
+fn shards_digest(db: usize, shards: &[&crate::store::Shard], until: Instant) -> io::Result<u64> {
+    let mut sum = 0u64;
+    let mut on_disk = Vec::new();
+    for shard in shards {
+        for entry in crate::read_lock!(shard).entries() {
+            match entry.value() {
+                ValueRef::OnDisk(_) => on_disk.push(Captured::new(&entry, db)),
+                value => {
+                    let one = key_digest(db, entry.key(), value, entry.expires())?;
+                    sum = sum.wrapping_add(one);
+                }
+            }
+        }
+        promote::read_each(&on_disk, Some(until), |one, value| {
+            let entry = one.entry();
+            let one = key_digest(db, entry.key(), value.view(), entry.expires())?;
+            sum = sum.wrapping_add(one);
+            Ok(())
+        })?;
+        on_disk.clear();
+    }
+    Ok(sum)
 }
 
 /// The fingerprint of the dataset. Call with nothing writing to it: at
 /// startup, or on a replica between syncs.
-pub fn dataset_digest(store: &crate::store::Store) -> u64 {
+///
+/// An error if there is none, which says why: a value on disk cannot be read, or to read
+/// them all takes more than `longest`.
+pub fn dataset_digest(store: &crate::store::Store, longest: Duration) -> io::Result<u64> {
+    let until = Instant::now() + longest;
+    if let Some(tier) = crate::tier::store() {
+        let there = crate::tier::SegmentStore::stats(tier);
+        let cost = there.live_bytes + there.records.saturating_mul(A_READ);
+        if cost > MOST_READ || crate::aof::injected("digest-too-many") {
+            return Err(io::Error::other(format!(
+                "{} values on disk ({} bytes) are too many to be read for it",
+                there.records, there.live_bytes
+            )));
+        }
+    }
     let threads = crate::cpus::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -289,44 +371,30 @@ pub fn dataset_digest(store: &crate::store::Store) -> u64 {
     for (db_index, db) in store.iter().enumerate() {
         let shards: Vec<_> = db.iter().collect();
         let per = shards.len().div_ceil(threads).max(1);
-        let keys_sum: u64 = std::thread::scope(|scope| {
+        let keys_sum: io::Result<u64> = std::thread::scope(|scope| {
             let handles: Vec<_> = shards
                 .chunks(per)
-                .map(|run| {
-                    scope.spawn_released(move || {
-                        let mut sum = 0u64;
-                        for shard in run {
-                            for entry in crate::read_lock!(shard).entries() {
-                                let key = entry.key();
-                                let mut h = Xxh3::new();
-                                h.update(&(db_index as u64).to_le_bytes());
-                                h.update(&(key.len() as u64).to_le_bytes());
-                                h.update(key);
-                                value_digest(&mut h, entry.value());
-                                sum = sum.wrapping_add(h.digest());
-                                // Its time to live, if it has one.
-                                if let Some(ms) = entry.expires() {
-                                    let mut h = Xxh3::new();
-                                    h.update(b"ttl");
-                                    h.update(&(db_index as u64).to_le_bytes());
-                                    h.update(key);
-                                    h.update(&ms.to_le_bytes());
-                                    sum = sum.wrapping_add(h.digest());
-                                }
-                            }
-                        }
-                        sum
-                    })
+                .map(|run| scope.spawn_released(move || shards_digest(db_index, run, until)))
+                .collect();
+            let sums: Vec<io::Result<u64>> = handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(io::Error::other("a fingerprint thread panicked")))
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or(0))
-                .fold(0u64, u64::wrapping_add)
+            sums.into_iter()
+                .try_fold(0u64, |sum, one| Ok(sum.wrapping_add(one?)))
         });
-        total = total.wrapping_add(keys_sum);
+        total = total.wrapping_add(keys_sum?);
     }
-    total
+    // What was in time on each thread need not be for all of it. One with every value in
+    // memory takes what it takes.
+    let some = crate::tier::store().map(crate::tier::SegmentStore::stats);
+    if some.is_some_and(|there| there.records > 0) && Instant::now() > until {
+        return Err(io::Error::other("the values on disk take too long to read"));
+    }
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -349,7 +417,7 @@ mod tests {
         let hex = |store: &crate::store::Store, k: &str| {
             let shard = crate::store::get_shard(&store[0], k);
             let map = crate::read_lock!(shard);
-            value_hex(map.get(k).unwrap())
+            value_hex(map.get(k).unwrap()).unwrap()
         };
         assert_eq!(hex(&a, "k"), hex(&b, "k"));
         assert_ne!(hex(&b, "k"), hex(&b, "other"));
@@ -370,16 +438,31 @@ mod tests {
         for i in (0..100).rev() {
             set(&b, &format!("k{i}"), "v");
         }
-        assert_eq!(dataset_digest(&a), dataset_digest(&b));
+        assert_eq!(
+            dataset_digest(&a, AT_START).unwrap(),
+            dataset_digest(&b, AT_START).unwrap()
+        );
         set(&b, "k7", "w");
-        assert_ne!(dataset_digest(&a), dataset_digest(&b));
+        assert_ne!(
+            dataset_digest(&a, AT_START).unwrap(),
+            dataset_digest(&b, AT_START).unwrap()
+        );
         // A time to live is part of it.
         crate::write_lock!(crate::store::get_shard(&a[0], "k7")).insert_str("k7", b"w");
-        assert_eq!(dataset_digest(&a), dataset_digest(&b));
+        assert_eq!(
+            dataset_digest(&a, AT_START).unwrap(),
+            dataset_digest(&b, AT_START).unwrap()
+        );
         crate::write_lock!(crate::store::get_shard(&a[0], "k7")).set_expires("k7", 99);
-        assert_ne!(dataset_digest(&a), dataset_digest(&b));
+        assert_ne!(
+            dataset_digest(&a, AT_START).unwrap(),
+            dataset_digest(&b, AT_START).unwrap()
+        );
         crate::write_lock!(crate::store::get_shard(&b[0], "k7")).set_expires("k7", 99);
-        assert_eq!(dataset_digest(&a), dataset_digest(&b));
+        assert_eq!(
+            dataset_digest(&a, AT_START).unwrap(),
+            dataset_digest(&b, AT_START).unwrap()
+        );
     }
 
     /// A hash with field TTLs has one digest whatever order its fields and
@@ -410,7 +493,7 @@ mod tests {
             let shard = crate::store::get_shard(&store[0], k);
             crate::write_lock!(shard).insert(k, v);
             let map = crate::read_lock!(shard);
-            value_hex(map.get(k).unwrap())
+            value_hex(map.get(k).unwrap()).unwrap()
         };
         let ttls: Vec<(usize, u64)> = (0..50)
             .step_by(3)
@@ -478,7 +561,7 @@ mod tests {
             let shard = crate::store::get_shard(&store[0], k);
             crate::write_lock!(shard).insert(k, v);
             let map = crate::read_lock!(shard);
-            value_hex(map.get(k).unwrap())
+            value_hex(map.get(k).unwrap()).unwrap()
         };
         let names: Vec<String> = (0..20).map(|i| format!("g{i}")).collect();
         let forward: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -527,7 +610,7 @@ mod tests {
             let shard = crate::store::get_shard(&store[0], k);
             crate::write_lock!(shard).insert(k, v);
             let map = crate::read_lock!(shard);
-            value_hex(map.get(k).unwrap())
+            value_hex(map.get(k).unwrap()).unwrap()
         };
         let released = |mark: u64| {
             move |g: &mut ConsumerGroup| {
@@ -582,9 +665,15 @@ mod tests {
         };
         put(&a, hll(0, 1));
         put(&b, hll(7, 1));
-        assert_eq!(dataset_digest(&a), dataset_digest(&b));
+        assert_eq!(
+            dataset_digest(&a, AT_START).unwrap(),
+            dataset_digest(&b, AT_START).unwrap()
+        );
         put(&b, hll(7, 2));
-        assert_ne!(dataset_digest(&a), dataset_digest(&b));
+        assert_ne!(
+            dataset_digest(&a, AT_START).unwrap(),
+            dataset_digest(&b, AT_START).unwrap()
+        );
 
         let sparse = |cache: u8, register: u8| {
             let mut blob = vec![0u8; 18];
@@ -598,8 +687,14 @@ mod tests {
         };
         put(&a, sparse(0, 0xff));
         put(&b, sparse(7, 0xff));
-        assert_eq!(dataset_digest(&a), dataset_digest(&b));
+        assert_eq!(
+            dataset_digest(&a, AT_START).unwrap(),
+            dataset_digest(&b, AT_START).unwrap()
+        );
         put(&b, sparse(7, 0xfe));
-        assert_ne!(dataset_digest(&a), dataset_digest(&b));
+        assert_ne!(
+            dataset_digest(&a, AT_START).unwrap(),
+            dataset_digest(&b, AT_START).unwrap()
+        );
     }
 }

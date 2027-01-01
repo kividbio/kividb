@@ -722,23 +722,37 @@ pub fn clear_ts_label_index(ts: &SharedTsIndex) {
 /// `TS.QUERYINDEX` — everything that selects series by label — matched nothing
 /// on a restarted server or a freshly synced replica, while the series
 /// themselves were all present.
-pub fn rebuild_ts_label_index(store: &Store, ts: &SharedTsIndex) {
+///
+/// An error if a series on disk could not be read: it would be found by none of its
+/// labels.
+pub fn rebuild_ts_label_index(store: &Store, ts: &SharedTsIndex) -> std::io::Result<()> {
+    *ts.write() = ts_labels(store)?;
+    Ok(())
+}
+
+/// The labels of the series in `store`. Those on disk are read for it: with no lock
+/// held, nor writes.
+pub fn ts_labels(store: &Store) -> std::io::Result<TsLabelIndex> {
     let mut index = TsLabelIndex::new();
+    let mut add = |key: &[u8], series: &crate::types::TsInner| {
+        for (label, label_value) in series.labels.iter() {
+            index
+                .entry(format!("{label}={label_value}"))
+                .or_default()
+                .insert(crate::key_bytes::text_of(key).into_owned());
+        }
+    };
     for db in store.iter() {
         for shard in db.iter() {
             for (key, value) in shard.read().iter() {
                 if let ValueRef::TimeSeries(series) = value {
-                    for (label, label_value) in series.read().labels.iter() {
-                        index
-                            .entry(format!("{label}={label_value}"))
-                            .or_default()
-                            .insert(crate::key_bytes::text_of(key).into_owned());
-                    }
+                    add(key, &series.read());
                 }
             }
         }
     }
-    *ts.write() = index;
+    crate::snapshot::on_disk::series_on_disk(store, add)?;
+    Ok(index)
 }
 
 /// Swap every shard HashMap between `live` and `staging`; layouts must match (same databases / shards).

@@ -1,15 +1,24 @@
 # Tiered storage: design
 
-Status: accepted for 1.4. Nothing here is implemented yet.
+Status: accepted for 1.4, and being built. There is no setting for it yet: a
+release build opens no tier, and a debug build opens one for the tests.
+
+| | In the tree | Not yet |
+|---|---|---|
+| Commands | every command on a value on disk, parked on both I/O models; transactions, scripts, blocking commands, a replica's stream and the log's replay | replies from the record of a string that stay on disk |
+| Demotion | by a thread of its own, every type but vector sets, time series linked to others and documents that an index covers; strings up to 32 MB, other values up to 8 MB | longer values; the settings |
+| Captures, saves and starts | checkpoints that name places, full syncs and backups that read the records, starts from the snapshot a dump names, on the real disk store | loading in bounded memory, a full sync streamed as it is laid out; the rounds of [Reclaiming at the bound](#reclaiming-at-the-bound) |
+| Disk module | segments, asynchronous reads, syncs in batches, the stop after a failed sync, captures, snapshots, recovery | segment compaction and the reserve; segments of one long record; direct I/O |
+| Around it | | configuration, `INFO`, metrics, user documentation, the measurements against the targets below |
 
 Tiered storage lets a dataset be larger than memory: values that are rarely
 used live on a local NVMe disk, and the keys, and the values in use, stay in
 memory. It is off unless configured. With it off, the server runs the code it
 runs today.
 
-This page fixes three things before any code: the targets, the engine side
-(how commands meet a value that is on disk), and the interface of the disk
-module, so that the two halves can be built side by side.
+This page fixes three things: the targets, the engine side (how commands
+meet a value that is on disk), and the interface of the disk module, so that
+the two halves can be built side by side.
 
 ## Targets
 
@@ -428,12 +437,67 @@ move is decided from Linux RSS measurements, not ahead of them.
   cannot take an id that is still to be bound. The locations are
   checksummed, each part with XXH3-64 as the parts of a spill file are
   today, and a mismatch stops the load.
+
+  Such a file starts with `KIVIDBT1`, then the keys on disk in parts of at
+  most 1 MiB, each with its length and the XXH3-64 of its bytes seeded with
+  its number, up to a part of no bytes. The first part begins with the
+  snapshot's id (the tier's and its number), then each database's identity
+  and how many of its keys follow. Databases that the server does not have,
+  but the one that saved the dump it started from had, are among them: an
+  identity stays taken. The image with the keys in memory comes
+  after that, as in a file without the tier, compressed or not. A release
+  before 1.4 refuses the file by its first bytes, and so does a server
+  without that tier, a `preload-file` and the tools that compress a
+  snapshot. With no value on disk, the file is the image alone, which any
+  release reads.
+
+  A start reads the time series on disk, for the labels they are found by;
+  they stay on disk. One that cannot be read, after a few times, fails the
+  start. A master also reads the values on disk for the fingerprint of its
+  dataset (`src/replication/digest.rs`), by which a replica that holds the
+  same is continued, if they are at most 1 GiB (4 KiB added for each) and
+  read within two seconds. Otherwise it has no fingerprint, and replicas
+  are sent the dataset.
+
+  A save that is installed removes the snapshots before it, so a start goes
+  ahead only if every snapshot with values in the tier is known for what it
+  is:
+
+  - the one the dump names, or an older one of that tier; or
+  - one of a save that did not end. Before a save publishes a snapshot with
+    values, it writes and syncs `dump.kdb.saving` in the data directory, with
+    the tier's id and the newest snapshot there is: later ones of that tier
+    are its own. A mark that is there stays, and explains those of the saves
+    after it too; it goes once a dump is installed and synced. Before a dump
+    takes its place, the mark is written again with the snapshot's number and
+    the dump's temporary name. That name is there until the dump has its
+    place, in one step, so the mark says for itself whether the save got as
+    far: if it did, neither that snapshot nor an earlier one is of a save
+    that did not end, also when the dump is gone by the next start and the
+    mark is still there. A start settles this before it removes temporary
+    files.
+
+  Any other belongs to a dump that is not here: there is none, as with a
+  volume that is not mounted, or it names no values, or those of another
+  tier or of an earlier save. The start is refused before anything is
+  removed or written, with an error that names what was found, the tier's
+  directory and the ways out. A file named by `preload-file` is refused
+  with any tier that holds values: it is to be given an empty one. A
+  snapshot that cannot be read counts as one with values.
+
+  While the tier has values of an earlier snapshot, a dump with every value
+  in it names its snapshot all the same, so that a start between its rename
+  and the removal of the earlier ones knows that they are older. The next
+  save without a value on disk writes the plain file again.
   `save`/`BGSAVE` to a single portable file (`dump.kdb` for another
   machine, a backup) writes the values out in full, streamed from the
   segments, in the existing format: such a file loads on a node with the
   tier off, memory permitting.
 - **AOF.** Commands are logged as today. The base of a rewrite is a
-  snapshot as above. Replay promotes what it must, in place.
+  snapshot as above. Replay promotes what it must, in place. It asks a busy
+  disk again for up to a minute; any other failed read stops the start, with
+  the dump and the logs as they were, since a write that is left out makes
+  another dataset.
 - **Loading with less memory than data.** Every loader (snapshot, AOF
   base, full sync, `RESTORE`, slot import) demotes as it goes once memory
   reaches the limit, so a dataset larger than memory loads in bounded
@@ -704,6 +768,13 @@ pub trait SegmentStore: Send + Sync {
     /// before it goes.
     fn installed(&self, snapshot: SnapshotId);
 
+    /// The tier's id, and the snapshots that are there, each with its number and
+    /// whether it holds records (one that is damaged counts as one that does).
+    /// One that is to go is listed until its files have gone. Asked at a start
+    /// before `bound()`, with nothing removed until then.
+    fn tier_id(&self) -> [u8; 16];
+    fn published(&self) -> Vec<Published>;
+
     /// Opens a directory after a restart, from the snapshot that the loaded
     /// dump names, by the manifest in that snapshot's directory. Every
     /// segment the manifest lists must be linked there, with the tier's id
@@ -897,9 +968,6 @@ Linux NVMe; the hot-path check runs on every one.
 
 ## Open points
 
-- Which types 1.4 demotes: strings first, with collections once their
-  write generation exists (see [Demotion and `maxmemory`](#demotion-and-maxmemory)),
-  or all of them in 1.4.
 - Whether a first read of a string on disk replies from the record by
   default, or promotes: decided by the skewed-read measurement in step 3.
 - Encryption of segments at rest: not in 1.4.

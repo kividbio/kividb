@@ -1,18 +1,22 @@
 //! A tier's directory: the lock that keeps other processes out, the identity
-//! file, and the numbers of its segments.
+//! file, the numbers of its segments and snapshots, and the directories of
+//! those.
 //!
-//! The rules are in `docs/design/tiered-storage-disk-architecture.md` (2 and
-//! 8.2). No crash brings a segment's number back, as long as the disk keeps
+//! The rules are in `docs/design/tiered-storage-disk-architecture.md` (2, 8.2
+//! and 10.4). No crash brings a segment's number back, as long as the disk keeps
 //! what it said it had synced. The identity file holds a limit, and a number
 //! is given out only while it is below one that is already durable. A start
 //! numbers from the limit it finds, so it passes over every number an earlier
 //! run may have used.
 
-use super::format::{SegmentHeader, field, invalid};
+use super::format::{Manifest, SEGMENT_HEADER_LEN, SegmentHeader, field, invalid};
 use super::sync::assert_unlocked;
 use parking_lot::Mutex;
 use rand::RngCore;
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, renameat, statat, unlinkat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, fstatvfs, linkat, mkdirat, openat, renameat, statat,
+    unlinkat,
+};
 use rustix::io::{Errno, retry_on_intr};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
@@ -22,6 +26,7 @@ use std::path::Path;
 
 const IDENTITY: &str = "identity";
 const IDENTITY_TEMP: &str = "identity.tmp";
+const MANIFEST: &str = "manifest";
 const IDENTITY_LEN: usize = 40;
 const IDENTITY_VERSION: u32 = 1;
 /// How far the limit is raised at a time. A restart skips at most as many.
@@ -56,7 +61,7 @@ impl TierDir {
                 "the directory holds a tier already",
             ));
         }
-        if found.last_segment.is_some() {
+        if found.last_number.is_some() {
             return Err(invalid(NO_IDENTITY));
         }
         let mut random = [0; 24];
@@ -75,33 +80,47 @@ impl TierDir {
         Ok(tier)
     }
 
-    /// Opens the tier in a directory, and changes nothing there. `NotFound`
-    /// when it holds none, `WouldBlock` while another has it open.
-    /// `Unsupported` when it holds segments: they need the recovery that
-    /// comes with snapshots.
+    /// Whether the directory has an identity file, damaged or not.
+    pub fn is_in(path: &Path) -> io::Result<bool> {
+        path.join(IDENTITY).try_exists()
+    }
+
+    /// Opens a tier that has held nothing yet, and changes nothing there.
+    /// `NotFound` when the directory holds none, `WouldBlock` while another has it
+    /// open. `Unsupported` when it holds more than its identity: that is for
+    /// [`TierDir::recover`].
     pub fn open(path: &Path) -> io::Result<Self> {
+        let (tier, found) = TierDir::recover(path)?;
+        if found.last_number.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the tier holds segments, and has to be recovered",
+            ));
+        }
+        Ok(tier)
+    }
+
+    /// Opens a tier with what it holds, and changes nothing there. `NotFound` and
+    /// `WouldBlock` as [`TierDir::open`]. `InvalidData` when there is a name that
+    /// is not the tier's, or a number that was never given out.
+    pub(super) fn recover(path: &Path) -> io::Result<(Self, Contents)> {
         let dir = Locked::new(path)?;
         let found = Contents::of(&dir)?;
         if !found.identity {
-            return Err(match found.last_segment {
+            return Err(match found.last_number {
                 Some(_) => invalid(NO_IDENTITY),
                 None => io::Error::new(io::ErrorKind::NotFound, "the directory holds no tier"),
             });
         }
         let identity = Identity::read(&dir)?;
-        if let Some(number) = found.last_segment {
-            if number >= identity.limit {
-                return Err(invalid(format!(
-                    "segment {number} is not below the identity file's limit of {}",
-                    identity.limit
-                )));
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the tier holds segments, and this version cannot recover them",
-            ));
+        if let Some(number) = found.last_number.filter(|&number| number >= identity.limit) {
+            return Err(invalid(format!(
+                "the number {number} of a file in the tier's directory is not below the \
+                 identity file's limit of {}",
+                identity.limit
+            )));
         }
-        Ok(TierDir::new(dir, &identity))
+        Ok((TierDir::new(dir, &identity), found))
     }
 
     /// Numbers from the limit: the ones below it may have been used.
@@ -194,10 +213,221 @@ impl TierDir {
 
     /// A name that is gone already is no error.
     fn unlink(&self, name: &str) -> io::Result<()> {
-        match unlinkat(&self.dir.0, name, AtFlags::empty()) {
-            Err(e) if e != Errno::NOENT => Err(e.into()),
-            _ => Ok(()),
+        gone(unlinkat(&self.dir.0, name, AtFlags::empty()))
+    }
+
+    /// Makes the directory of a capture, under a name that a start removes.
+    pub fn create_capture(&self) -> io::Result<CaptureDir> {
+        assert_unlocked();
+        let number = self.next_number(&mut self.numbers.lock())?;
+        let (_, temp) = snapshot_names(number);
+        step("capture create", || {
+            Ok(mkdirat(&self.dir.0, &temp, Mode::from_raw_mode(0o700))?)
+        })?;
+        match step("capture open", || self.dir.open(&temp, DIRECTORY)) {
+            Ok(dir) => Ok(CaptureDir { number, dir }),
+            Err(e) => {
+                let _ = unlinkat(&self.dir.0, &temp, AtFlags::REMOVEDIR);
+                Err(e)
+            }
         }
+    }
+
+    /// Links a segment's file into a capture's directory. The segment has its
+    /// name here for as long as this takes.
+    pub fn link_segment(&self, capture: &CaptureDir, number: u64) -> io::Result<()> {
+        assert_unlocked();
+        let (name, _) = segment_names(number);
+        step("capture link", || {
+            Ok(linkat(
+                &self.dir.0,
+                &name,
+                &capture.dir,
+                &name,
+                AtFlags::empty(),
+            )?)
+        })
+    }
+
+    /// Makes a capture's directory a snapshot's, durably: its manifest, with the
+    /// segments it links and their ends, the sync of its links, its name, and the
+    /// sync of that. Gives the snapshot's number, which is higher than that of any
+    /// published before: one is published at a time.
+    ///
+    /// `named` is called with the number once the directory has its name, or may
+    /// have it. An error after that leaves it to the disk which name a start finds.
+    pub fn publish_capture(
+        &self,
+        capture: &CaptureDir,
+        last_id: u32,
+        segments: Vec<(u64, u32)>,
+        named: impl FnOnce(u64),
+    ) -> io::Result<u64> {
+        assert_unlocked();
+        let number = self.next_number(&mut self.numbers.lock())?;
+        let manifest = Manifest {
+            tier_id: self.tier_id,
+            seed: self.seed,
+            number,
+            last_id,
+            segments,
+        }
+        .encode()?;
+        let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+        let mut file = step("manifest create", || open_at(&capture.dir, MANIFEST, new))?;
+        step("manifest write", || file.write_all(&manifest))?;
+        step("manifest sync", || file.sync_all())?;
+        step("capture sync dir", || capture.dir.sync_all())?;
+        let ((_, temp), (name, _)) = (snapshot_names(capture.number), snapshot_names(number));
+        // As for a segment's name: who changes the directory has the error of
+        // its sync.
+        let _numbers = self.numbers.lock();
+        let dir = &self.dir.0;
+        let renamed = step("snapshot rename", || Ok(renameat(dir, &temp, dir, &name)?));
+        if let Err(e) = renamed {
+            // It can have been done all the same, as a server of files may answer.
+            let found = step("snapshot look", || {
+                match statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(Errno::NOENT) => Ok(false),
+                    found => Ok(found.map(|_| true)?),
+                }
+            });
+            if found.unwrap_or(true) {
+                named(number);
+            }
+            return Err(e);
+        }
+        named(number);
+        step("snapshot sync dir", || dir.sync_all())?;
+        Ok(number)
+    }
+
+    /// Removes the directory of a capture or of a snapshot, by its number, with
+    /// its links. One that is gone already is no error. A snapshot loses its name
+    /// first: a start never finds one with a part of its links.
+    ///
+    /// A panic is an error too, as in [`TierDir::unlink_segment`].
+    pub fn remove_capture(&self, number: u64) -> io::Result<()> {
+        assert_unlocked();
+        let (name, temp) = snapshot_names(number);
+        let dir = &self.dir.0;
+        catch_unwind(AssertUnwindSafe(|| {
+            step("snapshot retire", || gone(renameat(dir, &name, dir, &temp)))?;
+            let capture = match self.dir.open(&temp, DIRECTORY) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                opened => opened?,
+            };
+            for file in SnapshotFile::all(&capture)? {
+                step("capture unlink", || {
+                    gone(unlinkat(&capture, file.name(), AtFlags::empty()))
+                })?;
+            }
+            step("capture remove", || {
+                gone(unlinkat(dir, &temp, AtFlags::REMOVEDIR))
+            })
+        }))
+        .unwrap_or_else(|_| Err(io::Error::other("a panic while a capture was removed")))
+    }
+
+    /// The files in the directory of a snapshot, or of a capture that a start
+    /// finds.
+    pub(super) fn files_of(&self, number: u64, published: bool) -> io::Result<Vec<SnapshotFile>> {
+        let (name, temp) = snapshot_names(number);
+        let name = if published { name } else { temp };
+        let files = self.dir.open(&name, DIRECTORY);
+        files
+            .and_then(|dir| SnapshotFile::all(&dir))
+            .map_err(|e| of(&name, e))
+    }
+
+    /// The segments of a snapshot, open, each with the end of its records. They
+    /// are the files in its own directory: one of the same name here that is
+    /// another file, or that is gone, is linked anew. And the highest id it names.
+    ///
+    /// `NotFound` when there is no such snapshot, `InvalidData` when a file that
+    /// it needs is not there or not the one it was.
+    pub(super) fn open_snapshot(&self, number: u64) -> io::Result<(Vec<SnapshotSegment>, u32)> {
+        let (snapshot, _) = snapshot_names(number);
+        let dir = self.dir.open(&snapshot, DIRECTORY)?;
+        let named = |name: &str, e| of(&format!("{snapshot}/{name}"), e);
+        let manifest = self.read_manifest(&dir, number);
+        let manifest = manifest.map_err(|e| named(MANIFEST, e))?;
+        let mut segments = Vec::new();
+        for (segment, end) in manifest.segments {
+            let (name, _) = segment_names(segment);
+            let opened = self.open_segment(&dir, segment, end);
+            let opened = opened.map_err(|e| named(&name, e))?;
+            self.link_again(&dir, &name, opened.inode)
+                .map_err(|e| named(&name, e))?;
+            segments.push(opened);
+        }
+        Ok((segments, manifest.last_id))
+    }
+
+    fn read_manifest(&self, dir: &File, number: u64) -> io::Result<Manifest> {
+        let mut file = open_at(dir, MANIFEST, EXISTING).map_err(missing)?;
+        let len = file.metadata()?.len();
+        // A tier has no more segments than it gave out numbers.
+        if len > Manifest::longest(self.numbers.lock().limit) {
+            return Err(invalid("it is longer than one of this tier can be"));
+        }
+        let len = usize::try_from(len).map_err(io::Error::other)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len)?;
+        Read::by_ref(&mut file)
+            .take(len as u64)
+            .read_to_end(&mut bytes)?;
+        let manifest = Manifest::decode(&bytes)?;
+        if (manifest.tier_id, manifest.seed, manifest.number) != (self.tier_id, self.seed, number) {
+            return Err(invalid("it is another snapshot's"));
+        }
+        Ok(manifest)
+    }
+
+    fn open_segment(&self, dir: &File, number: u64, end: u32) -> io::Result<SnapshotSegment> {
+        let (name, _) = segment_names(number);
+        let mut file = open_at(dir, &name, EXISTING).map_err(missing)?;
+        let stat = statat(dir, &*name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let len = u32::try_from(stat.st_size).map_err(io::Error::other)?;
+        let mut header = [0; SEGMENT_HEADER_LEN];
+        file.read_exact(&mut header).map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => invalid("its header is cut short"),
+            _ => e,
+        })?;
+        let header = SegmentHeader::decode(&header)?;
+        if (header.tier_id, header.number) != (self.tier_id, number) {
+            return Err(invalid("it is another segment's"));
+        }
+        if number >= self.numbers.lock().limit {
+            return Err(invalid("its number is not below the identity file's limit"));
+        }
+        if end < header.region || end > len {
+            return Err(invalid("it is shorter than its records"));
+        }
+        Ok(SnapshotSegment {
+            header,
+            file,
+            end,
+            len,
+            inode: stat.st_ino,
+        })
+    }
+
+    /// Has a segment's name here be the file with this inode in `from`.
+    fn link_again(&self, from: &File, name: &str, inode: u64) -> io::Result<()> {
+        match statat(&self.dir.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if stat.st_ino == inode => return Ok(()),
+            Ok(_) => self.unlink(name)?,
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(linkat(from, name, &self.dir.0, name, AtFlags::empty())?)
+    }
+
+    /// The bytes free in the tier's filesystem, for a process without privileges.
+    pub fn free_bytes(&self) -> io::Result<u64> {
+        let stat = fstatvfs(&self.dir.0)?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
     }
 
     /// A number that no segment of this tier has had. After an error none was
@@ -244,6 +474,91 @@ impl TierDir {
     }
 }
 
+/// A capture's own directory. Its name is temporary.
+pub struct CaptureDir {
+    number: u64,
+    dir: File,
+}
+
+impl CaptureDir {
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+}
+
+/// A segment that a snapshot names.
+pub(super) struct SnapshotSegment {
+    pub header: SegmentHeader,
+    pub file: File,
+    /// Of its records.
+    pub end: u32,
+    /// Of the file.
+    pub len: u32,
+    pub inode: u64,
+}
+
+/// A file in the directory of a capture or a snapshot.
+pub(super) struct SnapshotFile {
+    /// `None` for the manifest.
+    pub segment: Option<u64>,
+    pub inode: u64,
+    pub len: u64,
+}
+
+impl SnapshotFile {
+    /// `InvalidData` when there is one that is not a snapshot's.
+    fn all(dir: &File) -> io::Result<Vec<Self>> {
+        let mut files = Vec::new();
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let text = name.to_str().unwrap_or_default();
+            if matches!(text, "." | "..") {
+                continue;
+            }
+            let segment = segment_number(text).filter(|_| !text.ends_with(".tmp"));
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let known = segment.is_some() || text == MANIFEST;
+            if !known || !FileType::from_raw_mode(stat.st_mode).is_file() {
+                return Err(invalid(format!("it holds {name:?}, which is not its own")));
+            }
+            files.push(SnapshotFile {
+                segment,
+                inode: stat.st_ino,
+                len: stat.st_size as u64,
+            });
+        }
+        Ok(files)
+    }
+
+    fn name(&self) -> String {
+        self.segment
+            .map_or_else(|| MANIFEST.into(), |number| segment_names(number).0)
+    }
+}
+
+/// A snapshot without a file that it needs is damaged, not absent. So is one with
+/// a symbolic link there.
+fn missing(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::NotFound => invalid("it is not there"),
+        _ if e.raw_os_error() == Some(libc::ELOOP) => invalid("it is a symbolic link"),
+        _ => e,
+    }
+}
+
+/// The error, with the name of what it is about.
+fn of(name: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{name} in the tier's directory: {e}"))
+}
+
+fn gone(done: rustix::io::Result<()>) -> io::Result<()> {
+    match done {
+        Err(e) if e != Errno::NOENT => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Why there is no new segment.
 #[derive(Debug)]
 pub struct NotMade {
@@ -274,7 +589,10 @@ const NO_IDENTITY: &str = "the directory holds segments but no identity file";
 pub(super) fn step<T>(_name: &'static str, run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     #[cfg(test)]
     tests::fail_at(_name)?;
-    run()
+    let done = run();
+    #[cfg(test)]
+    tests::fail_after(_name)?;
+    done
 }
 
 /// The directory, with an exclusive lock on it. The system lets go of the
@@ -303,11 +621,22 @@ impl Locked {
     }
 
     fn open(&self, name: &str, flags: OFlags) -> io::Result<File> {
-        // Segments hold values, which are for no other user.
-        let mode = Mode::from_raw_mode(0o600);
-        let flags = flags | OFlags::CLOEXEC;
-        Ok(retry_on_intr(|| openat(&self.0, name, flags, mode))?.into())
+        open_at(&self.0, name, flags)
     }
+}
+
+/// For a file that is there: never another's through a link, nor a wait on a
+/// FIFO.
+const EXISTING: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
+const DIRECTORY: OFlags = EXISTING.union(OFlags::DIRECTORY);
+
+fn open_at(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {
+    // Segments hold values, which are for no other user.
+    let mode = Mode::from_raw_mode(0o600);
+    let flags = flags | OFlags::CLOEXEC;
+    Ok(retry_on_intr(|| openat(dir, name, flags, mode))?.into())
 }
 
 impl Drop for Locked {
@@ -359,10 +688,8 @@ impl Identity {
     }
 
     fn read(dir: &Locked) -> io::Result<Self> {
-        // Never another tier's file through a link, nor a wait on a FIFO.
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         let mut bytes = Vec::with_capacity(IDENTITY_LEN + 1);
-        dir.open(IDENTITY, flags)?
+        dir.open(IDENTITY, EXISTING)?
             .take(IDENTITY_LEN as u64 + 1)
             .read_to_end(&mut bytes)?;
         Self::decode(&bytes)
@@ -371,16 +698,23 @@ impl Identity {
 
 /// What a tier's directory holds, by the names in it.
 #[derive(Default)]
-struct Contents {
+pub(super) struct Contents {
     identity: bool,
-    /// The highest number of a segment, one that was still being made
-    /// included.
-    last_segment: Option<u64>,
+    /// The files of segments, those that were still being made included.
+    pub segments: Vec<SnapshotFile>,
+    /// The numbers of snapshots.
+    pub snapshots: Vec<u64>,
+    /// Of captures that were not published, or of snapshots that were being
+    /// removed: no start needs them.
+    pub captures: Vec<u64>,
+    /// The highest number of any of them.
+    last_number: Option<u64>,
 }
 
 impl Contents {
     /// `InvalidData` when there is a name that is not a tier's, or one of a
-    /// tier's that is no regular file. Either is left alone.
+    /// tier's that is no regular file, or no directory where it has to be one.
+    /// Either is left alone.
     fn of(dir: &Locked) -> io::Result<Self> {
         let mut found = Contents::default();
         for entry in Dir::read_from(&dir.0)? {
@@ -391,20 +725,36 @@ impl Contents {
             if matches!(text, "." | ".." | "lost+found") {
                 continue;
             }
-            let number = segment_number(text);
+            let segment = segment_number(text);
+            let snapshot = snapshot_number(text);
+            let number = segment.or(snapshot.map(|(number, _)| number));
             if number.is_none() && text != IDENTITY && text != IDENTITY_TEMP {
                 return Err(invalid(format!(
                     "the tier's directory holds a file that is not its own: {name:?}"
                 )));
             }
             let stat = statat(&dir.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            if !FileType::from_raw_mode(stat.st_mode).is_file() {
+            let (wanted, what) = match snapshot {
+                Some(_) => (FileType::Directory, "directory"),
+                None => (FileType::RegularFile, "regular file"),
+            };
+            if FileType::from_raw_mode(stat.st_mode) != wanted {
                 return Err(invalid(format!(
-                    "{name:?} in the tier's directory is not a regular file"
+                    "{name:?} in the tier's directory is not a {what}"
                 )));
             }
             found.identity |= text == IDENTITY;
-            found.last_segment = found.last_segment.max(number);
+            found.last_number = found.last_number.max(number);
+            match snapshot {
+                Some((number, true)) => found.snapshots.push(number),
+                Some((number, false)) => found.captures.push(number),
+                None if segment.is_some() => found.segments.push(SnapshotFile {
+                    segment,
+                    inode: stat.st_ino,
+                    len: stat.st_size as u64,
+                }),
+                None => {}
+            }
         }
         Ok(found)
     }
@@ -424,17 +774,36 @@ fn segment_number(name: &str) -> Option<u64> {
         .unwrap_or(name)
         .strip_prefix("seg-")?
         .strip_suffix(".dat")?;
-    // One name for each number: not `007` or `+7`.
+    number(digits)
+}
+
+/// One name for each number: not `007` or `+7`.
+fn number(digits: &str) -> Option<u64> {
     digits
         .parse()
         .ok()
         .filter(|n: &u64| n.to_string() == digits)
 }
 
+/// The name of a snapshot's directory, and the one that it has before it is
+/// published and while it is removed.
+fn snapshot_names(number: u64) -> (String, String) {
+    (format!("snap-{number}"), format!("capture-{number}.tmp"))
+}
+
+/// The number in one of [`snapshot_names`], and whether it is a snapshot's.
+fn snapshot_number(name: &str) -> Option<(u64, bool)> {
+    if let Some(digits) = name.strip_prefix("snap-") {
+        return Some((number(digits)?, true));
+    }
+    let digits = name.strip_prefix("capture-")?.strip_suffix(".tmp")?;
+    Some((number(digits)?, false))
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::fs;
     use std::io::ErrorKind::{
         AlreadyExists, InvalidData, InvalidInput, NotADirectory, NotFound, Other, Unsupported,
@@ -457,9 +826,13 @@ pub(super) mod tests {
         "segment sync dir",
     ];
 
+    /// Called with each step before it.
+    type Hook = Box<dyn FnMut(&'static str)>;
+
     thread_local! {
         static FAILING: Cell<[&'static str; 2]> = const { Cell::new([""; 2]) };
         static PANICS: Cell<bool> = const { Cell::new(false) };
+        static AT_STEP: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
     /// The steps of all threads, in order, while a test wants them.
@@ -467,11 +840,36 @@ pub(super) mod tests {
 
     pub(super) fn fail_at(step: &'static str) -> io::Result<()> {
         STEPS_TAKEN.lock().push((std::thread::current().id(), step));
+        AT_STEP.with_borrow_mut(|hook| hook.iter_mut().for_each(|hook| hook(step)));
         if FAILING.get().contains(&step) {
             assert!(!PANICS.take(), "{step}, for the test");
             return Err(io::Error::other(step));
         }
         Ok(())
+    }
+
+    /// For a step that is done and gives an error: its name after `after `.
+    pub(super) fn fail_after(step: &'static str) -> io::Result<()> {
+        let failing = FAILING.get();
+        let mut after = failing
+            .iter()
+            .filter_map(|name| name.strip_prefix("after "));
+        match after.any(|name| name == step) {
+            true => Err(io::Error::other(step)),
+            false => Ok(()),
+        }
+    }
+
+    /// Has `hook` called before each step of `run` on this thread.
+    #[cfg(not(kividb_loom))]
+    pub(in crate::tier) fn at_each_step<T>(
+        hook: impl FnMut(&'static str) + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        AT_STEP.set(Some(Box::new(hook)));
+        let result = run();
+        AT_STEP.set(None);
+        result
     }
 
     /// Runs `run` with this step failing on this thread.
@@ -805,6 +1203,14 @@ pub(super) mod tests {
             "seg-18446744073709551616.dat",
             "identity.tmp.tmp",
             "lost+found.tmp",
+            "snap-",
+            "snap-01",
+            "snap-1.tmp",
+            "capture-1",
+            "capture-01.tmp",
+            // Directories, were they a snapshot's or a capture's.
+            "snap-1",
+            "capture-1.tmp",
         ] {
             let (dir, tier) = tier();
             drop(tier);

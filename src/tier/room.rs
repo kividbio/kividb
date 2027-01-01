@@ -3,12 +3,20 @@
 //! The rules are in `docs/design/tiered-storage-disk-specification.md` (8.3).
 
 use super::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// What the files may take together.
 pub struct Room {
     most: u64,
-    /// The sum of the [`Charge`]s there are, `most` or less.
+    /// The sum of the [`Charge`]s there are. More than `most` only by those of
+    /// [`Charge::always`].
     taken: Mutex<u64>,
+    /// How long those files are now.
+    lengths: AtomicU64,
+    /// How many there are: each has one [`Charge`].
+    files: AtomicU64,
+    /// A start, or the load of a full sync: `most` is no bound.
+    loading: AtomicBool,
 }
 
 impl Room {
@@ -16,12 +24,39 @@ impl Room {
         Room {
             most,
             taken: Mutex::new(0),
+            lengths: AtomicU64::new(0),
+            files: AtomicU64::new(0),
+            loading: AtomicBool::new(false),
         }
+    }
+
+    /// The bytes of the files there are, each once.
+    pub fn lengths(&self) -> u64 {
+        self.lengths.load(Relaxed)
+    }
+
+    /// What the files may still grow by.
+    pub fn to_grow(&self) -> u64 {
+        self.taken.lock().saturating_sub(self.lengths())
+    }
+
+    pub fn set_loading(&self, loading: bool) {
+        self.loading.store(loading, Relaxed);
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading.load(Relaxed)
     }
 
     #[cfg(test)]
     pub fn most(&self) -> u64 {
         self.most
+    }
+
+    /// How many files have room: the segments, whatever their lengths, and the
+    /// manifests.
+    pub fn files(&self) -> u64 {
+        self.files.load(Relaxed)
     }
 
     #[cfg(test)]
@@ -31,12 +66,15 @@ impl Room {
 }
 
 /// The room of one file, at the most it may grow to. It is taken before the
-/// file is made, and goes with it from owner to owner. Dropping it gives the
-/// room back, so whoever has it keeps it for as long as the file is there.
+/// file is made, and goes with it from owner to owner: a file linked in several
+/// directories has several, who share it. Dropping it gives the room back, so
+/// whoever has it keeps it for as long as the file is there.
 #[must_use]
 pub struct Charge {
     room: Arc<Room>,
     bytes: u32,
+    /// How long the file is now.
+    len: AtomicU32,
 }
 
 impl Charge {
@@ -45,19 +83,56 @@ impl Charge {
         let mut taken = room.taken.lock();
         let sum = taken.checked_add(bytes.into());
         *taken = sum.filter(|&sum| sum <= room.most)?;
-        Some(Charge {
+        drop(taken);
+        Some(Self::of(room, bytes))
+    }
+
+    fn of(room: &Arc<Room>, bytes: u32) -> Self {
+        room.files.fetch_add(1, Relaxed);
+        Charge {
             room: room.clone(),
             bytes,
-        })
+            len: AtomicU32::new(0),
+        }
+    }
+
+    /// Takes as many as a file has that is there, or has to be: what a start
+    /// finds, and the manifest of a checkpoint, whose snapshot is what lets go of
+    /// others.
+    pub fn always(room: &Arc<Room>, bytes: u32) -> Self {
+        *room.taken.lock() += u64::from(bytes);
+        Self::of(room, bytes)
     }
 
     pub fn bytes(&self) -> u32 {
         self.bytes
     }
+
+    #[cfg(all(test, kividb_loom))]
+    pub fn room(&self) -> &Room {
+        &self.room
+    }
+
+    /// How long the file is now.
+    pub fn length(&self) -> u32 {
+        self.len.load(Relaxed)
+    }
+
+    /// The file is this long now. One caller at a time.
+    pub fn set_len(&self, len: u32) {
+        let before = self.len.swap(len, Relaxed);
+        if len >= before {
+            self.room.lengths.fetch_add((len - before).into(), Relaxed);
+        } else {
+            self.room.lengths.fetch_sub((before - len).into(), Relaxed);
+        }
+    }
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
+        self.set_len(0);
+        self.room.files.fetch_sub(1, Relaxed);
         *self.room.taken.lock() -= u64::from(self.bytes);
     }
 }
@@ -84,8 +159,11 @@ mod tests {
         assert!(take(61).is_none());
         let third = take(60).unwrap();
         assert_eq!((second.bytes(), third.bytes(), room.taken()), (40, 60, 100));
-        drop((second, third));
-        assert_eq!(room.taken(), 0);
+        assert_eq!(room.files(), 2);
+        let found = Charge::always(&room, 7);
+        assert_eq!((room.taken(), room.files()), (107, 3));
+        drop((second, third, found));
+        assert_eq!((room.taken(), room.files()), (0, 0));
         assert!(Charge::take(&Arc::new(Room::new(0)), 1).is_none());
     }
 

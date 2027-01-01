@@ -2,11 +2,15 @@
 //! their ids and reads them back.
 //!
 //! The rules are in `docs/design/tiered-storage-disk-architecture.md` (2, 3,
-//! 5 and 7).
+//! 5 and 7). Captures, and a start from a snapshot, are in [`snapshots`].
 
-use super::extent::{ExtentTable, Place};
+mod snapshots;
+
+pub use snapshots::{DiskPlace, Resolved, Resolving};
+
+use super::extent::{ExtentTable, Place, Released};
 use super::format::{
-    SEGMENT_HEADER_LEN, SegmentHeader, decode_record, invalid, payload_range, record_len,
+    Manifest, SEGMENT_HEADER_LEN, SegmentHeader, decode_record, invalid, payload_range, record_len,
 };
 use super::identity::{NotMade, TierDir};
 use super::reads::{ReadLimits, Reads};
@@ -15,13 +19,14 @@ use super::segment::{Batch, Segment, Segments, Synced};
 use super::stop::{Retry, SyncStop};
 use super::sync::mpsc::{Receiver, Sender, channel};
 use super::sync::{
-    Arc, AtomicBool, Condvar, Level, Mutex, Order, Thread, park, park_timeout, wait_until,
+    Arc, AtomicBool, Condvar, Level, Mutex, Order, RwLock, Thread, park, park_timeout, wait_until,
 };
 use super::{
     Buf, Completer, Completion, Expect, ExtentId, Record, SegmentStore, TierStats, completion,
 };
 use crate::cpus::BuilderExt;
 use crate::loglevel::WARN;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::sync::OnceLock;
@@ -48,6 +53,35 @@ pub struct Options {
 const MOST_WAITING: usize = 16 << 10;
 
 impl Options {
+    /// Every segment in use has its file open, so that no read waits for one to be
+    /// opened. An error when the system does not let the process have as many.
+    fn reserve_files(&self, found: &[u64]) -> io::Result<()> {
+        let files = self.open_files(found);
+        crate::client_registry::reserve_tier_files(files).map_err(|e| {
+            io::Error::other(format!(
+                "the storage tier can have {files} files open, by its bound on disk: {e}"
+            ))
+        })
+    }
+
+    /// The files a tier of this size has open at the most: one for each segment, and
+    /// some for its directory, the captures' and a segment being made. Those of a
+    /// load that goes past the bound are not among them.
+    ///
+    /// `found` has the lengths of the segments that a start opens. They count on
+    /// disk at those, so that new ones fit beside the short ones. One that is as long
+    /// as a new one or longer has the room of one at least, and counts as such.
+    fn open_files(&self, found: &[u64]) -> usize {
+        const OTHERS: usize = 32;
+        let segment = u64::from(self.segment_len.max(1));
+        let short = found.iter().filter(|&&len| len < segment);
+        let (files, bytes) = short.fold((0, 0), |(files, bytes), len| (files + 1, bytes + len));
+        let new = self.most_disk_bytes.saturating_sub(bytes) / segment;
+        let new = usize::try_from(new).unwrap_or(usize::MAX);
+        let most = new.saturating_add(files).max(found.len());
+        most.saturating_add(OTHERS)
+    }
+
     /// The sizes are provisional.
     pub fn new(most_disk_bytes: u64) -> Self {
         Options {
@@ -67,7 +101,10 @@ impl Options {
 
 pub struct DiskStore {
     records: Arc<Records>,
-    seed: u64,
+    dir: std::sync::Arc<TierDir>,
+    /// The longest payload there is, or may be: a segment from before the start
+    /// can be longer than those that are made now.
+    longest_payload: u32,
     reads: Arc<Reads<Pinned>>,
     /// Those that read, and the one that fails reads at their deadlines.
     readers: Vec<JoinHandle<()>>,
@@ -102,20 +139,47 @@ impl DiskStore {
         may_grow: impl Fn(usize) -> bool + Send + Sync + 'static,
         spawn: impl Fn(&str, Run) -> io::Result<JoinHandle<()>>,
     ) -> io::Result<Self> {
-        let seed = dir.seed();
         let dir = std::sync::Arc::new(dir);
-        let unlink = {
-            let dir = dir.clone();
-            Box::new(move |number| dir.unlink_segment(number))
-        };
+        options.reserve_files(&[])?;
+        let (records, events) = Self::records(&dir, options, Box::new(may_grow))?;
+        Self::run(dir, records, events, options.reads, 0, spawn)
+    }
+
+    fn records(
+        dir: &std::sync::Arc<TierDir>,
+        options: Options,
+        may_grow: MayGrow,
+    ) -> io::Result<(Records, Receiver<Event>)> {
         let region = options.align.max(SEGMENT_HEADER_LEN as u32);
-        let make = Box::new(move || dir.create_segment(region, options.align));
-        let (records, events) = Records::new(options, Box::new(may_grow), make, unlink)?;
-        let longest = record_len(records.max_payload).ok_or(io::ErrorKind::InvalidInput)?;
-        let reads = Reads::new(options.reads, longest)?;
+        let make = dir.clone();
+        let make = Box::new(move || make.create_segment(region, options.align));
+        let unlink = dir.clone();
+        let unlink = Box::new(move |number| unlink.unlink_segment(number));
+        let (mut records, events) = Records::new(options, may_grow, make, unlink)?;
+        let remove = dir.clone();
+        records.remove_dir = Box::new(move |number| remove.remove_capture(number));
+        let free = dir.clone();
+        records.free_bytes = Box::new(move || free.free_bytes());
+        Ok((records, events))
+    }
+
+    /// Starts the threads. `longest_found` is the longest payload there can be in
+    /// what a start found.
+    fn run(
+        dir: std::sync::Arc<TierDir>,
+        records: Records,
+        events: Receiver<Event>,
+        limits: ReadLimits,
+        longest_found: u32,
+        spawn: impl Fn(&str, Run) -> io::Result<JoinHandle<()>>,
+    ) -> io::Result<Self> {
+        let longest_payload = records.max_payload.max(longest_found);
+        let longest = record_len(longest_payload).ok_or(io::ErrorKind::InvalidInput)?;
+        let reads = Reads::new(limits, longest)?;
         let mut store = DiskStore {
             records: Arc::new(records),
-            seed,
+            dir,
+            longest_payload,
             reads: Arc::new(reads),
             readers: Vec::new(),
             syncer: None,
@@ -131,7 +195,7 @@ impl DiskStore {
         #[cfg(not(all(test, kividb_loom)))]
         let _ = store.records.remover.set(remover.thread().clone());
         store.remover = Some(remover);
-        for _ in 0..options.reads.threads {
+        for _ in 0..limits.threads {
             let reads = store.reads.clone();
             let run = move || reads.read_until_stopped(read);
             store
@@ -173,7 +237,7 @@ impl SegmentStore for DiskStore {
     }
 
     fn record_hash(&self, key: &[u8]) -> u64 {
-        xxhash_rust::xxh3::xxh3_64_with_seed(key, self.seed)
+        xxhash_rust::xxh3::xxh3_64_with_seed(key, self.dir.seed())
     }
 
     fn pin(&self, extent: ExtentId, expect: Expect) -> Pinned {
@@ -182,7 +246,7 @@ impl SegmentStore for DiskStore {
 
     fn read(&self, pinned: Pinned, deadline: Instant) -> Completion<Buf> {
         match pinned.record_len() {
-            Some(bytes) if pinned.expect.len <= self.records.max_payload => {
+            Some(bytes) if pinned.expect.len <= self.longest_payload => {
                 self.reads.read(pinned, bytes, deadline)
             }
             _ => Completion::ready(Err(invalid("no record is as long as that"))),
@@ -307,6 +371,32 @@ impl AsRef<[u8]> for Payload {
 type MayGrow = Box<dyn Fn(usize) -> bool + Send + Sync>;
 type MakeSegment = Box<dyn Fn() -> Result<(SegmentHeader, File), NotMade> + Send + Sync>;
 type UnlinkSegment = Box<dyn Fn(u64) -> io::Result<()> + Send + Sync>;
+/// By the number of the capture or the snapshot whose directory goes.
+type RemoveDir = Box<dyn Fn(u64) -> io::Result<()> + Send + Sync>;
+type FreeBytes = Box<dyn Fn() -> io::Result<u64> + Send + Sync>;
+
+/// The directory of a snapshot, or of a capture that has ended, with the room of
+/// the files in it.
+struct LinkedDir {
+    number: u64,
+    /// A start may take it for a snapshot: it was published, or nearly.
+    published: bool,
+    segments: Vec<Arc<Charge>>,
+    manifest: Option<Arc<Charge>>,
+}
+
+/// What a start found, until its ids are bound.
+#[derive(Default)]
+struct Found {
+    /// Those the snapshot names, by their numbers. They are kept here: no slot
+    /// may point to one yet.
+    segments: HashMap<u64, Arc<Segment>>,
+    /// The highest id the snapshot names.
+    last_id: u32,
+    /// The files that no start needs, for [`Segments::leave`].
+    leftovers: Vec<(u64, Arc<Charge>)>,
+    captures: Vec<LinkedDir>,
+}
 
 /// The store without its directory and its threads. Smaller in tests, as
 /// [`ExtentTable`] is.
@@ -332,6 +422,21 @@ struct Records<const GROUP: usize = 256, const GROUPS: usize = 256, const CHUNKS
     may_grow: MayGrow,
     make: MakeSegment,
     unlink: UnlinkSegment,
+    remove_dir: RemoveDir,
+    free_bytes: FreeBytes,
+    /// A capture has the turn, or sweeps what was released meanwhile.
+    turn: Mutex<bool>,
+    /// Notified when the turn is free.
+    turn_over: Condvar,
+    /// Held while a snapshot is published, so that each has a higher number than
+    /// those before.
+    publishing: Mutex<()>,
+    /// The snapshots a start might find, by their numbers from the lowest.
+    published: Mutex<Vec<LinkedDir>>,
+    /// Directories to be removed.
+    doomed: Mutex<Vec<LinkedDir>>,
+    /// `None` but during a start, until [`bound`](super::capture::Restart::bound).
+    found: RwLock<Option<Found>>,
     /// To the thread that syncs, or nobody once that is gone.
     events: Sender<Event>,
     remover: OnceLock<Thread>,
@@ -427,6 +532,14 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             may_grow,
             make,
             unlink,
+            remove_dir: Box::new(|_| Ok(())),
+            free_bytes: Box::new(|| Ok(u64::MAX)),
+            turn: Mutex::new(false),
+            turn_over: Condvar::new(),
+            publishing: Mutex::default(),
+            published: Mutex::default(),
+            doomed: Mutex::default(),
+            found: RwLock::new(None),
             events: sender,
             remover: OnceLock::new(),
             stopped: AtomicBool::new(false),
@@ -435,6 +548,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
     }
 
     fn append(&self, record: &Record<'_>) -> io::Result<ExtentId> {
+        debug_assert!(self.found.read().is_none(), "an append before bound()");
         let appended = self.try_append(record);
         // An id that it gave back unused may have left chunks to return.
         if self.table.take_may_shrink() {
@@ -665,7 +779,46 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
 
     /// The room of another segment's file, if there is any.
     fn take_room(&self) -> Option<Charge> {
-        Charge::take(&self.room, self.segment_len)
+        let room = Charge::take(&self.room, self.segment_len);
+        room.or_else(|| self.take_room_of_a_load())
+    }
+
+    /// During a start or the load of a full sync the files may take more than
+    /// their bound, as long as the filesystem has room for what they may grow to
+    /// and for the reserve after that: a segment and a manifest.
+    fn take_room_of_a_load(&self) -> Option<Charge> {
+        if !self.room.is_loading() {
+            return None;
+        }
+        let segment = u64::from(self.segment_len);
+        // By their number, with the one this is for: those of a start before may be
+        // shorter.
+        let files = self.room.files().saturating_add(1);
+        let reserve = segment.saturating_add(Manifest::longest(files));
+        let needed = segment + self.room.to_grow() + reserve;
+        let free = (self.free_bytes)().unwrap_or_else(|e| {
+            crate::log_throttled!(
+                60,
+                WARN,
+                "tier: its filesystem's free space is not known: {e}"
+            );
+            0
+        });
+        if free >= needed {
+            crate::log_throttled!(
+                60,
+                WARN,
+                "tier: the dataset being loaded takes more than the tier's bound on disk"
+            );
+            return Some(Charge::always(&self.room, self.segment_len));
+        }
+        crate::log_throttled!(
+            60,
+            WARN,
+            "tier: no room on disk for the dataset being loaded: {needed} bytes are needed, and \
+             the filesystem has {free}"
+        );
+        None
     }
 
     /// The same, after what is empty went if need be.
@@ -691,17 +844,45 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
     /// The record's segment, held, and its offset there. `None` when the id
     /// names no record.
     fn hold(&self, extent: ExtentId) -> Option<(Arc<Segment>, u32)> {
-        let held = self.table.locate(extent, |place| {
-            let segment = self.segments.get(place)?;
-            Some((segment, place.offset()))
-        });
+        let held = self.table.locate(extent, |place| self.hold_at(place));
         held.flatten()
+    }
+
+    /// The same for the capture that has the turn, whose ids may be released.
+    fn hold_captured(&self, extent: ExtentId) -> Option<(Arc<Segment>, u32)> {
+        let held = self.table.locate_captured(extent, |p| self.hold_at(p));
+        held.flatten()
+    }
+
+    fn hold_at(&self, place: Place) -> Option<(Arc<Segment>, u32)> {
+        Some((self.segments.get(place)?, place.offset()))
     }
 
     fn pin(&self, extent: ExtentId, expect: Expect) -> Pinned {
         let at = self.hold(extent);
         debug_assert!(at.is_some(), "an entry names a record that was released");
         Pinned { at, expect }
+    }
+
+    /// Frees what was released while a capture had the turn.
+    fn sweep(&self) {
+        let mut emptied = false;
+        self.table.sweep(|place| {
+            if let Some(segment) = self.segments.get(place) {
+                emptied |= segment.remove_marked();
+            }
+        });
+        if self.table.take_may_shrink() || emptied {
+            self.wake_remover();
+        }
+    }
+
+    /// Removes these directories, now or as soon as it can be done.
+    fn doom(&self, dirs: impl IntoIterator<Item = LinkedDir>) {
+        self.doomed.lock().extend(dirs);
+        self.remove_empty();
+        // There may be room for the next segment.
+        self.wake_remover();
     }
 
     /// Never waits: what is not known yet, the thread that syncs answers.
@@ -799,9 +980,20 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
     }
 
     fn release(&self, extent: ExtentId, len: u32) {
-        // Its segment has the record counted until `remove_record`.
-        let place = self.table.release(extent);
+        let released = self.table.release_or_mark(extent, |place| {
+            if let Some(segment) = self.segments.get(place) {
+                segment.mark_record(len);
+            }
+        });
         let may_shrink = self.table.take_may_shrink();
+        let place = match released {
+            Some(Released::Free(place)) => Some(place),
+            // The sweep does the rest.
+            Some(Released::Marked) if !may_shrink => return,
+            Some(Released::Marked) => return self.wake_remover(),
+            None => None,
+        };
+        // Its segment has the record counted until `remove_record`.
         let Some(segment) = place.and_then(|place| self.segments.get(place)) else {
             if may_shrink {
                 self.wake_remover();
@@ -819,11 +1011,21 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
 
     fn stats(&self) -> TierStats {
         let totals = self.segments.totals();
+        let (snapshots, snapshot_bytes) = {
+            let published = self.published.lock();
+            let files = published.iter().flat_map(|snapshot| &snapshot.segments);
+            let each: HashMap<_, _> = files
+                .map(|file| (Arc::as_ptr(file), u64::from(file.length())))
+                .collect();
+            (published.len() as u64, each.values().sum())
+        };
         TierStats {
             records: totals.records,
             live_bytes: totals.live_bytes,
-            disk_bytes: totals.file_bytes,
+            disk_bytes: self.room.lengths(),
             table_bytes: self.table.bytes() as u64,
+            snapshots,
+            snapshot_bytes,
             demotion_stopped: self.sync_stop.is_stopped(),
             ..TierStats::default()
         }
@@ -837,16 +1039,36 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
     }
 
     /// Removes the files of segments that are empty, and of those that were
-    /// not made. `false` when one stays, since somebody holds it or since it
-    /// cannot be removed.
+    /// not made, and the directories of captures and snapshots that are over.
+    /// `false` when one stays, since somebody holds it or since it cannot be
+    /// removed.
     fn remove_empty(&self) -> bool {
         let _one = self.removing.lock();
-        self.segments
-            .remove_empty(&self.unlink)
-            .unwrap_or_else(|e| {
-                crate::log_throttled!(60, WARN, "tier: a segment's file cannot be removed: {e}");
-                false
-            })
+        let dirs = self.remove_doomed();
+        let segments = self.segments.remove_empty(&self.unlink);
+        let segments = segments.unwrap_or_else(|e| {
+            crate::log_throttled!(60, WARN, "tier: a segment's file cannot be removed: {e}");
+            false
+        });
+        dirs && segments
+    }
+
+    fn remove_doomed(&self) -> bool {
+        let doomed = std::mem::take(&mut *self.doomed.lock());
+        let mut stay = Vec::new();
+        for dir in doomed {
+            if let Err(e) = (self.remove_dir)(dir.number) {
+                crate::log_throttled!(
+                    60,
+                    WARN,
+                    "tier: the directory of a capture or a snapshot cannot be removed: {e}"
+                );
+                stay.push(dir);
+            }
+        }
+        let all = stay.is_empty();
+        self.doomed.lock().extend(stay);
+        all
     }
 
     /// Also returns the free chunks of the table, which waits for no disk and so
@@ -875,6 +1097,39 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
                 false => (delay * 2).min(LONGEST),
             };
         }
+    }
+}
+
+/// The turn of a capture. Dropped, it frees what was released meanwhile, and is
+/// another's then.
+struct Turn<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize>(
+    Arc<Records<GROUP, GROUPS, CHUNKS>>,
+);
+
+impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Turn<GROUP, GROUPS, CHUNKS> {
+    /// Waits for the turn, or gives `None` when it would have to. From here on,
+    /// releases mark their slots.
+    fn take(records: &Arc<Records<GROUP, GROUPS, CHUNKS>>, wait: bool) -> Option<Self> {
+        let mut taken = records.turn.lock();
+        while *taken {
+            if !wait {
+                return None;
+            }
+            taken = wait_until(&records.turn_over, taken, None);
+        }
+        *taken = true;
+        records.table.start_marking();
+        Some(Turn(records.clone()))
+    }
+}
+
+impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Drop
+    for Turn<GROUP, GROUPS, CHUNKS>
+{
+    fn drop(&mut self) {
+        self.0.sweep();
+        *self.0.turn.lock() = false;
+        self.0.turn_over.notify_one();
     }
 }
 
@@ -915,7 +1170,7 @@ mod tests {
         segment_len: 1024,
         batch_len: 256,
         align: 64,
-        most_disk_bytes: 1 << 40,
+        most_disk_bytes: 1 << 20,
         reads: ReadLimits {
             threads: 8,
             admitted: 8,
@@ -3387,7 +3642,13 @@ mod tests {
         tier.store.records.use_segment(None);
         tier.wait_for_files(&[]);
         tier.wait_for_next();
-        assert_eq!(tier.store.stats().disk_bytes, 64, "made ahead of time");
+        // The one made ahead of time. A file counts until it is closed, which is
+        // after its name went.
+        let until = now() + Duration::from_secs(20);
+        while tier.store.stats().disk_bytes != 64 {
+            assert!(now() < until, "{:?}", tier.store.stats());
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// What the engine calls with a shard locked waits for no append, though
@@ -3742,6 +4003,60 @@ mod tests {
         let pinned = fake.pin(ExtentId(5), 1, 50);
         assert_eq!(kind(fake.records.read_now(pinned)), InvalidData);
     }
+
+    /// During a start, or the load of a full sync: as far as the filesystem has
+    /// room, with what the files may grow to and a reserve left.
+    #[test]
+    fn a_load_takes_what_the_filesystem_has() {
+        let mut fake = Fake::new(at_most(1));
+        let free = std::sync::Arc::new(AtomicU64::new(u64::MAX));
+        let left = free.clone();
+        fake.records.free_bytes = Box::new(move || Ok(left.load(Relaxed)));
+        fake.append(1, 700).unwrap();
+        assert_eq!(kind(fake.append(2, 700)), StorageFull);
+        fake.records.room.set_loading(true);
+        fake.append(3, 700).unwrap();
+        fake.append(4, 700).unwrap();
+        // The append that finds the third full writes its batch all the same.
+        free.store(0, Relaxed);
+        assert_eq!(kind(fake.append(5, 700)), StorageFull);
+        let grows = fake.records.room.to_grow();
+        assert_eq!(grows, 3 * 1024 - fake.file_bytes());
+        let needed = 1024 + grows + 1024 + Manifest::len(4) as u64;
+        free.store(needed - 1, Relaxed);
+        assert_eq!(kind(fake.append(5, 700)), StorageFull);
+        free.store(needed, Relaxed);
+        fake.append(5, 700).unwrap();
+        fake.records.room.set_loading(false);
+        free.store(u64::MAX, Relaxed);
+        assert_eq!(kind(fake.append(6, 700)), StorageFull);
+        fake.records.room.set_loading(true);
+        fake.records.free_bytes = Box::new(|| Err(io::Error::other("not known")));
+        assert_eq!(kind(fake.append(6, 700)), StorageFull);
+    }
+
+    /// The manifest that room is kept for names every segment, also those that are
+    /// shorter than a new one.
+    #[test]
+    fn a_load_keeps_room_for_a_manifest_of_many_short_segments() {
+        const SHORT: u32 = 128;
+        let mut fake = Fake::new(at_most(1));
+        let room = fake.records.room.clone();
+        let found = [(); 1000].map(|()| {
+            let charge = Charge::always(&room, SHORT);
+            charge.set_len(SHORT);
+            charge
+        });
+        room.set_loading(true);
+        let free = std::sync::Arc::new(AtomicU64::new(0));
+        let left = free.clone();
+        fake.records.free_bytes = Box::new(move || Ok(left.load(Relaxed)));
+        let needed = 1024 + 1024 + Manifest::len(found.len() + 1) as u64;
+        free.store(needed - 1, Relaxed);
+        assert_eq!(kind(fake.append(1, 700)), StorageFull);
+        free.store(needed, Relaxed);
+        fake.append(1, 700).unwrap();
+    }
 }
 
 /// Appends, pins, reads and releases, in every order their threads can run in,
@@ -4052,6 +4367,65 @@ pub(super) mod loom_tests {
             let other = other.join().unwrap();
             assert!(mine.is_ok() != other.is_some());
             assert_eq!(files(&records), 2);
+        });
+    }
+
+    /// The capture finds the record of a key that is deleted meanwhile, in a
+    /// segment that stays until the sweep and goes after it.
+    #[test]
+    fn a_segment_stays_for_the_capture_that_may_name_it() {
+        explore(Some(3), 1, |records, _events| {
+            let id = append(&records, 1).unwrap();
+            let turn = Turn::take(&records, true).unwrap();
+            let release = {
+                let records = records.clone();
+                thread::spawn(move || {
+                    records.release(id, LEN);
+                    // Seals the segment that is empty now, and removes it.
+                    records.remove_unused();
+                })
+            };
+            let (segment, offset) = records.hold_captured(id).expect("it is there");
+            let at = Some((segment, offset));
+            let expect = Expect {
+                key_hash: 1,
+                db: 0,
+                len: LEN,
+            };
+            check(&records, Pinned { at, expect }, 1);
+            drop(turn);
+            release.join().unwrap();
+            records.remove_unused();
+            assert_eq!(files(&records), 0);
+            assert_eq!(records.stats().records, 0);
+        });
+    }
+
+    /// The next capture has the turn after the sweep, so that none of its ids is
+    /// freed by that.
+    #[test]
+    fn a_capture_waits_for_the_sweep_of_the_one_before() {
+        explore(Some(3), 2, |records, _events| {
+            let first = append(&records, 1).unwrap();
+            let second = append(&records, 2).unwrap();
+            let turn = Turn::take(&records, true).unwrap();
+            records.release(first, LEN);
+            let other = {
+                let records = records.clone();
+                thread::spawn(move || {
+                    let _turn = Turn::take(&records, true).unwrap();
+                    assert!(records.hold_captured(first).is_none());
+                    records.release(second, LEN);
+                    assert!(records.hold_captured(second).is_some());
+                })
+            };
+            if let Some(both) = Turn::take(&records, false) {
+                unreachable!("two have the turn: {}", both.0.stats().records);
+            }
+            drop(turn);
+            other.join().unwrap();
+            assert_eq!(records.stats().records, 0);
+            assert!(Turn::take(&records, false).is_some());
         });
     }
 

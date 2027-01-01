@@ -7,12 +7,20 @@
 //! a spill file, and lets go of the entries and of the turn: what stays in
 //! memory does not grow with the keys. The records are then read by where they
 //! are ([`Resolved::write`]).
+//!
+//! A checkpoint writes no value of theirs: its dump names the places
+//! ([`Resolved::write_places`]), in records the tier keeps for it
+//! ([`Resolved::publish`]), and a start takes them from there
+//! ([`restore_places`]).
+
+pub mod unfinished;
 
 use super::*;
 use crate::store::promote::{self, Captured};
-use crate::tier::capture::{CaptureKind, Captures, Location};
+use crate::store::{Kind, OnDisk};
+use crate::tier::capture::{CaptureKind, Captures, Location, Restart as _, SnapshotId};
 use crate::tier::store as tier_store;
-use crate::tier::{Buf, Completion, Expect, SegmentStore as _};
+use crate::tier::{Buf, Completion, Expect, ExtentId, SegmentStore as _};
 use std::time::Instant;
 
 /// A capture's turn at the storage tier, if it is on.
@@ -24,16 +32,17 @@ impl Turn {
     /// held, nor are writes. A caller inside a write does not wait, as the one
     /// before may be waiting for that write to end: an error then.
     pub fn take(kind: CaptureKind) -> io::Result<Turn> {
-        let Some(tier) = crate::tier::store().filter(|tier| tier.takes_captures()) else {
+        let Some(tier) = crate::tier::store() else {
             return Ok(Turn(None));
         };
-        if !crate::write_gate::held_by_this_thread() {
-            return tier.capture(kind).map(|turn| Turn(Some(turn)));
+        if let Some(turn) = tier.try_capture(kind)? {
+            return Ok(Turn(Some(turn)));
         }
-        match tier.try_capture(kind)? {
-            Some(turn) => Ok(Turn(Some(turn))),
-            None => Err(io::Error::other("another snapshot is being captured")),
+        if crate::write_gate::held_by_this_thread() {
+            return Err(io::Error::other("another snapshot is being captured"));
         }
+        crate::aof::failpoint("capture-waits");
+        tier.capture(kind).map(|turn| Turn(Some(turn)))
     }
 
     pub(super) fn is_taken(&self) -> bool {
@@ -41,36 +50,19 @@ impl Turn {
     }
 }
 
-/// What a run of shards has on disk, as captured.
-pub(super) enum Kept {
-    /// Under a [`Turn`]: the entries are enough.
-    Held(Vec<store::EntryRef>),
-    /// Without one, each with its record held.
-    Pinned(Vec<Captured>),
-}
+/// What a run of shards has on disk, as captured under a [`Turn`]: the entries are
+/// enough.
+#[derive(Default)]
+pub(super) struct Kept(Vec<store::EntryRef>);
 
 impl Kept {
-    pub(super) fn new(turn: bool) -> Kept {
-        match turn {
-            true => Kept::Held(Vec::new()),
-            false => Kept::Pinned(Vec::new()),
-        }
-    }
-
-    /// `entry`, of the database at place `db`, whose shard is locked.
-    pub(super) fn push(&mut self, entry: &store::EntryView<'_>, db: usize) {
-        match self {
-            Kept::Held(kept) => kept.push(entry.hold()),
-            Kept::Pinned(kept) => kept.push(Captured::new(entry, db)),
-        }
+    pub(super) fn push(&mut self, entry: &store::EntryView<'_>) {
+        self.0.push(entry.hold());
     }
 
     /// What the vector takes.
     pub(super) fn bytes(&self) -> usize {
-        match self {
-            Kept::Held(kept) => kept.capacity() * size_of::<store::EntryRef>(),
-            Kept::Pinned(kept) => kept.capacity() * size_of::<Captured>(),
-        }
+        self.0.capacity() * size_of::<store::EntryRef>()
     }
 
     /// About what its keys and values take in an image.
@@ -78,11 +70,14 @@ impl Kept {
         let of = |entry: &store::EntryRef| {
             entry.key().len() + entry.disk().map_or(0, |at| at.len as usize) + 9
         };
-        match self {
-            Kept::Held(kept) => kept.iter().map(of).sum(),
-            Kept::Pinned(kept) => kept.iter().map(|one| of(one.entry())).sum(),
-        }
+        self.0.iter().map(of).sum()
     }
+}
+
+/// Why a capture fails that meets a value on disk and has no turn: the storage tier was
+/// opened after it was to take one.
+pub(super) fn no_turn() -> io::Error {
+    io::Error::other("a value is on disk, and the snapshot has no turn at the storage tier")
 }
 
 /// The keys on disk of one database.
@@ -128,7 +123,17 @@ struct Places {
     /// Those with a place, laid out by [`write_located`].
     located: EncodedPart,
     count: usize,
-    pinned: Vec<Vec<Captured>>,
+    /// The database's identity at the capture.
+    identity: u16,
+}
+
+/// Where the places go. Writes go on meanwhile: whoever lays them out waits for the file,
+/// and does not gather in memory what that is behind with.
+fn places_spill() -> Spill {
+    Spill {
+        waits: true,
+        ..disk_spill()
+    }
 }
 
 /// Find out where the records of `dbs` are. The entries go, and the turn with
@@ -140,39 +145,27 @@ pub(super) fn resolve(
     not_counted: &mut crate::memory_use::NotCounted,
     wanted: Option<&Wanted>,
 ) -> io::Result<Resolved> {
-    let spill = disk_spill();
+    let spill = places_spill();
     let mut stream = SpillStream::default();
     let mut places = Vec::with_capacity(dbs.len());
     for db in dbs {
-        let mut of_db = Places::default();
+        let mut of_db = Places {
+            identity: db.identity,
+            ..Places::default()
+        };
         let mut out = SpillingBuf::new(Some((&spill, 0, &mut stream)));
         for part in db.parts {
             let bytes = part.bytes();
-            let entries = match part {
-                Kept::Held(entries) => entries,
-                Kept::Pinned(pinned) => {
-                    of_db.pinned.push(pinned);
-                    continue;
-                }
-            };
-            let (tier, turn) = crate::tier::store()
-                .zip(turn.0.as_ref())
-                .expect("entries held without a turn");
-            for (n, entry) in entries.into_iter().enumerate() {
+            for (n, entry) in part.0.into_iter().enumerate() {
                 if n % RESOLVED_AT_ONCE == 0 {
                     still_wanted(wanted)?;
                 }
+                let (tier, turn) = crate::tier::store()
+                    .zip(turn.0.as_ref())
+                    .ok_or_else(no_turn)?;
                 let disk = entry.disk().expect("a value on disk");
                 let at = tier.resolve(turn, disk.extent)?;
-                let (key_hash, db) = disk
-                    .record_of
-                    .unwrap_or_else(|| (tier.record_hash(entry.key()), db.identity));
-                let expect = Expect {
-                    key_hash,
-                    db,
-                    len: disk.len,
-                };
-                write_located(&mut out, &entry, at, expect)?;
+                write_located(&mut out, &entry, at, disk)?;
                 of_db.count += 1;
             }
             not_counted.release(bytes);
@@ -194,39 +187,71 @@ pub(super) fn resolve(
     })
 }
 
-/// A key on disk, as the spill file has it.
+/// A key on disk, as the spill file and the dump of a checkpoint have it.
 struct Located {
     key: Vec<u8>,
     blessed: bool,
     expires: Option<u64>,
     at: Location,
-    expect: Expect,
+    disk: OnDisk,
 }
 
 const BLESSED: u8 = 1;
 const EXPIRES: u8 = 2;
+/// The record was written for another key or database ([`OnDisk::record_of`]).
+const RECORD_OF: u8 = 4;
+const DUE: u8 = 8;
 
+/// | bytes | what |
+/// |---|---|
+/// | 4 and the key | the key, as in an image ([`write_key`]) |
+/// | 1 | which of the optional ones follow, and [`BLESSED`] |
+/// | 1 | the kind of value ([`Kind`]) |
+/// | 4 | the record's length |
+/// | 4 | its id |
+/// | 8, 4 | its segment and offset |
+/// | 8 | [`EXPIRES`]: when its time to live ends (Unix milliseconds) |
+/// | 8, 2 | [`RECORD_OF`]: the key hash and database it was written for |
+/// | 8 | [`DUE`]: when the first of its fields or members is due |
+/// | 4 | of a JSON document: about what it takes in memory |
 fn write_located(
     out: &mut impl Write,
     entry: &store::EntryRef,
     at: Location,
-    expect: Expect,
+    disk: OnDisk,
 ) -> io::Result<()> {
     write_key(out, entry.key())?;
     let expires = entry.expires();
-    let mut flags = if entry.blessed() { BLESSED } else { 0 };
-    if expires.is_some() {
-        flags |= EXPIRES;
-    }
-    out.write_all(&[flags])?;
+    let has = |there: bool, flag: u8| if there { flag } else { 0 };
+    let flags = has(entry.blessed(), BLESSED)
+        | has(expires.is_some(), EXPIRES)
+        | has(disk.record_of.is_some(), RECORD_OF)
+        | has(disk.due.is_some(), DUE);
+    out.write_all(&[flags, disk.kind as u8])?;
+    out.write_all(&disk.len.to_le_bytes())?;
+    out.write_all(&disk.extent.0.to_le_bytes())?;
+    out.write_all(&at.segment.to_le_bytes())?;
+    out.write_all(&at.offset.to_le_bytes())?;
     if let Some(expires) = expires {
         out.write_all(&expires.to_le_bytes())?;
     }
-    out.write_all(&at.segment.to_le_bytes())?;
-    out.write_all(&at.offset.to_le_bytes())?;
-    out.write_all(&expect.key_hash.to_le_bytes())?;
-    out.write_all(&expect.db.to_le_bytes())?;
-    out.write_all(&expect.len.to_le_bytes())
+    if let Some((key_hash, db)) = disk.record_of {
+        out.write_all(&key_hash.to_le_bytes())?;
+        out.write_all(&db.to_le_bytes())?;
+    }
+    if let Some(due) = disk.due {
+        out.write_all(&due.to_le_bytes())?;
+    }
+    if disk.kind == Kind::Json {
+        out.write_all(&disk.in_memory.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_u16_le(from: &mut impl Read) -> io::Result<u16> {
+    let mut bytes = [0; 2];
+    from.read_exact(&mut bytes)?;
+    Ok(u16::from_le_bytes(bytes))
 }
 
 impl Located {
@@ -235,72 +260,50 @@ impl Located {
             EMPTY_KEY_LEN => Vec::new(),
             len => read_exactly(from, len as usize)?,
         };
-        let mut flags = [0];
-        from.read_exact(&mut flags)?;
-        let [flags] = flags;
-        let expires = match flags & EXPIRES {
-            0 => None,
-            _ => Some(read_u64_le(from)?),
-        };
+        let mut head = [0; 2];
+        from.read_exact(&mut head)?;
+        let [flags, kind] = head;
+        let kind = *Kind::ALL
+            .get(kind as usize)
+            .filter(|_| flags < DUE << 1)
+            .ok_or_else(|| damaged("a key with a value of no known kind"))?;
+        let len = read_u32_le(from)?;
+        let extent = ExtentId(read_u32_le(from)?);
         let at = Location {
             segment: read_u64_le(from)?,
             offset: read_u32_le(from)?,
         };
-        let key_hash = read_u64_le(from)?;
-        let mut db = [0; 2];
-        from.read_exact(&mut db)?;
-        let expect = Expect {
-            key_hash,
-            db: u16::from_le_bytes(db),
-            len: read_u32_le(from)?,
+        let has = |flag: u8| flags & flag != 0;
+        let expires = has(EXPIRES).then(|| read_u64_le(from)).transpose()?;
+        let record_of = has(RECORD_OF)
+            .then(|| Ok::<_, io::Error>((read_u64_le(from)?, read_u16_le(from)?)))
+            .transpose()?;
+        let due = has(DUE).then(|| read_u64_le(from)).transpose()?;
+        let in_memory = match kind {
+            Kind::Json => read_u32_le(from)?,
+            _ => 0,
         };
         Ok(Located {
             key,
-            blessed: flags & BLESSED != 0,
+            blessed: has(BLESSED),
             expires,
             at,
-            expect,
+            disk: OnDisk {
+                extent,
+                kind,
+                len,
+                record_of,
+                due,
+                in_memory,
+            },
         })
     }
 }
 
-/// A key whose record is to be read, wherever that is known from.
-trait ToRead {
-    fn key(&self) -> &[u8];
-    fn blessed(&self) -> bool;
-    fn expires(&self) -> Option<u64>;
-    /// Its record's length.
-    fn bytes(&self) -> usize;
-    /// Begin to read the record.
-    fn begin(&self) -> Completion<Buf>;
-}
+/// A key of a capture, the capture, and the identity of the key's database.
+struct OfCapture<'a>(Located, &'a tier_store::Resolved, u16);
 
-impl ToRead for Captured {
-    fn key(&self) -> &[u8] {
-        self.entry().key()
-    }
-
-    fn blessed(&self) -> bool {
-        self.entry().blessed()
-    }
-
-    fn expires(&self) -> Option<u64> {
-        self.entry().expires()
-    }
-
-    fn bytes(&self) -> usize {
-        self.on_disk_len()
-    }
-
-    fn begin(&self) -> Completion<Buf> {
-        self.read()
-    }
-}
-
-/// A key of a capture, and the capture.
-struct OfCapture<'a>(Located, &'a tier_store::Resolved);
-
-impl ToRead for OfCapture<'_> {
+impl OfCapture<'_> {
     fn key(&self) -> &[u8] {
         &self.0.key
     }
@@ -314,17 +317,85 @@ impl ToRead for OfCapture<'_> {
     }
 
     fn bytes(&self) -> usize {
-        self.0.expect.len as usize
+        self.0.disk.len as usize
     }
 
     fn begin(&self) -> Completion<Buf> {
         let tier = crate::tier::store().expect("a value on disk, and no store");
         let until = Instant::now() + promote::CAPTURE_TIMEOUT;
-        tier.read_captured(self.1, self.0.at, self.0.expect, until)
+        let named = self.0.disk.record_of;
+        let (key_hash, db) = named.unwrap_or_else(|| (tier.record_hash(&self.0.key), self.2));
+        let expect = Expect {
+            key_hash,
+            db,
+            len: self.0.disk.len,
+        };
+        tier.read_captured(self.1, self.0.at, expect, until)
     }
 }
 
 impl Resolved {
+    /// Have the tier keep the records of a checkpoint, if it can for longer than
+    /// the process lives: the snapshot they are in. Waits for the disk.
+    ///
+    /// Without a key on disk too: the snapshots before it go once the dump of this
+    /// one is in place.
+    pub(super) fn publish(&mut self) -> io::Result<Option<SnapshotId>> {
+        let Some(tier) = crate::tier::store().filter(|tier| tier.keeps_snapshots()) else {
+            return Ok(None);
+        };
+        unfinished::begins(tier, self.dbs.iter().any(|db| db.count > 0))?;
+        let publish = |capture| {
+            tier.publish(capture).map_err(|e| {
+                let why = format!("the storage tier could not keep the snapshot: {e}");
+                io::Error::new(e.kind(), why)
+            })
+        };
+        self.capture.take().map(publish).transpose()
+    }
+
+    /// Write the places of the keys on disk, whose records are in `snapshot`: what
+    /// goes before the image in the dump of a checkpoint. Nothing if there are
+    /// none, and any server reads the dump then; but while the tier has values of a
+    /// snapshot before, the dump says that they are older ([`unfinished`]).
+    /// [`Self::write`] has none of them to write after this.
+    pub(super) fn write_places(
+        &mut self,
+        snapshot: SnapshotId,
+        out: &mut impl Write,
+        not_counted: &mut crate::memory_use::NotCounted,
+    ) -> io::Result<()> {
+        let older = || {
+            let there = crate::tier::store().map(Captures::published);
+            let mut there = there.into_iter().flatten();
+            there.any(|there| there.values && there.number != snapshot.number)
+        };
+        if self.dbs.iter().all(|db| db.count == 0) && !older() {
+            return Ok(());
+        }
+        out.write_all(PLACES_MAGIC)?;
+        let mut out = PartWriter::new(out);
+        out.write_all(&snapshot.tier)?;
+        out.write_all(&snapshot.number.to_le_bytes())?;
+        // With those this server does not have, or a start could not tell whose the
+        // identities are that are missing. They do not change while it runs.
+        let here = self.dbs.iter().map(|db| (db.identity, db.count));
+        let gone = promote::identities_past(self.dbs.len());
+        let all: Vec<_> = here.chain(gone.into_iter().map(|id| (id, 0))).collect();
+        out.write_all(&(all.len() as u32).to_le_bytes())?;
+        for (identity, count) in all {
+            out.write_all(&identity.to_le_bytes())?;
+            out.write_all(&(count as u64).to_le_bytes())?;
+        }
+        for db in &mut self.dbs {
+            let located = std::mem::take(&mut db.located);
+            db.count = 0;
+            let spills = std::slice::from_mut(&mut self.spill);
+            io::copy(&mut located.read_back(spills, not_counted), &mut out)?;
+        }
+        out.finish()
+    }
+
     /// Write the keys of the database at place `db` as entries of the image, as if
     /// their values were in memory. `timed` is told of each that has a time to
     /// live.
@@ -339,19 +410,15 @@ impl Resolved {
         let Places {
             located,
             count,
-            pinned,
+            identity,
         } = std::mem::take(&mut self.dbs[db]);
         if count > 0 {
             let capture = self.capture.as_ref().expect("places without a capture");
             let spills = std::slice::from_mut(&mut self.spill);
             let mut from = located.read_back(spills, not_counted);
-            let keys = (0..count).map(|_| Ok(OfCapture(Located::read(&mut from)?, capture)));
+            let keys =
+                (0..count).map(|_| Ok(OfCapture(Located::read(&mut from)?, capture, identity)));
             write_records(out, keys, wanted, &mut timed)?;
-        }
-        for part in pinned {
-            let bytes = part.capacity() * size_of::<Captured>();
-            write_records(out, part.into_iter().map(Ok), wanted, &mut timed)?;
-            not_counted.release(bytes);
         }
         Ok(())
     }
@@ -363,9 +430,9 @@ const RECORD_BYTES_AT_ONCE: usize = 8 << 20;
 
 /// A record is read once, and what it cannot give fails the snapshot: one without
 /// the key would say that it is not there.
-fn write_records<K: ToRead>(
+fn write_records<'a>(
     out: &mut impl Write,
-    mut left: impl Iterator<Item = io::Result<K>>,
+    mut left: impl Iterator<Item = io::Result<OfCapture<'a>>>,
     wanted: Option<&Wanted>,
     timed: &mut impl FnMut(&[u8], u64),
 ) -> io::Result<()> {
@@ -391,7 +458,8 @@ fn write_records<K: ToRead>(
             io::Error::new(e.kind(), format!("a value on disk could not be read: {e}"))
         };
         still_wanted(wanted)?;
-        let record = promote::wait_for_capture(record, || one.begin(), || still_wanted(wanted))
+        let again = || one.begin();
+        let record = promote::wait_for_capture(record, again, || still_wanted(wanted), None)
             .map_err(unread)?;
         if let Some(value) = as_saved(&record) {
             write_key(out, one.key())?;
@@ -408,5 +476,352 @@ fn write_records<K: ToRead>(
             timed(one.key(), at);
         }
         bytes -= one.bytes();
+    }
+}
+
+/// What a dump that names places begins with. The image follows, as in any other
+/// dump, after the parts that hold them ([`PartWriter`]). Releases before 1.4
+/// refuse the dump for it.
+pub(super) const PLACES_MAGIC: &[u8; 8] = b"KIVIDBT1";
+
+/// The most bytes of one part.
+const PART: usize = 1 << 20;
+
+fn damaged(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("the places of its values on disk are damaged: {what}"),
+    )
+}
+
+/// Writes the places in parts, each with its length (4 bytes) and the XXH3-64 of
+/// its bytes (8), seeded with its number: a part that is left out or changes places
+/// with another does not pass either. One of no bytes is the last.
+struct PartWriter<W> {
+    out: W,
+    part: Vec<u8>,
+    number: u64,
+}
+
+impl<W: Write> PartWriter<W> {
+    fn new(out: W) -> Self {
+        PartWriter {
+            out,
+            part: Vec::with_capacity(PART),
+            number: 0,
+        }
+    }
+
+    fn end_part(&mut self) -> io::Result<()> {
+        let hash = xxhash_rust::xxh3::xxh3_64_with_seed(&self.part, self.number);
+        self.out
+            .write_all(&(self.part.len() as u32).to_le_bytes())?;
+        self.out.write_all(&hash.to_le_bytes())?;
+        self.out.write_all(&self.part)?;
+        self.part.clear();
+        self.number += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        if !self.part.is_empty() {
+            self.end_part()?;
+        }
+        self.end_part()
+    }
+}
+
+impl<W: Write> Write for PartWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(PART - self.part.len());
+        self.part.extend_from_slice(&data[..n]);
+        if self.part.len() == PART {
+            self.end_part()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reads what [`PartWriter`] wrote, up to its last part. No byte is given before
+/// its part has passed.
+struct PartReader<R> {
+    from: R,
+    part: Vec<u8>,
+    at: usize,
+    number: u64,
+    ended: bool,
+}
+
+impl<R: Read> PartReader<R> {
+    fn new(from: R) -> Self {
+        PartReader {
+            from,
+            part: Vec::new(),
+            at: 0,
+            number: 0,
+            ended: false,
+        }
+    }
+
+    /// Go on to the next part: whether there is one.
+    fn next_part(&mut self) -> io::Result<bool> {
+        if self.ended {
+            return Ok(false);
+        }
+        let cut_short = |e: io::Error| match e.kind() {
+            io::ErrorKind::UnexpectedEof => damaged("the file is cut short"),
+            _ => e,
+        };
+        let len = read_u32_le(&mut self.from).map_err(cut_short)? as usize;
+        let hash = read_u64_le(&mut self.from).map_err(cut_short)?;
+        if len > PART {
+            return Err(damaged("a part of no possible length"));
+        }
+        self.part.resize(len, 0);
+        self.at = 0;
+        self.from.read_exact(&mut self.part).map_err(cut_short)?;
+        if xxhash_rust::xxh3::xxh3_64_with_seed(&self.part, self.number) != hash {
+            return Err(damaged(&format!("part {} fails its checksum", self.number)));
+        }
+        self.number += 1;
+        self.ended = len == 0;
+        Ok(!self.ended)
+    }
+
+    /// Everything has been read.
+    fn finish(mut self) -> io::Result<()> {
+        if self.at < self.part.len() || self.next_part()? {
+            return Err(damaged("there are more than it says"));
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for PartReader<R> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        if self.at == self.part.len() && !self.next_part()? {
+            return Ok(0);
+        }
+        let n = into.len().min(self.part.len() - self.at);
+        into[..n].copy_from_slice(&self.part[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Go past the places a dump begins with, if it does.
+pub fn skip_places(from: &mut impl io::BufRead) -> io::Result<()> {
+    if !from.fill_buf()?.starts_with(PLACES_MAGIC) {
+        return Ok(());
+    }
+    from.consume(PLACES_MAGIC.len());
+    let mut parts = PartReader::new(from);
+    while parts.next_part()? {}
+    Ok(())
+}
+
+/// Why an image that begins with [`PLACES_MAGIC`] is not read where every value has
+/// to be in it. No other reading of it is tried for this.
+pub(super) fn needs_its_tier() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "the snapshot names values that are on disk in the storage tier of the server that wrote \
+         it, and loads only as that server's dump.kdb, beside that tier: BACKUP writes one with \
+         every value",
+    )
+}
+
+/// Begin a start: the storage tier is opened, if there is to be one, and the keys on
+/// disk of the dump at `path` are put in `store`, by where their records are. How
+/// many there are. The image after them is not read: the rest of the start is, and
+/// then [`started`]. For a start without a dump, see [`open_without_dump`].
+///
+/// An error, with nothing changed, if the tier holds values that are not this dump's
+/// ([`unfinished`]).
+///
+/// Before any value of the dump, so that none of them can go to disk and be given
+/// an id that is still to be bound. What it put in `store` stays there if it fails:
+/// the start fails then.
+pub fn restore_places(path: &str, store: &store::Store) -> io::Result<usize> {
+    let mut from = BufReader::with_capacity(PART, File::open(path)?);
+    if !io::BufRead::fill_buf(&mut from)?.starts_with(PLACES_MAGIC) {
+        open_from(unfinished::From::Dump(path, None))?;
+        return Ok(0);
+    }
+    io::BufRead::consume(&mut from, PLACES_MAGIC.len());
+    let mut from = PartReader::new(from);
+    let mut tier = [0; 16];
+    from.read_exact(&mut tier)?;
+    let number = read_u64_le(&mut from)?;
+    let dbs = read_u32_le(&mut from)? as usize;
+    let mut counts = Vec::with_capacity(hint(dbs));
+    let mut identities = Vec::with_capacity(hint(dbs));
+    for _ in 0..dbs {
+        identities.push(read_u16_le(&mut from)?);
+        counts.push(read_u64_le(&mut from)?);
+    }
+    let databases = server_databases().min(store.len());
+    if let Some(past) = (databases..dbs).find(|db| counts[*db] > 0) {
+        let refused = database_of_snapshot(past as u64, databases, "values on disk");
+        let why = refused.err().unwrap_or_default();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            PastDatabases(why),
+        ));
+    }
+    let snapshot = SnapshotId { tier, number };
+    let dir = crate::tier::place().unwrap_or_default();
+    let tier = crate::tier::start(Some(snapshot))
+        .map_err(|e| {
+            let why = format!(
+                "the storage tier at '{}' does not open from snapshot {number}, which the dump \
+                 names: {e}. Is it the tier that this dump was last saved with?",
+                dir.display()
+            );
+            io::Error::new(e.kind(), why)
+        })?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "it names values that are on disk in a storage tier, and this server has none",
+            )
+        })?;
+    unfinished::known(tier, &dir, unfinished::From::Dump(path, Some(snapshot)))?;
+    promote::tier_opened();
+    if !promote::restore_identities(identities) {
+        return Err(damaged("the databases' identities"));
+    }
+    let mut total = 0;
+    for (db, count) in counts.into_iter().enumerate() {
+        for _ in 0..count {
+            let one = Located::read(&mut from)?;
+            tier.bind(one.disk.extent, one.at, one.disk.len)
+                .map_err(|e| {
+                    let key = String::from_utf8_lossy(&one.key);
+                    let why = format!("the value of key '{key}' is not where it names it: {e}");
+                    io::Error::new(e.kind(), why)
+                })?;
+            let mut map = crate::write_lock!(crate::store::get_shard(&store[db], &one.key));
+            if map
+                .insert_on_disk(&one.key, one.disk, one.expires)
+                .is_some()
+            {
+                return Err(damaged("a key twice"));
+            }
+            if one.blessed {
+                map.set_blessed(&one.key, true);
+            }
+            total += 1;
+        }
+    }
+    from.finish()?;
+    tier.bound();
+    Ok(total)
+}
+
+/// Open the storage tier, if there is to be one, for a start that no dump names values
+/// in it for. Errors as [`restore_places`].
+fn open_from(from: unfinished::From<'_>) -> io::Result<()> {
+    let dir = crate::tier::place().unwrap_or_default();
+    if let Some(tier) = crate::tier::start(None)? {
+        unfinished::known(tier, &dir, from)?;
+        promote::tier_opened();
+        tier.bound();
+    }
+    Ok(())
+}
+
+/// The same for a start without a `dump.kdb`, or with `preload` a file in its stead.
+pub fn open_without_dump(preload: bool) -> io::Result<()> {
+    open_from(match preload {
+        true => unfinished::From::Preload,
+        false => unfinished::From::Nothing,
+    })
+}
+
+/// The start that [`restore_places`] began is over, with the log replayed. Whether the
+/// tier has values that only the next checkpoint lets go of.
+pub fn started() -> bool {
+    let Some(tier) = crate::tier::store() else {
+        return false;
+    };
+    tier.started();
+    unfinished::leftovers(tier)
+}
+
+/// The dump that goes with `snapshot` is in place, and on disk.
+pub fn installed(snapshot: SnapshotId) {
+    unfinished::ended(snapshot);
+    if let Some(tier) = crate::tier::store() {
+        tier.installed(snapshot);
+    }
+}
+
+/// Tell `each` of the key and the series of every time series on disk in `store`. They
+/// are read for it and stay where they are. An error if one cannot be.
+pub fn series_on_disk(
+    store: &store::Store,
+    mut each: impl FnMut(&[u8], &TsInner),
+) -> io::Result<()> {
+    if crate::tier::store().is_none() {
+        return Ok(());
+    }
+    let mut series = Vec::new();
+    for (at, db) in store.iter().enumerate() {
+        for shard in db.iter() {
+            for entry in crate::read_lock!(shard).entries() {
+                if let ValueRef::OnDisk(disk) = entry.value()
+                    && disk.at().kind == Kind::TimeSeries
+                {
+                    series.push(Captured::new(&entry, at));
+                }
+            }
+        }
+    }
+    promote::read_each(&series, None, |one, value| {
+        if let KiviDBValue::TimeSeries(series) = value {
+            each(one.entry().key(), &series.read());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file that does not keep up holds up who lays the places out: no more than its
+    /// queue is in memory.
+    #[test]
+    fn places_wait_for_their_file() {
+        let stalled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let spill = Spill {
+            stalled: Some(stalled.clone()),
+            ..places_spill()
+        };
+        let goes_on = crate::cpus::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            stalled.store(false, std::sync::atomic::Ordering::Release);
+        });
+        let mut stream = SpillStream::default();
+        let mut out = SpillingBuf::new(Some((&spill, 0, &mut stream)));
+        let some = vec![7; spill.part / 2];
+        for _ in 0..6 * spill.queue {
+            out.write_all(&some).unwrap();
+        }
+        let (part, _) = out.finish().unwrap();
+        let held = part
+            .pieces
+            .iter()
+            .filter(|piece| matches!(piece, Piece::Held(_)));
+        assert_eq!(
+            (held.count(), part.len()),
+            (0, 6 * spill.queue * some.len())
+        );
+        goes_on.join().unwrap();
     }
 }

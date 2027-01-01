@@ -1312,6 +1312,11 @@ struct StreamGroup {
     /// come out in that order, that of their first documents written,
     /// whatever the order the documents are read in.
     first: u64,
+    /// Where the group was first met, by document id, if it was counted
+    /// from postings ([`StreamGroups::add_counted`]); else 0. Groups whose
+    /// first documents are numbered alike come in this order, then in the
+    /// one they were made in.
+    met: u32,
 }
 
 /// A query's first `GROUPBY`, run as the documents are read: see above.
@@ -1411,6 +1416,50 @@ impl StreamGroups {
         None
     }
 
+    /// The property grouped by, if it is the only one, a NUMERIC field, and
+    /// every reducer is a `COUNT`: then how many documents hold each number
+    /// is all the groups need, and postings know it without the documents.
+    pub fn counts_by_number(&self) -> Option<&str> {
+        match (self.props.as_slice(), self.numeric_props.as_slice()) {
+            ([prop], [true])
+                if self
+                    .reducers
+                    .iter()
+                    .all(|r| matches!(Running::new(&r.func), Some(Running::Count))) =>
+            {
+                Some(prop)
+            }
+            _ => None,
+        }
+    }
+
+    /// The group of the `members` documents that hold the number `x`, the
+    /// first of them written numbered `first`, the least id among them
+    /// `met`. Only where [`Self::counts_by_number`], and once for a number,
+    /// before any document of it is [added](Self::add).
+    pub fn add_counted(&mut self, x: f64, members: usize, first: u64, met: u32) {
+        let held = number_key_bytes(x);
+        let text = std::str::from_utf8(&held).unwrap_or("");
+        let Self {
+            reducers,
+            hasher,
+            index,
+            groups,
+            ..
+        } = self;
+        let g = groups.len() as u32;
+        groups.push(StreamGroup {
+            key: Box::new([Box::from(text)]),
+            members,
+            running: reducers.iter().map(|_| Running::Count).collect(),
+            first,
+            met,
+        });
+        index.insert_unique(Self::hash(hasher, std::iter::once(text)), g, |&g| {
+            Self::hash(hasher, groups[g as usize].key.iter().map(|k| &**k))
+        });
+    }
+
     fn hash<'a>(hasher: &ahash::RandomState, parts: impl Iterator<Item = &'a str>) -> u64 {
         use std::hash::{BuildHasher, Hasher};
         let mut h = hasher.build_hasher();
@@ -1422,11 +1471,13 @@ impl StreamGroups {
     }
 
     /// A document into its group: `value(name)` is what its row would hold
-    /// under `name`, and `number` the number of its last write.
+    /// under `name`, `number` the number of its last write, and `met` its id
+    /// where groups are counted from postings too (see [`StreamGroup::met`]).
     #[inline]
     pub fn add<'a>(
         &mut self,
         number: u64,
+        met: u32,
         value: impl Fn(&str) -> Option<std::borrow::Cow<'a, str>>,
     ) {
         let Self {
@@ -1493,6 +1544,7 @@ impl StreamGroups {
                         .map(|r| Running::new(&r.func).unwrap_or(Running::Count))
                         .collect(),
                     first: number,
+                    met,
                 });
                 let g = (groups.len() - 1) as u32;
                 index.insert_unique(hash, g, |&g| {
@@ -1504,6 +1556,7 @@ impl StreamGroups {
         let group = &mut groups[at];
         group.members += 1;
         group.first = group.first.min(number);
+        group.met = group.met.min(met);
         for (at, (reducer, running)) in reducers.iter().zip(group.running.iter_mut()).enumerate() {
             if matches!(running, Running::Count) {
                 continue;
@@ -1535,7 +1588,7 @@ impl StreamGroups {
         } = self;
         // In the order of their first documents written (stable: groups of
         // documents numbered alike keep the order they were met in).
-        groups.sort_by_key(|group| group.first);
+        groups.sort_by_key(|group| (group.first, group.met));
         groups
             .into_iter()
             .map(|group| {
@@ -1974,7 +2027,7 @@ mod tests {
             assert!(!cut);
             let mut stream = StreamGroups::plan(&cmd, 3).expect(line);
             for (number, doc) in docs.iter().enumerate() {
-                stream.add(number as u64, |name| {
+                stream.add(number as u64, 0, |name| {
                     doc.get(name).map(|text| text.as_str().into())
                 });
             }
@@ -2030,7 +2083,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect();
-                stream.add(number, |name| {
+                stream.add(number, 0, |name| {
                     doc.get(name).map(|text| text.as_str().into())
                 });
             }
@@ -2040,6 +2093,56 @@ mod tests {
                 .map(|row| row["g"].clone())
                 .collect();
             assert_eq!(groups, ["b", "a", "c"], "{line}");
+        }
+    }
+
+    /// Groups made of counts by number are those of adding each document,
+    /// and one added after goes into the group its number has.
+    #[test]
+    fn counted_groups_are_those_of_adding_each_document() {
+        let cmd = words("i q GROUPBY 1 @x REDUCE COUNT 0 AS n");
+        let numeric: ahash::AHashSet<String> = ["x".to_string()].into_iter().collect();
+        let plan = || StreamGroups::plan(&cmd, 2).unwrap().with_numeric(&numeric);
+        let mut each = plan();
+        for (id, (number, x)) in [
+            (7, "0"),
+            (7, "-0"),
+            (3, "1.50"),
+            (9, "0"),
+            (7, "1.5"),
+            (7, "z"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            each.add(number, id as u32, |_| Some(x.into()));
+        }
+        let mut counted = plan();
+        assert_eq!(counted.counts_by_number(), Some("x"));
+        counted.add_counted(1.5, 1, 3, 2);
+        counted.add_counted(-0.0, 1, 7, 1);
+        counted.add_counted(0.0, 2, 7, 0);
+        counted.add(7, 5, |_| Some("z".into()));
+        counted.add(7, 4, |_| Some(" 1.5".into()));
+        let rows = counted.finish();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows, each.finish());
+
+        // Not by a field that is no number, by two, or with more than a count.
+        assert!(
+            StreamGroups::plan(&cmd, 2)
+                .unwrap()
+                .counts_by_number()
+                .is_none()
+        );
+        for line in [
+            "i q GROUPBY 2 @x @x REDUCE COUNT 0",
+            "i q GROUPBY 1 @x REDUCE MAX 1 @x",
+        ] {
+            let stream = StreamGroups::plan(&words(line), 2)
+                .unwrap()
+                .with_numeric(&numeric);
+            assert!(stream.counts_by_number().is_none(), "{line}");
         }
     }
 

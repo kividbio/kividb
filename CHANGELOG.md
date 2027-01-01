@@ -316,6 +316,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only `S`, `T`, `I` or `V` before upgrading.
 - **Errors of `TS.*` start with `ERR TSDB:`**, as in Redis 8.12, `TS.GET` of a
   key that is not there is one, and `TS.QUERYINDEX` answers a set in RESP3.
+- **`FT.AGGREGATE ... GROUPBY 1 @number REDUCE COUNT 0` counts from the
+  index (part of #1227).** Grouped by one NUMERIC field of an index on
+  hashes, with no reducer but `COUNT`, the documents a query matches are
+  counted from the numbers the index holds, where each one's hash was read.
+  Over #1227's 2,000,000 hashes it takes 13 ms, from 945, and 7 ms, from
+  363, over `@age:[20 40]` (Apple M3 Pro, `--threads 4`); the other clients
+  of its thread wait that much less. Only documents without a number in
+  the field are read. The reply is the same, and so are the other
+  reducers, whose documents are read as before, as they are while a hash
+  of the index has fields with a time to live.
 
 ## [1.3.3] - 2027-01-01
 
