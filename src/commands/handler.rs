@@ -1172,6 +1172,10 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
         );
     }
 
+    if !inner_write {
+        publish_to_replicas(ctx, name2, &result);
+    }
+
     // A write that changed nothing — a pop that took nothing, a `PERSIST`
     // that answered 0 — is not sent, not counted, and a `WATCH` on its keys
     // holds (`changed_nothing`).
@@ -4219,16 +4223,25 @@ fn side_effects(ctx: &Ctx, name: &str, result: &[u8], writes_operation: bool) {
         notify_failed_bf_write(ctx);
     }
 
-    // ── PUBLISH reaches replicas' subscribers too ───────────────────────────
-    // Not a write — nothing is stored, and it never goes to the AOF — but
-    // Redis propagates it so a client subscribed on a replica receives what
-    // was published on the master. The byte count is in the offset like any
-    // other stream content.
-    // In cluster mode the bus forwards it to every node instead, replicas
-    // included (see `commands::pubsub`), so it is one or the other.
-    // `SPUBLISH` as well: standalone, a shard channel is a channel (#161).
-    if !writes_operation
-        && matches!(name, "PUBLISH" | "SPUBLISH")
+    if !writes_operation {
+        publish_to_replicas(ctx, name, result);
+    }
+
+    track(ctx, name, result, is_mutating_ok_write, writes_operation);
+}
+
+/// `PUBLISH` reaches replicas' subscribers too, from a client, a transaction
+/// or a script. Not a write — nothing is stored, and it never goes to the AOF
+/// — but Redis propagates it so a client subscribed on a replica receives what
+/// was published on the master. The byte count is in the offset like any
+/// other stream content.
+///
+/// In cluster mode the bus forwards it to every node instead, replicas
+/// included (see `commands::pubsub`), so it is one or the other. `SPUBLISH`
+/// as well: standalone, a shard channel is a channel (#161).
+#[inline]
+fn publish_to_replicas(ctx: &Ctx, name: &str, result: &[u8]) {
+    if matches!(name, "PUBLISH" | "SPUBLISH")
         && !ctx.cluster.enabled
         && !ctx.apply_replication
         && !ctx.repl_state.is_slave()
@@ -4240,8 +4253,6 @@ fn side_effects(ctx: &Ctx, name: &str, result: &[u8], writes_operation: bool) {
         // In a transaction or a script, after the writes made before it.
         replication::propagate_in_order(ctx.repl_state, ctx.hub_tx, payload);
     }
-
-    track(ctx, name, result, is_mutating_ok_write, writes_operation);
 }
 
 /// Client-side caching: what a command that has just run means for the
