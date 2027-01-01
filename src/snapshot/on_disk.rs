@@ -32,7 +32,7 @@ impl Turn {
     /// held, nor are writes. A caller inside a write does not wait, as the one
     /// before may be waiting for that write to end: an error then.
     pub fn take(kind: CaptureKind) -> io::Result<Turn> {
-        let Some(tier) = crate::tier::store().filter(|tier| tier.takes_captures()) else {
+        let Some(tier) = crate::tier::store() else {
             return Ok(Turn(None));
         };
         if let Some(turn) = tier.try_capture(kind)? {
@@ -50,36 +50,19 @@ impl Turn {
     }
 }
 
-/// What a run of shards has on disk, as captured.
-pub(super) enum Kept {
-    /// Under a [`Turn`]: the entries are enough.
-    Held(Vec<store::EntryRef>),
-    /// Without one, each with its record held.
-    Pinned(Vec<Captured>),
-}
+/// What a run of shards has on disk, as captured under a [`Turn`]: the entries are
+/// enough.
+#[derive(Default)]
+pub(super) struct Kept(Vec<store::EntryRef>);
 
 impl Kept {
-    pub(super) fn new(turn: bool) -> Kept {
-        match turn {
-            true => Kept::Held(Vec::new()),
-            false => Kept::Pinned(Vec::new()),
-        }
-    }
-
-    /// `entry`, of the database at place `db`, whose shard is locked.
-    pub(super) fn push(&mut self, entry: &store::EntryView<'_>, db: usize) {
-        match self {
-            Kept::Held(kept) => kept.push(entry.hold()),
-            Kept::Pinned(kept) => kept.push(Captured::new(entry, db)),
-        }
+    pub(super) fn push(&mut self, entry: &store::EntryView<'_>) {
+        self.0.push(entry.hold());
     }
 
     /// What the vector takes.
     pub(super) fn bytes(&self) -> usize {
-        match self {
-            Kept::Held(kept) => kept.capacity() * size_of::<store::EntryRef>(),
-            Kept::Pinned(kept) => kept.capacity() * size_of::<Captured>(),
-        }
+        self.0.capacity() * size_of::<store::EntryRef>()
     }
 
     /// About what its keys and values take in an image.
@@ -87,11 +70,14 @@ impl Kept {
         let of = |entry: &store::EntryRef| {
             entry.key().len() + entry.disk().map_or(0, |at| at.len as usize) + 9
         };
-        match self {
-            Kept::Held(kept) => kept.iter().map(of).sum(),
-            Kept::Pinned(kept) => kept.iter().map(|one| of(one.entry())).sum(),
-        }
+        self.0.iter().map(of).sum()
     }
+}
+
+/// Why a capture fails that meets a value on disk and has no turn: the storage tier was
+/// opened after it was to take one.
+pub(super) fn no_turn() -> io::Error {
+    io::Error::other("a value is on disk, and the snapshot has no turn at the storage tier")
 }
 
 /// The keys on disk of one database.
@@ -139,7 +125,6 @@ struct Places {
     count: usize,
     /// The database's identity at the capture.
     identity: u16,
-    pinned: Vec<Vec<Captured>>,
 }
 
 /// Where the places go. Writes go on meanwhile: whoever lays them out waits for the file,
@@ -171,20 +156,13 @@ pub(super) fn resolve(
         let mut out = SpillingBuf::new(Some((&spill, 0, &mut stream)));
         for part in db.parts {
             let bytes = part.bytes();
-            let entries = match part {
-                Kept::Held(entries) => entries,
-                Kept::Pinned(pinned) => {
-                    of_db.pinned.push(pinned);
-                    continue;
-                }
-            };
-            let (tier, turn) = crate::tier::store()
-                .zip(turn.0.as_ref())
-                .expect("entries held without a turn");
-            for (n, entry) in entries.into_iter().enumerate() {
+            for (n, entry) in part.0.into_iter().enumerate() {
                 if n % RESOLVED_AT_ONCE == 0 {
                     still_wanted(wanted)?;
                 }
+                let (tier, turn) = crate::tier::store()
+                    .zip(turn.0.as_ref())
+                    .ok_or_else(no_turn)?;
                 let disk = entry.disk().expect("a value on disk");
                 let at = tier.resolve(turn, disk.extent)?;
                 write_located(&mut out, &entry, at, disk)?;
@@ -322,43 +300,10 @@ impl Located {
     }
 }
 
-/// A key whose record is to be read, wherever that is known from.
-trait ToRead {
-    fn key(&self) -> &[u8];
-    fn blessed(&self) -> bool;
-    fn expires(&self) -> Option<u64>;
-    /// Its record's length.
-    fn bytes(&self) -> usize;
-    /// Begin to read the record.
-    fn begin(&self) -> Completion<Buf>;
-}
-
-impl ToRead for Captured {
-    fn key(&self) -> &[u8] {
-        self.entry().key()
-    }
-
-    fn blessed(&self) -> bool {
-        self.entry().blessed()
-    }
-
-    fn expires(&self) -> Option<u64> {
-        self.entry().expires()
-    }
-
-    fn bytes(&self) -> usize {
-        self.on_disk_len()
-    }
-
-    fn begin(&self) -> Completion<Buf> {
-        self.read()
-    }
-}
-
 /// A key of a capture, the capture, and the identity of the key's database.
 struct OfCapture<'a>(Located, &'a tier_store::Resolved, u16);
 
-impl ToRead for OfCapture<'_> {
+impl OfCapture<'_> {
     fn key(&self) -> &[u8] {
         &self.0.key
     }
@@ -466,7 +411,6 @@ impl Resolved {
             located,
             count,
             identity,
-            pinned,
         } = std::mem::take(&mut self.dbs[db]);
         if count > 0 {
             let capture = self.capture.as_ref().expect("places without a capture");
@@ -475,11 +419,6 @@ impl Resolved {
             let keys =
                 (0..count).map(|_| Ok(OfCapture(Located::read(&mut from)?, capture, identity)));
             write_records(out, keys, wanted, &mut timed)?;
-        }
-        for part in pinned {
-            let bytes = part.capacity() * size_of::<Captured>();
-            write_records(out, part.into_iter().map(Ok), wanted, &mut timed)?;
-            not_counted.release(bytes);
         }
         Ok(())
     }
@@ -491,9 +430,9 @@ const RECORD_BYTES_AT_ONCE: usize = 8 << 20;
 
 /// A record is read once, and what it cannot give fails the snapshot: one without
 /// the key would say that it is not there.
-fn write_records<K: ToRead>(
+fn write_records<'a>(
     out: &mut impl Write,
-    mut left: impl Iterator<Item = io::Result<K>>,
+    mut left: impl Iterator<Item = io::Result<OfCapture<'a>>>,
     wanted: Option<&Wanted>,
     timed: &mut impl FnMut(&[u8], u64),
 ) -> io::Result<()> {

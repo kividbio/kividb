@@ -149,11 +149,6 @@ macro_rules! with_capture {
 }
 
 impl Store {
-    /// Whether it has [`Captures`].
-    pub fn takes_captures(&self) -> bool {
-        true
-    }
-
     /// Whether what it publishes outlasts the process, so that a dump may name it:
     /// a start opened it at a [`Place`], where the next one looks for it.
     pub fn keeps_snapshots(&self) -> bool {
