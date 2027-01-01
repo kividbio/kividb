@@ -249,11 +249,12 @@ impl TierDir {
     /// sync of that. Gives the snapshot's number, which is higher than that of any
     /// published before: one is published at a time.
     ///
-    /// `named` is called with the number once the directory has its name. An error
-    /// after that leaves it to the disk which name a start finds.
+    /// `named` is called with the number once the directory has its name, or may
+    /// have it. An error after that leaves it to the disk which name a start finds.
     pub fn publish_capture(
         &self,
         capture: &CaptureDir,
+        last_id: u32,
         segments: Vec<(u64, u32)>,
         named: impl FnOnce(u64),
     ) -> io::Result<u64> {
@@ -263,6 +264,7 @@ impl TierDir {
             tier_id: self.tier_id,
             seed: self.seed,
             number,
+            last_id,
             segments,
         }
         .encode()?;
@@ -276,7 +278,20 @@ impl TierDir {
         // its sync.
         let _numbers = self.numbers.lock();
         let dir = &self.dir.0;
-        step("snapshot rename", || Ok(renameat(dir, &temp, dir, &name)?))?;
+        let renamed = step("snapshot rename", || Ok(renameat(dir, &temp, dir, &name)?));
+        if let Err(e) = renamed {
+            // It can have been done all the same, as a server of files may answer.
+            let found = step("snapshot look", || {
+                match statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(Errno::NOENT) => Ok(false),
+                    found => Ok(found.map(|_| true)?),
+                }
+            });
+            if found.unwrap_or(true) {
+                named(number);
+            }
+            return Err(e);
+        }
         named(number);
         step("snapshot sync dir", || dir.sync_all())?;
         Ok(number)
@@ -322,11 +337,11 @@ impl TierDir {
 
     /// The segments of a snapshot, open, each with the end of its records. They
     /// are the files in its own directory: one of the same name here that is
-    /// another file, or that is gone, is linked anew.
+    /// another file, or that is gone, is linked anew. And the highest id it names.
     ///
     /// `NotFound` when there is no such snapshot, `InvalidData` when a file that
     /// it needs is not there or not the one it was.
-    pub(super) fn open_snapshot(&self, number: u64) -> io::Result<Vec<SnapshotSegment>> {
+    pub(super) fn open_snapshot(&self, number: u64) -> io::Result<(Vec<SnapshotSegment>, u32)> {
         let (snapshot, _) = snapshot_names(number);
         let dir = self.dir.open(&snapshot, DIRECTORY)?;
         let named = |name: &str, e| of(&format!("{snapshot}/{name}"), e);
@@ -341,12 +356,17 @@ impl TierDir {
                 .map_err(|e| named(&name, e))?;
             segments.push(opened);
         }
-        Ok(segments)
+        Ok((segments, manifest.last_id))
     }
 
     fn read_manifest(&self, dir: &File, number: u64) -> io::Result<Manifest> {
         let mut file = open_at(dir, MANIFEST, EXISTING).map_err(missing)?;
-        let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+        let len = file.metadata()?.len();
+        // A tier has no more segments than it gave out numbers.
+        if len > Manifest::longest(self.numbers.lock().limit) {
+            return Err(invalid("it is longer than one of this tier can be"));
+        }
+        let len = usize::try_from(len).map_err(io::Error::other)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len)?;
         Read::by_ref(&mut file)
@@ -564,7 +584,10 @@ const NO_IDENTITY: &str = "the directory holds segments but no identity file";
 pub(super) fn step<T>(_name: &'static str, run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     #[cfg(test)]
     tests::fail_at(_name)?;
-    run()
+    let done = run();
+    #[cfg(test)]
+    tests::fail_after(_name)?;
+    done
 }
 
 /// The directory, with an exclusive lock on it. The system lets go of the
@@ -818,6 +841,18 @@ pub(super) mod tests {
             return Err(io::Error::other(step));
         }
         Ok(())
+    }
+
+    /// For a step that is done and gives an error: its name after `after `.
+    pub(super) fn fail_after(step: &'static str) -> io::Result<()> {
+        let failing = FAILING.get();
+        let mut after = failing
+            .iter()
+            .filter_map(|name| name.strip_prefix("after "));
+        match after.any(|name| name == step) {
+            true => Err(io::Error::other(step)),
+            false => Ok(()),
+        }
     }
 
     /// Has `hook` called before each step of `run` on this thread.

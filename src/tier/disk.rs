@@ -53,6 +53,28 @@ pub struct Options {
 const MOST_WAITING: usize = 16 << 10;
 
 impl Options {
+    /// Every segment in use has its file open, so that no read waits for one to be
+    /// opened. An error when the system does not let the process have as many.
+    fn reserve_files(&self, found: usize) -> io::Result<()> {
+        let files = self.open_files(found);
+        crate::client_registry::reserve_tier_files(files).map_err(|e| {
+            io::Error::other(format!(
+                "the storage tier can have {files} files open, by its bound on disk: {e}"
+            ))
+        })
+    }
+
+    /// The files a tier of this size has open at the most: one for each segment, and
+    /// some for its directory, the captures' and a segment being made. Those of a
+    /// load that goes past the bound are not among them. A segment that a start
+    /// found can be short, so there can be more of them: `found` are there.
+    fn open_files(&self, found: usize) -> usize {
+        const OTHERS: usize = 32;
+        let segments = self.most_disk_bytes / u64::from(self.segment_len.max(1));
+        let segments = usize::try_from(segments).unwrap_or(usize::MAX);
+        segments.max(found).saturating_add(OTHERS)
+    }
+
     /// The sizes are provisional.
     pub fn new(most_disk_bytes: u64) -> Self {
         Options {
@@ -111,6 +133,7 @@ impl DiskStore {
         spawn: impl Fn(&str, Run) -> io::Result<JoinHandle<()>>,
     ) -> io::Result<Self> {
         let dir = std::sync::Arc::new(dir);
+        options.reserve_files(0)?;
         let (records, events) = Self::records(&dir, options, Box::new(may_grow))?;
         Self::run(dir, records, events, options.reads, 0, spawn)
     }
@@ -358,6 +381,8 @@ struct Found {
     /// Those the snapshot names, by their numbers. They are kept here: no slot
     /// may point to one yet.
     segments: HashMap<u64, Arc<Segment>>,
+    /// The highest id the snapshot names.
+    last_id: u32,
     /// The files that no start needs, for [`Segments::leave`].
     leftovers: Vec<(u64, Arc<Charge>)>,
     captures: Vec<LinkedDir>,
@@ -1124,7 +1149,7 @@ mod tests {
         segment_len: 1024,
         batch_len: 256,
         align: 64,
-        most_disk_bytes: 1 << 40,
+        most_disk_bytes: 1 << 20,
         reads: ReadLimits {
             threads: 8,
             admitted: 8,

@@ -598,7 +598,7 @@ A crash before step 3 completes can lose links that were made, so a rename befor
 
 **Snapshot installation (engine).** After step 5 the engine installs the snapshot file that names the directory, as `install_dump` installs `dump.kdb` today: the generation file, a directory sync, the rename, and a final directory sync ([details §7](tiered-storage-disk-specification.md#7-mapping-onto-the-current-checkpoint)). A checkpoint is **installed** once its directory is published and that final sync has returned, every step without an error. The engine then calls `installed(snapshot)`. Until then a start may still choose an earlier snapshot.
 
-**An unknown outcome.** If a rename succeeded, the directory's or the dump's, and the sync after it failed, a start may find either snapshot. Two things do not settle it:
+**An unknown outcome.** If a rename succeeded, the directory's or the dump's, and the sync after it failed, a start may find either snapshot. So it is when the directory's rename gives an error and its new name is there, or cannot be looked for. Two things do not settle it:
 - **A later directory sync that succeeds.** Linux reports a failed writeback once, and a sync after that can succeed even if the rename never reached the disk.
 - **A start that loads one of the candidates.** After a crash of the process alone, a start reads the new dump from the page cache, whether or not its rename has reached the disk. If power then fails, the next start can find the dump before it. The tier can be on another filesystem than the dump, with nothing that orders the two, so removing the older directory in between could reach the disk first.
 

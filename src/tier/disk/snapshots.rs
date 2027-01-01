@@ -19,6 +19,7 @@ use crate::tier::sync::{Arc, RwLock};
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 
 /// Where a tier is, and how it is to be opened.
@@ -46,6 +47,8 @@ struct Capture {
     records: Arc<Records>,
     dir: std::sync::Arc<TierDir>,
     links: RwLock<Links>,
+    /// The highest id resolved.
+    last_id: AtomicU32,
 }
 
 #[derive(Default)]
@@ -117,6 +120,7 @@ impl DiskStore {
                 records: self.records.clone(),
                 dir: self.dir.clone(),
                 links: RwLock::new(Links::default()),
+                last_id: AtomicU32::new(0),
             },
         })
     }
@@ -141,6 +145,10 @@ impl Captures for DiskStore {
         };
         if offset >= capture.capture.link(&segment)? {
             return Err(invalid("a capture names a record that is not synced"));
+        }
+        let last_id = &capture.capture.last_id;
+        if last_id.load(Relaxed) < extent.0 {
+            last_id.fetch_max(extent.0, Relaxed);
         }
         Ok(Location {
             segment: segment.header().number,
@@ -189,7 +197,8 @@ impl Captures for DiskStore {
         let dir = links.dir.as_ref().expect("it was made above");
 
         let _one = self.records.publishing.lock();
-        let number = self.dir.publish_capture(dir, segments, |number| {
+        let last_id = capture.last_id.load(Relaxed);
+        let number = self.dir.publish_capture(dir, last_id, segments, |number| {
             // From here on a start may find it, whatever comes next.
             let _files = links.charges();
             let snapshot = LinkedDir { number, _files };
@@ -262,8 +271,11 @@ impl Restart for DiskStore {
             let e = format!("the tier's directory does not have the dump's snapshot {number}");
             return Err(io::Error::new(io::ErrorKind::NotFound, e));
         }
+        // The snapshot names as many segments as its directory links at the most.
+        let linked = snapshot.map(|snapshot| dir.files_of(snapshot.number, true));
+        options.reserve_files(linked.transpose()?.map_or(0, |files| files.len()))?;
         let named = snapshot.map(|snapshot| dir.open_snapshot(snapshot.number));
-        let named = named.transpose()?.unwrap_or_default();
+        let (named, last_id) = named.transpose()?.unwrap_or_default();
 
         let dir = std::sync::Arc::new(dir);
         let (records, events) = Self::records(&dir, options, may_grow)?;
@@ -272,7 +284,10 @@ impl Restart for DiskStore {
             records: &records,
             charges: HashMap::new(),
         };
-        let mut found = Found::default();
+        let mut found = Found {
+            last_id,
+            ..Found::default()
+        };
         let mut longest = 0;
         for segment in named {
             let charge = files.charge(segment.inode, segment.len.into())?;
@@ -313,12 +328,20 @@ impl Restart for DiskStore {
             debug_assert!(false, "bind() after bound()");
             return Err(invalid("an id is bound after the start"));
         };
+        // Before the table is made as large as it says.
+        if extent.0 > found.last_id {
+            return Err(invalid("the snapshot names no id as high as that"));
+        }
         let segment = found.segments.get(&at.segment);
         let segment = segment.ok_or_else(|| invalid("the snapshot has no such segment"))?;
         segment.bind_record(at.offset, len)?;
         let records = &self.records;
         let place = segment.place(at.offset);
-        records.table.bind(extent, place, &records.may_grow)
+        let bound = records.table.bind(extent, place, &records.may_grow);
+        if bound.is_err() {
+            segment.remove_record(len);
+        }
+        bound
     }
 
     fn bound(&self) {
@@ -366,7 +389,7 @@ mod tests {
         segment_len: 1024,
         batch_len: 256,
         align: 64,
-        most_disk_bytes: 1 << 40,
+        most_disk_bytes: 1 << 20,
         reads: ReadLimits {
             threads: 4,
             admitted: 4,
@@ -675,6 +698,90 @@ mod tests {
                 bind_all(&store, &[(a, of_third[0], 1, ALONE)]);
             }
         }
+    }
+
+    /// The rename is done, or may be, and gives an error: the directory keeps its
+    /// room, and goes with the next snapshot.
+    #[test]
+    fn a_rename_that_fails_and_is_done_is_an_unknown_outcome() {
+        for (steps, snapshots) in [
+            (["after snapshot rename"; 2], 2),
+            (["after snapshot rename", "snapshot look"], 2),
+            (["snapshot rename"; 2], 1),
+        ] {
+            let path = tempfile::tempdir().unwrap();
+            let store = create(path.path());
+            let [a, b] = [1, 2].map(|key| append(&store, key, ALONE));
+            let (first, at) = publish(&store, &[a]);
+            store.installed(first);
+            let (capture, of_both) = resolve(&store, CaptureKind::Checkpoint, &[a, b]);
+            let failed = with_failing(steps, || store.publish(capture));
+            assert_eq!(failed.unwrap_err().to_string(), "snapshot rename");
+            assert_eq!(store.stats().snapshots, snapshots, "{steps:?}");
+            assert_eq!(dirs(path.path()).len() as u64, snapshots, "{steps:?}");
+            // Only what failed has it by then.
+            store.release(b, ALONE);
+            append(&store, 3, ALONE);
+            let name = path.path().join(format!("seg-{}.dat", of_both[1].segment));
+            until("its own name goes", || {
+                !name.exists() && store.stats().disk_bytes == file_bytes(path.path())
+            });
+            let image = image(path.path(), "--preserve=links");
+            let store_of_first = start(image.path(), Some(first)).unwrap();
+            bind_all(&store_of_first, &[(a, at[0], 1, ALONE)]);
+            let (third, _) = publish(&store, &[a]);
+            store.installed(third);
+            assert_eq!(dirs(path.path()), [format!("snap-{}", third.number)]);
+            assert_eq!(store.stats().disk_bytes, file_bytes(path.path()));
+        }
+    }
+
+    #[test]
+    fn a_manifest_longer_than_any_is_not_read() {
+        let path = tempfile::tempdir().unwrap();
+        let store = create(path.path());
+        let (snapshot, _) = publish(&store, &[]);
+        drop(store);
+        let manifest = format!("snap-{}/manifest", snapshot.number);
+        let file = fs::File::options()
+            .write(true)
+            .open(path.path().join(manifest));
+        // It takes no space: only its length is wrong.
+        file.unwrap().set_len(3 << 30).unwrap();
+        let e = refused(start(path.path(), Some(snapshot)));
+        assert_eq!(e.kind(), InvalidData);
+        assert!(
+            e.to_string().contains("longer than one of this tier"),
+            "{e}"
+        );
+    }
+
+    /// More files than the system gives any process.
+    #[test]
+    fn a_tier_that_could_open_too_many_files_is_refused() {
+        let path = tempfile::tempdir().unwrap();
+        let options = Options {
+            most_disk_bytes: 1 << 60,
+            ..SMALL
+        };
+        // In a process of its own: what it reserves stays reserved.
+        const CHILD: &str = "KIVIDB_TIER_FILES_TEST_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let dir = TierDir::create(path.as_ref()).unwrap();
+            let e = DiskStore::new(dir, options, |_| true).err().unwrap();
+            assert!(e.to_string().contains("ulimit -n"), "{e}");
+            assert!(names(path.as_ref()).is_empty());
+            return;
+        }
+        let name = "tier::disk::snapshots::tests::a_tier_that_could_open_too_many_files_is_refused";
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact"])
+            .env(CHILD, path.path())
+            .stdout(std::process::Stdio::null())
+            .status();
+        assert!(child.unwrap().success());
+        assert_eq!(SMALL.open_files(0), 1024 + 32);
+        assert_eq!(SMALL.open_files(2000), 2032);
     }
 
     #[test]
@@ -993,6 +1100,7 @@ mod tests {
         let store = fresh();
         store.bind(ids[0], at[0], 200).unwrap();
         refused(store.bind(ids[0], at[1], 200));
+        assert_eq!(store.stats().records, 1, "what is refused does not count");
         // One record for several ids: more than there is.
         drop(store);
         let store = fresh();
@@ -1001,11 +1109,10 @@ mod tests {
         // By the id it had, and read by it.
         drop(store);
         let store = fresh();
-        let swapped = [(ids[0], at[1], 2, 200), (ExtentId(70_000), at[0], 1, 200)];
-        bind_all(&store, &swapped);
-        store.release(ExtentId(70_000), 200);
-        let one = store.stats().table_bytes;
-        until("the chunk is returned", || store.stats().table_bytes <= one);
+        for id in [ids[2].0 + 1, 70_000, u32::MAX] {
+            refused(store.bind(ExtentId(id), at[0], 200));
+        }
+        bind_all(&store, &[(ids[0], at[1], 2, 200), (ids[2], at[0], 1, 200)]);
     }
 
     #[test]
@@ -1037,20 +1144,34 @@ mod tests {
         let store = create(path.path());
         let stop = store.records.sync_stop.clone();
         let hour = Duration::from_secs(3600);
-        let record = |key, payload| Record { key_hash: key, db: 1, kind: 1, payload };
+        let record = |key, payload| Record {
+            key_hash: key,
+            db: 1,
+            kind: 1,
+            payload,
+        };
         let [a, b] = [1, 2].map(|key| append(&store, key, 100));
         // In the same segment, after what is synced: written, and its sync fails.
         let bytes = payload(3, 100);
         let lost = store.append(record(3, &bytes)).unwrap();
         let (segment, at) = store.records.hold(lost).unwrap();
-        let batch = store.records.open.lock().batch.take().map(|mut b| { b.close(); b });
+        let batch = store.records.open.lock().batch.take().map(|mut b| {
+            b.close();
+            b
+        });
         batch.unwrap().write().unwrap();
         assert!(segment.awaits_sync(at));
-        with_failing(["segment data sync"; 2], || segment.sync(|| stop.sync_failed())).unwrap_err();
+        with_failing(["segment data sync"; 2], || {
+            segment.sync(|| stop.sync_failed())
+        })
+        .unwrap_err();
         drop(segment);
         assert!(store.stats().demotion_stopped);
         stop.set_left(hour);
-        assert_eq!(store.append(record(4, &bytes)).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            store.append(record(4, &bytes)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
 
         let (first, of_first) = publish(&store, &[a, b]);
         store.installed(first);
@@ -1058,7 +1179,10 @@ mod tests {
         {
             let image = image(path.path(), "--preserve=links");
             let store = start(image.path(), Some(first)).unwrap();
-            bind_all(&store, &[(a, of_first[0], 1, 100), (b, of_first[1], 2, 100)]);
+            bind_all(
+                &store,
+                &[(a, of_first[0], 1, 100), (b, of_first[1], 2, 100)],
+            );
             assert!(!store.stats().demotion_stopped);
             append(&store, 9, 100);
         }
@@ -1081,8 +1205,14 @@ mod tests {
         check(&store, retry, 4, 100);
         drop(store);
         let other = image(path.path(), "--preserve=links");
-        bind_all(&start(other.path(), Some(second)).unwrap(), &[(a, at[0], 1, 100), (b, at[1], 2, 100)]);
-        bind_all(&start(path.path(), Some(third)).unwrap(), &[(a, of_third[0], 1, 100), (retry, of_third[1], 4, 100)]);
+        bind_all(
+            &start(other.path(), Some(second)).unwrap(),
+            &[(a, at[0], 1, 100), (b, at[1], 2, 100)],
+        );
+        bind_all(
+            &start(path.path(), Some(third)).unwrap(),
+            &[(a, of_third[0], 1, 100), (retry, of_third[1], 4, 100)],
+        );
     }
 
     /// Random calls against the plain rules, with ends of the process among them.

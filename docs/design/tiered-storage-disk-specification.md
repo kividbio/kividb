@@ -137,7 +137,7 @@ The replica applier follows the same rule.
 | `<tier>/identity` | Tier id (16 bytes), record-hash seed (8 bytes), segment-number limit (u64, exclusive), format version, CRC32C | For the life of the tier. Written under a temporary name, synced and renamed into place, and its directory synced, before the first segment exists, and again each time the limit is raised by 1,024. The tier id and seed never change (Accepted) |
 | `<tier>/seg-<number>.dat` | Segment header and record batches | No slot points into it, no pin is held, and compaction does not hold it; then the tier unlinks it. Other links keep the file |
 | `<tier>/capture-<number>.tmp/`, `<tier>/snap-<number>/` | A capture's directory, and a snapshot's. One hard link per segment the capture named; a snapshot's directory also holds its manifest | A snapshot's: until the engine reports a later checkpoint installed (`installed`, design §10.4). A full sync's or backup's: until it ends, and at start |
-| Manifest (in a snapshot's directory) | Tier id, seed, format, the snapshot's number, each segment the snapshot names with its number and its logical end, CRC32C (§2.1.1) | With its directory |
+| Manifest (in a snapshot's directory) | Tier id, seed, format, the snapshot's number, its highest extent id, each segment the snapshot names with its number and its logical end, CRC32C (§2.1.1) | With its directory |
 | Spill file (engine, data directory) | The capture's resolved locations, 12 bytes a key on disk | Unnamed, so it goes when the capture ends |
 
 - Names come from numbers, never from user input (Proposed). Captures and snapshots take theirs from the same limit as segments, so a snapshot's number is higher than that of any published before, after a start too. A snapshot gets its own number when it is published, one at a time.
@@ -159,10 +159,11 @@ The replica applier follows the same rule.
 | Tier id | 16 |
 | Record-hash seed (u64) | 8 |
 | The snapshot's number (u64) | 8 |
+| The highest extent id it names (u32), 0 for none; reserved zero (u32) | 8 |
 | For each segment, from the lowest number: its number (u64), its logical end (u32), reserved zero (u32) | 16 each |
 | CRC32C over everything before it | 4 |
 
-A start checks all of it against the identity file and the directory's name. It is read whole: 16 bytes a segment.
+A start checks all of it against the identity file and the directory's name. It is read whole, 16 bytes a segment, unless it is longer than one with every number below the identity file's limit. `bind` refuses an id above the highest one, before the extent table grows for it.
 
 ### 2.2 Segment header
 
@@ -238,7 +239,7 @@ Append alignment is a checked common multiple of the read and write requirements
 **Other rules.**
 - Metadata may use buffered I/O on separate files. Overlapping buffered and direct data I/O needs an explicit coherence protocol.
 - Handle EINTR, and short or zero reads and writes, explicitly. Direct-I/O retries keep alignment, or fail or quarantine.
-- File handles are bounded, and handles used by in-flight operations are kept (§5).
+- File handles are bounded, and handles used by in-flight operations are kept (§5). Every segment in use has its file open, so a tier has as many as `maxdisk` has segments, or as the snapshot of a start links if those are more, and 32 for the rest. They are kept apart from those of clients: the open-file limit is raised for them, or `maxclients` is lowered to what fits beside them, and a start that leaves no room for a client fails with an error that says so. A load that goes past `maxdisk` can need more: an `append` that cannot make its segment then fails, and the value stays in memory.
 
 ## 3. Lifecycles
 

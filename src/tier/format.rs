@@ -115,7 +115,7 @@ impl SegmentHeader {
 
 const MANIFEST_MAGIC: [u8; 8] = *b"KIVMAN01";
 const MANIFEST_VERSION: u32 = 1;
-const MANIFEST_SEGMENTS_AT: usize = 48;
+const MANIFEST_SEGMENTS_AT: usize = 56;
 const MANIFEST_SEGMENT_LEN: usize = 16;
 
 /// What a snapshot's directory holds.
@@ -126,6 +126,8 @@ pub struct Manifest {
     pub seed: u64,
     /// The snapshot's own.
     pub number: u64,
+    /// The highest id it names, 0 for none: a start makes its table no larger.
+    pub last_id: u32,
     /// The segments it names, by their numbers from the lowest, each with the end
     /// of its synced records. What the file has after that is not the snapshot's.
     pub segments: Vec<(u64, u32)>,
@@ -135,6 +137,12 @@ impl Manifest {
     /// The bytes of one that names so many segments.
     pub fn len(segments: usize) -> usize {
         MANIFEST_SEGMENTS_AT + segments * MANIFEST_SEGMENT_LEN + CHECKSUM_LEN
+    }
+
+    /// The bytes of the longest one of a tier that has given out so many numbers.
+    pub fn longest(numbers: u64) -> u64 {
+        let segments = numbers.saturating_mul(MANIFEST_SEGMENT_LEN as u64);
+        segments.saturating_add(Self::len(0) as u64)
     }
 
     pub fn encode(&self) -> io::Result<Vec<u8>> {
@@ -147,6 +155,8 @@ impl Manifest {
         out.extend_from_slice(&self.tier_id);
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&self.number.to_le_bytes());
+        out.extend_from_slice(&self.last_id.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
         for (number, end) in &self.segments {
             out.extend_from_slice(&number.to_le_bytes());
             out.extend_from_slice(&end.to_le_bytes());
@@ -191,6 +201,7 @@ impl Manifest {
             tier_id: field(body, 16),
             seed: u64::from_le_bytes(field(body, 32)),
             number: u64::from_le_bytes(field(body, 40)),
+            last_id: u32::from_le_bytes(field(body, 48)),
             segments,
         })
     }
@@ -333,18 +344,19 @@ mod tests {
 
     // Made by a separate encoder written from the specification.
     #[rustfmt::skip]
-    const MANIFEST_BYTES: [u8; 84] = [
+    const MANIFEST_BYTES: [u8; 92] = [
         0x4b, 0x49, 0x56, 0x4d, 0x41, 0x4e, 0x30, 0x31,
         0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
         0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
         0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
         0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
         0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+        0x44, 0x33, 0x22, 0x11, 0x00, 0x00, 0x00, 0x00,
         0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
         0x00, 0xf0, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
-        0xfb, 0xa7, 0x9f, 0xe1,
+        0xe5, 0x80, 0x0e, 0x7f,
     ];
 
     #[test]
@@ -353,6 +365,7 @@ mod tests {
             tier_id: HEADER.tier_id,
             seed: EXPECT.key_hash,
             number: SEGMENT,
+            last_id: EXTENT.0,
             segments: vec![(3, 0x2000), (0x1122_3344_5566_7788, 0xffff_f000)],
         };
         assert_eq!(manifest.encode().unwrap(), MANIFEST_BYTES);
@@ -378,7 +391,7 @@ mod tests {
         };
         assert_eq!(changed(8, 2), Unsupported);
         assert_eq!(changed(12, 1), InvalidData, "a segment too many");
-        assert_eq!(changed(55, 0xff), InvalidData, "not in order");
+        assert_eq!(changed(63, 0xff), InvalidData, "not in order");
     }
 
     fn encode(segment: u64, payload: &[u8]) -> Vec<u8> {

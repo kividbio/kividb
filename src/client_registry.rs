@@ -934,11 +934,28 @@ static URING_WORKERS: AtomicUsize = AtomicUsize::new(0);
 /// Open files kept for everything but clients: Redis's 32, about twice what
 /// the tokio loop holds. io_uring holds 7 more, and 7 a worker (its ring,
 /// epolls, eventfd and listener), so it keeps 8 more and 8 a worker.
+///
+/// On top come the files of the storage tier ([`reserve_tier_files`]).
 fn reserved_fds() -> usize {
-    match URING_WORKERS.load(Ordering::Relaxed) {
+    let own = match URING_WORKERS.load(Ordering::Relaxed) {
         0 => 32,
         workers => workers.saturating_mul(8).saturating_add(40),
+    };
+    own.saturating_add(TIER_FILES.load(Ordering::Relaxed))
+}
+
+/// The most files the storage tier has open, 0 without one.
+static TIER_FILES: AtomicUsize = AtomicUsize::new(0);
+
+/// Keeps so many open files for the storage tier, and not for clients: raises the
+/// open-file limit for them, or lowers `maxclients` to what fits beside them. `Err`
+/// when not even one client would fit.
+#[cfg(unix)]
+pub fn reserve_tier_files(files: usize) -> Result<(), String> {
+    if TIER_FILES.fetch_max(files, Ordering::Relaxed) >= files {
+        return Ok(());
     }
+    fit_to_limit()
 }
 
 /// How many of `max` clients a soft open-file limit of `soft` leaves room
@@ -1002,6 +1019,10 @@ pub fn clients_that_fit(max: usize) -> std::io::Result<usize> {
 /// limit can't be read.
 pub fn fit_max_clients(uring_workers: usize) -> Result<(), String> {
     URING_WORKERS.store(uring_workers, Ordering::Relaxed);
+    fit_to_limit()
+}
+
+fn fit_to_limit() -> Result<(), String> {
     let max = max_clients();
     let reserved = reserved_fds();
     let fits = clients_that_fit(max).map_err(|e| format!("Can't read the open-file limit: {e}"))?;
