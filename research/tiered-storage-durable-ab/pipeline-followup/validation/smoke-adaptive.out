@@ -1,0 +1,12 @@
+ok   completes the adaptive profile (run-followup.sh exit 0)
+ok   28 runs
+ok   7 adaptive runs and 4 changing-load runs
+ok   summary.md lists adaptive and changing-load rows apart
+ok   writes the build record, the check and the device record
+ok   config.txt records the adaptive profile's expected source hash
+ok   every run used the binary built from those sources
+ok   the device record names the device whose counters the runs read
+ok   the changing load runs 16 producers at 1 and 8 outstanding, and only badapt records decisions
+ok   the analysis has the adaptive and changing-load tables
+ok   and gives a smoke run no reading
+0 failed

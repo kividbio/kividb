@@ -1,0 +1,6 @@
+# contract value producers depth group root_ms bg_flush_mib queue rate   (smoke: checks the package works; not a measurement)
+bsync1 1024 4 1 1 200 0 0
+bgroup 1024 4 1 64 200 0 0
+ab 1024 4 1 64 200 0 0
+ab 1024 4 1 64 200 8 0
+bgroup 1024 4 4 64 200 0 0 500

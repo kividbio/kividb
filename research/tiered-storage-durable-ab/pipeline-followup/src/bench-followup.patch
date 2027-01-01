@@ -1,0 +1,179 @@
+--- a/pipeline-experiment/src/bench.rs
++++ b/pipeline-followup/src/bench.rs
+@@ -90,7 +90,7 @@
+     /// Offered load in appends/s across all producers; 0 = closed loop (each producer keeps
+     /// `depth` appends outstanding and submits as soon as one completes).
+     rate: f64,
+-    /// Block device whose /sys/class/block/<dev>/stat write counter is read over the window.
++    /// Block device whose /sys/class/block/<dev>/stat counters are read over the window.
+     diskstat: Option<String>,
+     fault: Fault,
+     /// bpipe: the most written-but-unsynced bytes the appender may run ahead of the syncer.
+@@ -391,9 +391,18 @@
+         o.custom_flags(O_DIRECT);
+     }
+     o.open(path)
++}
++
++/// Every fsync and fdatasync the bench makes, from any thread.
++static SYNC_CALLS: AtomicU64 = AtomicU64::new(0);
++
++fn fdatasync(f: &File) -> std::io::Result<()> {
++    SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
++    f.sync_data()
+ }
+ 
+ fn sync_dir(dir: &Path) -> std::io::Result<()> {
++    SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+     File::open(dir)?.sync_all()
+ }
+ 
+@@ -428,7 +437,7 @@
+     file.write_all_at(h, 0)?;
+     let mut seg = Seg { id, file: Arc::new(file), written: cfg.align as u64, synced: 0, dir_synced: false, closed: false };
+     if cfg.contract != Contract::AB {
+-        seg.file.sync_data()?;
++        fdatasync(&seg.file)?;
+         sync_dir(&cfg.dir)?;
+         seg.synced = seg.written;
+         seg.dir_synced = true;
+@@ -451,7 +460,7 @@
+             file.write_all_at(zeros.slice(chunk), off).expect("writing a pool file");
+             off += chunk as u64;
+         }
+-        file.sync_data().expect("syncing a pool file");
++        fdatasync(&file).expect("syncing a pool file");
+         bytes += off;
+         sh.created.lock().unwrap().push(path.clone());
+         sh.pool.lock().unwrap().push(path);
+@@ -609,12 +618,12 @@
+                 continue;
+             }
+             let s0 = Instant::now();
+-            let mut r = file.sync_data();
++            let mut r = fdatasync(file);
+             if let (Err(e), Fault::RetrySync) = (&r, cfg.fault) {
+                 note_failure(&sh);
+                 failed_round.get_or_insert(round);
+                 eprintln!("retrysync: sync of segment {seg} failed ({e}); retrying");
+-                r = file.sync_data();
++                r = fdatasync(file);
+                 eprintln!("retrysync: retry {}", if r.is_ok() { "succeeded; acknowledging anyway" } else { "failed too" });
+             }
+             if let Err(e) = r {
+@@ -787,11 +796,11 @@
+             faulted = skip_sync;
+             if !skip_sync {
+                 let s0 = Instant::now();
+-                let mut r = file.sync_data();
++                let mut r = fdatasync(&file);
+                 if r.is_err() && cfg.fault == Fault::RetrySync {
+                     note_failure(&sh);
+                     faulted = true;
+-                    r = file.sync_data();
++                    r = fdatasync(&file);
+                 }
+                 if let Err(e) = r {
+                     poison(&sh, "sync", e);
+@@ -858,7 +867,7 @@
+     let mut bytes = 0;
+     for (id, f, w, s) in &todo {
+         let s0 = Instant::now();
+-        if let Err(e) = f.sync_data() {
++        if let Err(e) = fdatasync(f) {
+             poison(sh, "root sync", e);
+             return (0, 0);
+         }
+@@ -898,7 +907,7 @@
+         let tmp = cfg.dir.join("ckpt.tmp");
+         let mut f = File::create(&tmp)?;
+         f.write_all(&[7u8; 4096])?;
+-        f.sync_data()?;
++        fdatasync(&f)?;
+         fs::rename(&tmp, cfg.dir.join("ckpt"))?;
+         sync_dir(&cfg.dir)
+     };
+@@ -1052,11 +1061,21 @@
+     out
+ }
+ 
+-fn diskstat_bytes(dev: &Option<String>) -> Option<u64> {
++/// Counters from /sys/class/block/<dev>/stat. Flush requests and their milliseconds are reported
++/// by Linux 5.5 and later, and count what reached the block layer, not fsync calls.
++#[derive(Clone, Copy)]
++struct DiskStat {
++    write_bytes: u64,
++    write_ios: u64,
++    flushes: Option<u64>,
++    flush_ms: Option<u64>,
++}
++
++fn diskstat(dev: &Option<String>) -> Option<DiskStat> {
+     let d = dev.as_ref()?;
+     let s = fs::read_to_string(format!("/sys/class/block/{d}/stat")).ok()?;
+-    let sectors: u64 = s.split_whitespace().nth(6)?.parse().ok()?;
+-    Some(sectors * 512)
++    let f: Vec<u64> = s.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?;
++    Some(DiskStat { write_bytes: *f.get(6)? * 512, write_ios: *f.get(4)?, flushes: f.get(15).copied(), flush_ms: f.get(16).copied() })
+ }
+ 
+ fn pct(sorted: &[u64], p: f64) -> u64 {
+@@ -1169,11 +1188,13 @@
+     std::thread::sleep(Duration::from_nanos(win.0));
+     let ru0 = rusage();
+     let acked0 = sh.acked.load(Ordering::Relaxed);
+-    let dev0 = diskstat_bytes(&cfg.diskstat);
++    let dev0 = diskstat(&cfg.diskstat);
++    let sync_calls0 = SYNC_CALLS.load(Ordering::Relaxed);
+     std::thread::sleep(Duration::from_nanos(win.1 - win.0));
+     let ru1 = rusage();
+     let acked1 = sh.acked.load(Ordering::Relaxed);
+-    let dev1 = diskstat_bytes(&cfg.diskstat);
++    let dev1 = diskstat(&cfg.diskstat);
++    let sync_calls1 = SYNC_CALLS.load(Ordering::Relaxed);
+     // Throughput counts completions inside the window; latency samples are appends due
+     // (open loop) or submitted (closed loop) inside it.
+     let completed = (acked1 - acked0) as f64;
+@@ -1245,6 +1266,10 @@
+     let queued: Vec<u64> = wseries.iter().map(|x| x.2).collect();
+     let cpu = (cpu_us(&ru1) - cpu_us(&ru0)) / 1e6;
+     let (resident_frac, resident_checked) = segment_residency(&sh);
++    let dev_delta = |f: fn(&DiskStat) -> Option<u64>| match (dev0.as_ref().and_then(f), dev1.as_ref().and_then(f)) {
++        (Some(a), Some(b)) => (b - a).to_string(),
++        _ => "null".to_string(),
++    };
+ 
+     let json = format!(
+         concat!(
+@@ -1257,7 +1282,7 @@
+             "\"syncs\":{},\"syncs_per_s\":{:.1},\"sync_ns\":{},\"mean_bytes_per_sync\":{:.0},",
+             "\"roots\":{},\"root_ns\":{},\"mean_bytes_per_root\":{:.0},",
+             "\"unsynced_bytes_max\":{},\"unsynced_bytes_mean\":{:.0},\"queued_max\":{},\"queued_mean\":{:.1},\"queued_bytes_max\":{},",
+-            "\"batch_records\":{},\"acks_before_durable\":{},\"bg_flush_mib\":{},\"bg_flush_ms\":{},\"flushes\":{},\"age_flushes\":{},\"producer_blocked_fraction\":{:.4},\"segment_pages_resident_fraction\":{},\"segment_pages_checked\":{},\"cpu_cores\":{:.3},\"cpu_us_per_append\":{:.2},\"fault\":\"{:?}\",\"failure\":\"{}\",\"acks_checked_batches\":{},\"pipe_max_bytes\":{},\"preseed_bytes\":{},\"recycle_skipped_links\":{},\"recycle_misses\":{},\"grow\":{},\"pins_checked\":{},\"pins_changed\":{},\"maxrss\":{}}}"
++            "\"batch_records\":{},\"acks_before_durable\":{},\"bg_flush_mib\":{},\"bg_flush_ms\":{},\"flushes\":{},\"age_flushes\":{},\"producer_blocked_fraction\":{:.4},\"segment_pages_resident_fraction\":{},\"segment_pages_checked\":{},\"cpu_cores\":{:.3},\"cpu_us_per_append\":{:.2},\"fault\":\"{:?}\",\"failure\":\"{}\",\"acks_checked_batches\":{},\"pipe_max_bytes\":{},\"preseed_bytes\":{},\"recycle_skipped_links\":{},\"recycle_misses\":{},\"grow\":{},\"pins_checked\":{},\"pins_changed\":{},\"sync_calls_in_window\":{},\"device_write_ios_in_window\":{},\"device_flushes_in_window\":{},\"device_flush_ms_in_window\":{},\"maxrss\":{}}}"
+         ),
+         cfg.label,
+         cfg.contract.name(),
+@@ -1289,9 +1314,9 @@
+         if payload == 0 { 0.0 } else { (bytes_written - record_bytes) as f64 / payload as f64 },
+         segments * cfg.align as u64,
+         roots.len() as u64 * 4096,
+-        match (dev0, dev1) { (Some(a), Some(b)) => (b - a).to_string(), _ => "null".to_string() },
++        dev_delta(|d| Some(d.write_bytes)),
+         match (dev0, dev1) {
+-            (Some(a), Some(b)) if completed > 0.0 => format!("{:.3}", (b - a) as f64 / (completed * cfg.value as f64)),
++            (Some(a), Some(b)) if completed > 0.0 => format!("{:.3}", (b.write_bytes - a.write_bytes) as f64 / (completed * cfg.value as f64)),
+             _ => "null".to_string(),
+         },
+         dist(ack_lat),
+@@ -1332,6 +1357,10 @@
+         cfg.grow,
+         pins.len(),
+         pins_changed,
++        sync_calls1 - sync_calls0,
++        dev_delta(|d| Some(d.write_ios)),
++        dev_delta(|d| d.flushes),
++        dev_delta(|d| d.flush_ms),
+         ru1.maxrss
+     );
+     println!("{json}");

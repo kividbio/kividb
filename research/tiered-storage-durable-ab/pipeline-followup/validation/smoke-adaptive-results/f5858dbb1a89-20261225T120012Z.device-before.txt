@@ -1,0 +1,31 @@
+time=2026-12-25T12:00:09Z
+kernel=6.10.14-linuxkit
+path=/mnt/fsmoke/t
+source=/dev/loop0
+mountpoint=/mnt/fsmoke
+fstype=ext4
+mount_options=rw,noatime
+device=loop0
+model=n/a
+firmware=n/a
+queue_write_cache=write back
+queue_fua=0
+queue_rotational=1
+queue_logical_block_size=512
+queue_physical_block_size=512
+queue_scheduler=[none] mq-deadline kyber
+queue_nr_requests=128
+queue_max_hw_sectors_kb=1280
+stat_fields=17
+stat_write_ios=1
+stat_write_sectors=8
+stat_flushes=1
+stat_flush_ms=0
+nvme=not an NVMe namespace
+
+## findmnt
+TARGET      SOURCE     FSTYPE OPTIONS
+/mnt/fsmoke /dev/loop0 ext4   rw,noatime
+
+## filesystem
+(dumpe2fs needs root)

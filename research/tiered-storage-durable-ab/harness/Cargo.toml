@@ -1,0 +1,14 @@
+[package]
+name = "ab-harness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+description = "Crash-consistency harness and append benchmark for KiviDB tiered-storage durability contracts (research, not part of KiviDB)"
+
+[dependencies]
+
+[profile.release]
+debug = 1
+
+[workspace]

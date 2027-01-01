@@ -1,0 +1,12 @@
+profile=targeted io=direct repeats=1 duration=2 warmup=0.5 max_gib=64 prealloc=no
+target=/mnt/fprov/t/a fstype=ext4 source=/dev/loop0 device=loop0 load_at_start=2.67 force_busy=yes
+package_sha256=none (not run from a release tarball)
+git_commit=none (not a git checkout)
+source_sha256=e1df2c205fe4ee93db13616996e552053461a8c308828544f59a51687db26f6f
+bench_binary_sha256=d91a6c0ef5b85c474d963a7797e8f3792c93525b64ce098c04347a2985b30f32
+rustc=rustc 1.100.0 (0ef1bc386 2026-11-09)
+command=/tmp/tmp.3RZq6BldF9/pipeline-followup/work/reuse/linux-bench/run.sh --profile targeted --io direct --repeats 5 --max-gib 64 --target /mnt/fprov/t/a --repeats 1 --duration 2 --warmup 0.5 --quiesce-s 5 --force-busy
+block_warmup=1 quiesce_s=5
+ext4lazyinit_threads=0
+0
+mount_options=rw,noatime

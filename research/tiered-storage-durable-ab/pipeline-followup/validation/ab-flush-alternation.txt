@@ -1,0 +1,16 @@
+The published functional suite's ext4 A+B case (fe4-ab), which failed once with the reuse binary
+(functional-published-suite.txt), run again alternating the published binary (built from
+../pipeline-experiment/src/bench.rs) and the reuse binary, in one privileged abfaults:local container on a
+16 GiB ext4 loop image. The output was not kept as a file: these lines are copied from the console.
+
+Each run, as in the published suite:
+  bench run --dir /mnt/ab/run --contract ab --prealloc yes --fault none --value 1024 --producers 16 --depth 64 --group 16 \
+    --root-ms 1000 --warmup 0.5 --duration 3 --io direct --segment-mib 4 --keep 2 --max-gib 4 --bg-flush-mib 64
+
+fe4-ab-pub-1 not_durable 0 unsynced_max_MiB 108 flushes 14 appends/s 248064
+fe4-ab-a-1 not_durable 0 unsynced_max_MiB 171 flushes 15 appends/s 292795
+fe4-ab-pub-2 not_durable 0 unsynced_max_MiB 83 flushes 7 appends/s 142779
+fe4-ab-a-2 not_durable 0 unsynced_max_MiB 95 flushes 10 appends/s 190800
+
+The failed run itself had not_durable_at_end 1,071,520, unsynced max 1.88 GB and no flush in the window
+(functional-published-suite.jsonl). It stays recorded as a failure.
