@@ -686,10 +686,14 @@ pub(super) fn needs_its_tier() -> io::Error {
 /// many there are. The image after them is not read: the rest of the start is, and
 /// then [`started`]. `None` for `path`: there is no dump, or one of another kind.
 ///
+/// Without a dump, an error if the tier holds a snapshot with values, unless it can be
+/// one whose dump was never in its place (`first`): the dump that names it is not where
+/// it was, and the next save would remove its values.
+///
 /// Before any value of the dump, so that none of them can go to disk and be given
 /// an id that is still to be bound. What it put in `store` stays there if it fails:
 /// the start fails then.
-pub fn restore_places(path: Option<&str>, store: &store::Store) -> io::Result<usize> {
+pub fn restore_places(path: Option<&str>, store: &store::Store, first: bool) -> io::Result<usize> {
     let mut from = match path {
         Some(path) => Some(BufReader::with_capacity(PART, File::open(path)?)),
         None => None,
@@ -699,7 +703,25 @@ pub fn restore_places(path: Option<&str>, store: &store::Store) -> io::Result<us
         None => false,
     };
     let Some(mut from) = from.filter(|_| named) else {
+        let dir = crate::tier::place();
         if let Some(tier) = crate::tier::start(None)? {
+            let there = tier.stats();
+            let values = there.disk_bytes > there.live_bytes;
+            if path.is_none() && !first && there.snapshots > 0 && values {
+                let dir = dir.unwrap_or_default();
+                let dir = dir.display();
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "there is no dump.kdb in the data directory, and '{dir}' holds {} \
+                         snapshot(s) with the values of one ({} bytes). Started without it, the \
+                         server would remove them at its next save. Is the data directory the \
+                         right one, and mounted? Put dump.kdb and the append-only files back and \
+                         start again; or, to start without that dataset, move '{dir}' away first",
+                        there.snapshots, there.disk_bytes
+                    ),
+                ));
+            }
             promote::tier_opened();
             tier.bound();
         }

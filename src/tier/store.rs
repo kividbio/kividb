@@ -207,6 +207,14 @@ pub enum Place {
     Memory(std::path::PathBuf),
 }
 
+impl Place {
+    pub fn dir(&self) -> &std::path::Path {
+        match self {
+            Place::Memory(dir) => dir,
+        }
+    }
+}
+
 impl Restart for Store {
     type Place = Place;
 

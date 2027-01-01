@@ -447,6 +447,17 @@ move is decided from Linux RSS measurements, not ahead of them.
   same is continued, if they are at most 1 GiB (4 KiB added for each) and
   read within two seconds. Otherwise it has no fingerprint, and replicas
   are sent the dataset.
+
+  A start that finds no `dump.kdb`, and a tier with a snapshot that holds
+  values, is refused: the dump that names them is somewhere else (a volume
+  that is not mounted), and the next save would remove them. The error names
+  the tier's directory, which is to be moved away to start without them. One
+  case is let through, a first save that was killed before its dump was in
+  place: `dump.kdb.first` is written to the data directory, and synced,
+  before the first snapshot is published there, and goes once its dump is
+  installed. `preload-file` is refused in the same way without a `dump.kdb`;
+  beside one, the log says that the next save replaces the dump and its
+  values.
   `save`/`BGSAVE` to a single portable file (`dump.kdb` for another
   machine, a backup) writes the values out in full, streamed from the
   segments, in the existing format: such a file loads on a node with the

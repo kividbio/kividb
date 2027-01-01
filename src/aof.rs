@@ -3886,6 +3886,11 @@ pub fn remove_cut_short_dumps() {
     }
 }
 
+/// There while the first dump of a data directory is made whose values may be on disk. A
+/// start that finds it knows the snapshots of the storage tier for such, which no dump
+/// was ever in place for; without it, they are those of a dump that is not here.
+const FIRST_DUMP_PATH: &str = "dump.kdb.first";
+
 /// Write `frozen` and put it in place ([`install_dump`]). Only once that is done
 /// without an error do the snapshots before it go from the storage tier: after any
 /// other outcome, a start may find the dump before this one.
@@ -3896,6 +3901,10 @@ pub(crate) fn write_and_install(
 ) -> std::io::Result<()> {
     if injected_failure_for_now("checkpoint-fails") {
         return Err(std::io::Error::other("the checkpoint was to fail"));
+    }
+    let keeps = crate::tier::store().is_some_and(crate::tier::Store::keeps_snapshots);
+    if keeps && !std::path::Path::new("dump.kdb").exists() {
+        write_file_durably(FIRST_DUMP_PATH, b"")?;
     }
     let tmp = temp_dump_name();
     let snapshot = frozen
@@ -3909,6 +3918,8 @@ pub(crate) fn write_and_install(
         })?;
     if let Some(snapshot) = snapshot {
         failpoint("dump-installed");
+        // One that stays is removed by the next start that finds the dump.
+        let _ = remove_if_there(FIRST_DUMP_PATH);
         crate::snapshot::on_disk::installed(snapshot);
     }
     Ok(())
@@ -5291,8 +5302,11 @@ pub fn recover_local(
 
     if kdb_path.exists() {
         log_info!("Found dump.kdb — loading native snapshot");
-        let loaded =
-            crate::snapshot::on_disk::restore_places(Some("dump.kdb"), store).and_then(|on_disk| {
+        if let Err(e) = remove_if_there(FIRST_DUMP_PATH) {
+            fatal_persistence(&format!("{FIRST_DUMP_PATH} cannot be removed: {e}"));
+        }
+        let loaded = crate::snapshot::on_disk::restore_places(Some("dump.kdb"), store, false)
+            .and_then(|on_disk| {
                 let (loaded, fingerprint) = crate::replication::load_dump("dump.kdb")?;
                 Ok((loaded, fingerprint, on_disk))
             });
@@ -5657,11 +5671,22 @@ pub fn recover_local(
     recovery
 }
 
-/// Open the storage tier, if there is to be one, for a start without a dump that
-/// names values in it.
+/// Open the storage tier, if there is to be one, for a start from no `dump.kdb`.
 fn open_tier_without_places(store: &crate::store::Store) {
-    if let Err(e) = crate::snapshot::on_disk::restore_places(None, store) {
-        fatal_persistence(&format!("the storage tier cannot be opened: {e}"));
+    // With `preload-file` it may be there, not loaded: that, and what the tier holds
+    // for it, is what the next save takes the place of.
+    let not_loaded = std::path::Path::new("dump.kdb").exists();
+    let first = not_loaded || std::path::Path::new(FIRST_DUMP_PATH).exists();
+    if let Err(e) = crate::snapshot::on_disk::restore_places(None, store, first) {
+        log_fatal!("The storage tier is not opened: {e}");
+        std::process::exit(1);
+    }
+    let held = crate::tier::store().map(crate::tier::SegmentStore::stats);
+    if not_loaded && held.is_some_and(|held| held.snapshots > 0) {
+        log_warn!(
+            "preload-file: dump.kdb is not loaded. The next save takes its place, and removes its \
+             values from the storage tier too: copy both first if they are still wanted"
+        );
     }
 }
 

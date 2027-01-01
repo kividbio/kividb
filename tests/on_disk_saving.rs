@@ -1216,6 +1216,82 @@ fn a_snapshot_that_nothing_names_goes() {
     assert!(!log_says(&dir, "a checkpoint, as the start found"));
 }
 
+/// Without its dump, a tier that holds the values of one is not opened: the next save
+/// would remove them. Once the dump is back, it starts with all of it. Not so where the
+/// first save was killed, whose dump never was in its place.
+#[test]
+fn a_tier_without_its_dump_is_kept() {
+    let io = io_models()[0];
+    for aof in ["no", "yes"] {
+        let dir = new_dir();
+        let tier = new_dir();
+        let tier = tier.path().join("tier");
+        let env = [(KEPT.0, tier.to_str().unwrap())];
+        let extra = ["--appendonly", aof, "--appendfsync", "always"];
+        let server = Server::start_with(dir.clone(), io, &extra, &env);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        let all = dataset_on_disk(&mut conn);
+        checkpoint(&dir, &mut conn, aof);
+        assert!(!dir.path().join("dump.kdb.first").exists(), "AOF {aof}");
+        kill(server);
+
+        // Another directory is where it was, as with a volume that is not mounted.
+        let empty = new_dir();
+        for other in ["no", "yes"] {
+            let said = refusal(&empty, &["--appendonly", other], &env);
+            assert!(said.contains("there is no dump.kdb"), "AOF {aof}: {said}");
+            assert!(said.contains(env[0].1), "AOF {aof}: {said}");
+        }
+        // Nor for another dataset put there.
+        let plain = Server::start(io, &[]);
+        plain.conn().cmd("SET b c");
+        assert_eq!(plain.conn().cmd("SAVE"), "OK");
+        let preload = format!("rdb:{}", plain.dir.path().join("dump.kdb").display());
+        let preload = ["--preload-file", &preload];
+        let said = refusal(&empty, &preload, &env);
+        assert!(said.contains("there is no dump.kdb"), "AOF {aof}: {said}");
+
+        let server = Server::start_with(dir.clone(), io, &extra, &env);
+        assert_eq!(dataset(&mut server.conn()), all, "AOF {aof}");
+        kill(server);
+        // Beside the dump it takes the place of both, and says so.
+        let server = logged(&dir, io, &preload, &env);
+        let mut conn = server.conn();
+        assert_eq!(conn.cmd("GET b"), "c", "AOF {aof}");
+        assert!(log_says(&dir, "dump.kdb is not loaded"), "AOF {aof}");
+        assert_eq!(conn.cmd("SAVE"), "OK", "AOF {aof}");
+        kill(server);
+
+        // A dump that names none of them.
+        let other = new_dir();
+        let from = plain.dir.path().join("dump.kdb");
+        std::fs::copy(from, other.path().join("dump.kdb")).unwrap();
+        let server = Server::start_with(other, io, &[], &env);
+        assert_eq!(server.conn().cmd("GET b"), "c", "AOF {aof}");
+    }
+    // The first save, killed before its dump was in place.
+    for step in ["snapshot-published", "dump-installing"] {
+        let dir = new_dir();
+        let env = [KEPT, ("KIVIDB_TEST_FAILPOINTS", step)];
+        let server = Server::start_with(dir.clone(), io, &[], &env);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        conn.cmd("BGSAVE");
+        let held = dir.path().join(format!("failpoint.{step}.1"));
+        wait_until("the save", || held.exists());
+        kill(server);
+        std::fs::remove_file(held).unwrap();
+        let server = kept(&dir, io, &[]);
+        let mut conn = server.conn();
+        assert_eq!(number(&mut conn, "DBSIZE"), 0, "{step}");
+        conn.cmd("SET a b");
+        assert_eq!(conn.cmd("SAVE"), "OK", "{step}");
+        assert_eq!(snapshots(&dir).len(), 1, "{step}");
+        assert!(!dir.path().join("dump.kdb.first").exists(), "{step}");
+    }
+}
+
 /// A full sync whose replica leaves while it waits for another capture takes no cut.
 #[test]
 fn a_replica_that_leaves_before_its_turn_holds_no_writes() {

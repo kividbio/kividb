@@ -59,6 +59,11 @@ pub fn keep_at(place: store::Place) {
     *PLACE.lock() = Some(place);
 }
 
+/// Where that is, until the store is opened.
+pub fn place() -> Option<std::path::PathBuf> {
+    PLACE.lock().as_ref().map(|place| place.dir().to_path_buf())
+}
+
 /// Opens the process's store where it was said to be ([`keep_at`]), from the snapshot
 /// the dump to be loaded names. `None` if it was not said: there is no store.
 pub fn start(snapshot: Option<capture::SnapshotId>) -> io::Result<Option<&'static Store>> {
