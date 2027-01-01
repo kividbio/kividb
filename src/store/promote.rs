@@ -1064,6 +1064,21 @@ pub fn open_for_test() -> &'static crate::tier::Store {
     tier
 }
 
+/// Where a start keeps the store tests run on: of the same kind, in `dir`.
+#[cfg(debug_assertions)]
+pub fn place_for_test(dir: std::path::PathBuf) -> crate::tier::store::Place {
+    use crate::tier::store::Place;
+    #[cfg(unix)]
+    if std::env::var_os("KIVIDB_TEST_TIER").is_some_and(|tier| tier == "disk") {
+        return Place::Disk(crate::tier::disk::DiskPlace {
+            path: dir,
+            options: crate::tier::disk::Options::new(4 << 30),
+            may_grow: Box::new(|_| true),
+        });
+    }
+    Place::Memory(dir)
+}
+
 #[cfg(all(unix, any(test, debug_assertions)))]
 fn disk_for_test() -> std::io::Result<crate::tier::disk::DiskStore> {
     use crate::tier::{disk, identity::TierDir};

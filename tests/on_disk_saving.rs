@@ -341,10 +341,6 @@ fn a_snapshot_keeps_what_it_began_with() {
 /// on. Each has the dataset as it began.
 #[test]
 fn captures_take_turns() {
-    if std::env::var_os("KIVIDB_TEST_TIER").is_some_and(|tier| tier == "disk") {
-        // The store on disk has no captures yet: it holds each record instead.
-        return;
-    }
     for io in io_models() {
         let held_at = [("KIVIDB_TEST_FAILPOINTS", "snapshot-writing,capture-waits")];
         let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
@@ -564,8 +560,8 @@ fn empty_lines_are_for_those_that_take_them() {
 }
 
 // ── A tier that outlasts the process ─────────────────────────────────────────
-// The stand-in keeps what it publishes in the directory `tier`, whatever
-// `KIVIDB_TEST_TIER` says: the dump of a checkpoint names the records, and a start
+// The store, which is the one that `KIVIDB_TEST_TIER` says, keeps what it publishes
+// in the directory `tier`: the dump of a checkpoint names the records, and a start
 // finds them.
 
 const KEPT: (&str, &str) = ("KIVIDB_TEST_TIER_AT", "tier");
@@ -589,15 +585,24 @@ fn on_files() -> bool {
     std::env::var("KIVIDB_TEST_TIER").is_ok_and(|tier| tier == "disk")
 }
 
-/// The snapshots the tier has.
-fn snapshots(dir: &Dir) -> Vec<String> {
+/// The numbers of the snapshots the tier has. Those of the stand-in are 1 and up.
+fn snapshots(dir: &Dir) -> Vec<u64> {
+    let prefix = if on_files() { "snap-" } else { "snapshot-" };
     let files = std::fs::read_dir(dir.path().join("tier")).unwrap();
     let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
-    let mut names: Vec<String> = names
-        .filter(|name| name.starts_with("snapshot-") && !name.ends_with(".tmp"))
+    let mut numbers: Vec<u64> = names
+        .filter_map(|name| name.strip_prefix(prefix)?.parse().ok())
         .collect();
-    names.sort();
-    names
+    numbers.sort_unstable();
+    numbers
+}
+
+/// Has the tier publish nothing, or again.
+fn block_tier(dir: &Dir, blocked: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if blocked { 0o500 } else { 0o700 };
+    let mode = std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(dir.path().join("tier"), mode).unwrap();
 }
 
 fn dump_of(dir: &Dir) -> Vec<u8> {
@@ -746,7 +751,7 @@ fn a_checkpoint_killed_at_any_step_leaves_one_to_start_from() {
                     info(&mut conn, "aof_rewrite_in_progress:") == 0
                         && info(&mut conn, "rdb_bgsave_in_progress:") == 0
                 });
-                assert_eq!(snapshots(&dir), ["snapshot-1"], "{case}");
+                assert_eq!(snapshots(&dir).len(), 1, "{case}");
                 // Written over, gone, changed, new: and their ids other keys'.
                 conn.cmd(&format!("SET timed {}", value(9)));
                 conn.cmd("DEL set zset");
@@ -836,18 +841,20 @@ fn a_checkpoint_that_fails_leaves_the_one_before() {
         assert_eq!(conn.cmd("SAVE"), "OK", "{io}");
         let dump = dump_of(&dir);
         conn.cmd("DEL timed");
-        let tmp = dir.path().join("tier/snapshot-2.tmp");
-        std::fs::create_dir(&tmp).unwrap();
+        let first = snapshots(&dir);
+        assert_eq!(first.len(), 1, "{io}");
+        block_tier(&dir, true);
         assert!(conn.cmd("SAVE").starts_with('-'), "{io}");
-        std::fs::remove_dir(&tmp).unwrap();
-        assert_eq!(snapshots(&dir), ["snapshot-1"], "{io}");
+        block_tier(&dir, false);
+        assert_eq!(snapshots(&dir), first, "{io}");
         // The save that failed wrote no dump: this is the second's name.
         let tmp = format!("dump.kdb.{}.2.tmp", server.child.id());
         let tmp = dir.path().join(tmp);
         std::fs::create_dir(&tmp).unwrap();
         assert!(conn.cmd("SAVE").starts_with('-'), "{io}");
         std::fs::remove_dir(&tmp).unwrap();
-        assert_eq!(snapshots(&dir), ["snapshot-1", "snapshot-3"], "{io}");
+        let both = snapshots(&dir);
+        assert!(both.len() == 2 && both[0] == first[0], "{io}");
         assert!(dump_of(&dir) == dump, "{io}");
         kill(server);
 
@@ -859,9 +866,10 @@ fn a_checkpoint_that_fails_leaves_the_one_before() {
         // It says that those the tier has are older; the next has no need to.
         assert_eq!(conn.cmd("SAVE"), "OK", "{io}");
         assert!(dump_of(&dir).starts_with(b"KIVIDBT1"), "{io}");
-        assert_eq!(snapshots(&dir), ["snapshot-4"], "{io}");
+        let last = snapshots(&dir);
+        assert!(last.len() == 1 && last[0] > both[1], "{io}");
         assert_eq!(conn.cmd("SAVE"), "OK", "{io}");
-        assert_eq!(snapshots(&dir), ["snapshot-5"], "{io}");
+        assert_eq!(snapshots(&dir).len(), 1, "{io}");
         assert!(dump_of(&dir).starts_with(b"KIVIDB01"), "{io}");
         kill(server);
         let plain = Server::start_in(dir, io, &[]);
@@ -962,15 +970,21 @@ fn a_start_refuses_places_it_cannot_go_by() {
     let preload = ["--preload-file", "rdb:dump.kdb"];
     assert!(refusal(&dir, &preload, &[]).contains("storage tier of the server that wrote it"));
     // The snapshot: damaged, not there, and another tier's.
-    let snapshot = dir.path().join("tier/snapshot-1");
+    let number = snapshots(&dir)[0];
+    let snapshot = match on_files() {
+        true => format!("tier/snap-{number}/manifest"),
+        false => format!("tier/snapshot-{number}"),
+    };
+    let snapshot = dir.path().join(snapshot);
+    let not_opened = format!("does not open from snapshot {number}");
     let records = std::fs::read(&snapshot).unwrap();
     std::fs::write(&snapshot, &records[..records.len() - 1]).unwrap();
-    assert!(refusal(&dir, &[], &[KEPT]).contains("does not open from snapshot 1"));
+    assert!(refusal(&dir, &[], &[KEPT]).contains(&not_opened));
     std::fs::remove_file(&snapshot).unwrap();
-    assert!(refusal(&dir, &[], &[KEPT]).contains("does not open from snapshot 1"));
+    assert!(refusal(&dir, &[], &[KEPT]).contains(&not_opened));
     std::fs::write(&snapshot, &records).unwrap();
     let other = [("KIVIDB_TEST_TIER_AT", "another")];
-    assert!(refusal(&dir, &[], &other).contains("does not open from snapshot 1"));
+    assert!(refusal(&dir, &[], &other).contains(&not_opened));
 
     // None of that changed anything.
     let server = kept(&dir, io_models()[0], &[]);
@@ -1366,6 +1380,15 @@ fn a_start_knows_whose_values_the_tier_holds() {
         let server = Server::start_with(dir.clone(), io, &extra, &env);
         assert_eq!(dataset(&mut server.conn()), all, "AOF {aof}");
     }
+    // One whose snapshot has no value has nothing to keep.
+    let dir = new_dir();
+    let server = kept(&dir, io, &[]);
+    let mut conn = server.conn();
+    conn.cmd("SET a b");
+    assert_eq!(conn.cmd("SAVE"), "OK");
+    kill(server);
+    std::fs::remove_file(dir.path().join("dump.kdb")).unwrap();
+    assert_eq!(number(&mut kept(&dir, io, &[]).conn(), "DBSIZE"), 0);
 }
 
 /// Start a save and kill the server at `step` of it.

@@ -4,6 +4,8 @@
 use super::capture::{CaptureKind, Captures, Location, Published, Restart, SnapshotId};
 #[cfg(unix)]
 use super::disk::{self, DiskStore};
+#[cfg(unix)]
+use super::identity::TierDir;
 use super::memory::{self, MemoryStore};
 use super::{Buf, Completion, Expect, ExtentId, Record, SegmentStore, TierStats};
 use std::io;
@@ -11,6 +13,8 @@ use std::time::Instant;
 
 pub struct Store {
     kept: Kept,
+    /// It was opened at a [`Place`].
+    has_place: bool,
     #[cfg(any(test, debug_assertions))]
     pub faults: faults::Faults,
 }
@@ -57,6 +61,7 @@ impl Store {
     fn of(kept: Kept) -> Self {
         Store {
             kept,
+            has_place: false,
             #[cfg(any(test, debug_assertions))]
             faults: faults::Faults::default(),
         }
@@ -119,31 +124,40 @@ impl SegmentStore for Store {
 /// A capture that has the turn, of the store that gave it.
 pub enum Resolving {
     Memory(memory::Resolving),
+    #[cfg(unix)]
+    Disk(disk::Resolving),
 }
 
 /// One that knows where its records are.
 pub enum Resolved {
     Memory(memory::Resolved),
+    #[cfg(unix)]
+    Disk(disk::Resolved),
+}
+
+/// The same call to the store that gave a capture, with that capture.
+macro_rules! with_capture {
+    ($self:ident, $capture:expr, $of:ident, ($store:ident, $one:ident) => $call:expr) => {
+        match (&$self.kept, $capture) {
+            (Kept::Memory($store), $of::Memory($one)) => $call,
+            #[cfg(unix)]
+            (Kept::Disk($store), $of::Disk($one)) => $call,
+            #[cfg(unix)]
+            _ => unreachable!("a capture of another store"),
+        }
+    };
 }
 
 impl Store {
-    /// Whether it has [`Captures`]: the store on disk does not yet, and is not to
-    /// be asked for one.
+    /// Whether it has [`Captures`].
     pub fn takes_captures(&self) -> bool {
-        self.captures().is_ok()
+        true
     }
 
-    /// Whether what it publishes outlasts the process, so that a dump may name it.
+    /// Whether what it publishes outlasts the process, so that a dump may name it:
+    /// a start opened it at a [`Place`], where the next one looks for it.
     pub fn keeps_snapshots(&self) -> bool {
-        self.captures().is_ok_and(MemoryStore::keeps_snapshots)
-    }
-
-    fn captures(&self) -> io::Result<&MemoryStore> {
-        match &self.kept {
-            Kept::Memory(store) => Ok(store),
-            #[cfg(unix)]
-            Kept::Disk(_) => Err(io::ErrorKind::Unsupported.into()),
-        }
+        self.has_place
     }
 }
 
@@ -152,23 +166,33 @@ impl Captures for Store {
     type Resolved = Resolved;
 
     fn capture(&self, kind: CaptureKind) -> io::Result<Resolving> {
-        self.captures()?.capture(kind).map(Resolving::Memory)
+        match &self.kept {
+            Kept::Memory(store) => store.capture(kind).map(Resolving::Memory),
+            #[cfg(unix)]
+            Kept::Disk(store) => store.capture(kind).map(Resolving::Disk),
+        }
     }
 
     fn try_capture(&self, kind: CaptureKind) -> io::Result<Option<Resolving>> {
-        let turn = self.captures()?.try_capture(kind)?;
-        Ok(turn.map(Resolving::Memory))
+        Ok(match &self.kept {
+            Kept::Memory(store) => store.try_capture(kind)?.map(Resolving::Memory),
+            #[cfg(unix)]
+            Kept::Disk(store) => store.try_capture(kind)?.map(Resolving::Disk),
+        })
     }
 
     fn resolve(&self, capture: &Resolving, extent: ExtentId) -> io::Result<Location> {
-        let Resolving::Memory(capture) = capture;
-        self.captures()?.resolve(capture, extent)
+        with_capture!(self, capture, Resolving, (store, one) => store.resolve(one, extent))
     }
 
     fn resolved(&self, capture: Resolving) -> Resolved {
-        let Resolving::Memory(capture) = capture;
-        let store = self.captures().expect("a capture of another store");
-        Resolved::Memory(store.resolved(capture))
+        match (&self.kept, capture) {
+            (Kept::Memory(store), Resolving::Memory(one)) => Resolved::Memory(store.resolved(one)),
+            #[cfg(unix)]
+            (Kept::Disk(store), Resolving::Disk(one)) => Resolved::Disk(store.resolved(one)),
+            #[cfg(unix)]
+            _ => unreachable!("a capture of another store"),
+        }
     }
 
     fn read_captured(
@@ -178,10 +202,10 @@ impl Captures for Store {
         expect: Expect,
         deadline: Instant,
     ) -> Completion<Buf> {
-        let Resolved::Memory(capture) = capture;
-        let read = || match self.captures() {
-            Ok(store) => store.read_captured(capture, at, expect, deadline),
-            Err(e) => Completion::ready(Err(e)),
+        let read = || {
+            with_capture!(self, capture, Resolved, (store, one) => {
+                store.read_captured(one, at, expect, deadline)
+            })
         };
         #[cfg(any(test, debug_assertions))]
         return self.faults.on(read);
@@ -190,23 +214,19 @@ impl Captures for Store {
     }
 
     fn publish(&self, capture: Resolved) -> io::Result<SnapshotId> {
-        let Resolved::Memory(capture) = capture;
-        self.captures()?.publish(capture)
+        with_capture!(self, capture, Resolved, (store, one) => store.publish(one))
     }
 
     fn installed(&self, snapshot: SnapshotId) {
-        if let Ok(store) = self.captures() {
-            store.installed(snapshot);
-        }
+        either!(self, store => store.installed(snapshot))
     }
 
     fn tier_id(&self) -> [u8; 16] {
-        self.captures().map_or([0; 16], Captures::tier_id)
+        either!(self, store => store.tier_id())
     }
 
     fn published(&self) -> Vec<Published> {
-        self.captures()
-            .map_or_else(|_| Vec::new(), Captures::published)
+        either!(self, store => store.published())
     }
 }
 
@@ -214,12 +234,17 @@ impl Captures for Store {
 pub enum Place {
     /// The directory of a stand-in ([`MemoryStore::at`]).
     Memory(std::path::PathBuf),
+    /// The directory of a store on disk, which is made if there is none.
+    #[cfg(unix)]
+    Disk(disk::DiskPlace),
 }
 
 impl Place {
     pub fn dir(&self) -> &std::path::Path {
         match self {
             Place::Memory(dir) => dir,
+            #[cfg(unix)]
+            Place::Disk(place) => &place.path,
         }
     }
 }
@@ -228,31 +253,59 @@ impl Restart for Store {
     type Place = Place;
 
     fn recover(place: Place, snapshot: Option<SnapshotId>) -> io::Result<Self> {
-        let Place::Memory(dir) = place;
-        MemoryStore::recover(MemoryStore::at(&dir)?, snapshot).map(Store::from)
+        let store = match place {
+            Place::Memory(dir) => {
+                Store::from(MemoryStore::recover(MemoryStore::at(&dir)?, snapshot)?)
+            }
+            #[cfg(unix)]
+            Place::Disk(place) => {
+                // A dump that names a snapshot is never loaded with a new tier.
+                if snapshot.is_none() {
+                    make_tier(&place.path)?;
+                }
+                Store::from(DiskStore::recover(place, snapshot)?)
+            }
+        };
+        Ok(Store {
+            has_place: true,
+            ..store
+        })
     }
 
     fn bind(&self, extent: ExtentId, at: Location, len: u32) -> io::Result<()> {
-        self.captures()?.bind(extent, at, len)
+        either!(self, store => store.bind(extent, at, len))
     }
 
     fn bound(&self) {
-        if let Ok(store) = self.captures() {
-            store.bound();
-        }
+        either!(self, store => store.bound())
     }
 
     fn loading(&self) {
-        if let Ok(store) = self.captures() {
-            store.loading();
-        }
+        either!(self, store => store.loading())
     }
 
     fn started(&self) {
-        if let Ok(store) = self.captures() {
-            store.started();
-        }
+        either!(self, store => store.started())
     }
+}
+
+/// Makes a tier in `path` if there is none. What a tier left there without its
+/// identity is refused.
+#[cfg(unix)]
+fn make_tier(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    if TierDir::is_in(path)? {
+        return Ok(());
+    }
+    // The directory outlasts a loss of power before anything in it has to. Whoever
+    // made it may not have come as far as this, a start before this one too.
+    let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
+    std::fs::File::open(parent.unwrap_or(".".as_ref()))?.sync_all()?;
+    TierDir::create(path).map(|_| ())
 }
 
 #[cfg(any(test, debug_assertions))]
