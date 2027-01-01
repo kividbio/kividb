@@ -154,10 +154,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Without `ALPHA`, equal weights are ordered by the elements, and a weight that
   is no number is an error, as in Redis. A `BY` pattern without a `*` leaves the
   order as it is, and `DESC` turns that of a list or a sorted set round; a set
-  that is stored is ordered by its members' bytes.
+  that is stored, or sorted by a script, is ordered by its members' bytes.
+  Numbers are read as scores are, in hexadecimal too. A `SORT ... STORE` in a log
+  that 1.3.0 or earlier wrote stores what it stored there.
 - **`CLIENT REPLY` in a transaction is queued, and works from where `EXEC` runs
   it.** `CLIENT REPLY SKIP` straight after another skips the reply of the
   command after the second.
+  One that is refused changes nothing, and `RESET` turns replies on.
 - **32-bit builds** (i386 and other 32-bit targets) compile (#1280). CI builds one.
 
 - **A replica waits for a full sync that takes long to make.** The master sends it

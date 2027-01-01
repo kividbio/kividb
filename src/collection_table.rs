@@ -1605,6 +1605,9 @@ const RESEED_DUE: u8 = 1;
 /// Keep a finished resize's old array for `take_retired`, without allocating
 /// resize state just to remember the policy.
 const DEFER_FREE: u8 = 1 << 1;
+/// The table was made with the seed of another ([`seeded`]), to go on with its
+/// scans: it keeps it, whatever its chains. They may be of a shrink of that one.
+const SEED_KEPT: u8 = 1 << 2;
 
 /// Resizes with a new seed in a row, with no growth between them, after
 /// which a long chain starts none until the table grows: a chain that stays
@@ -1665,7 +1668,7 @@ pub struct CollectionTable<K: Kind, A: Memory = EntryPool> {
     offset: u8,
     /// Whether the main array is mapped, as in [`Array::mapped`].
     mapped: bool,
-    /// [`RESEED_DUE`] and [`DEFER_FREE`].
+    /// [`RESEED_DUE`], [`DEFER_FREE`] and [`SEED_KEPT`].
     flags: u8,
     len: usize,
     /// The length past which `main` doubles.
@@ -1942,11 +1945,11 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
 
     /// Room for `n` elements before it grows.
     pub fn with_capacity(n: usize) -> Self {
-        Self::build(
-            n,
-            SEED.with_borrow(Option::clone).unwrap_or_default(),
-            MAX_FILL,
-        )
+        let seed = SEED.with_borrow(Option::clone);
+        let kept = if seed.is_some() { SEED_KEPT } else { 0 };
+        let mut table = Self::build(n, seed.unwrap_or_default(), MAX_FILL);
+        table.flags |= kept;
+        table
     }
 
     /// What the table hashes with: [`seeded`] makes another that places its
@@ -2137,6 +2140,7 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
             }
         };
         if depth > chain_cap()
+            && self.flags & SEED_KEPT == 0
             && self
                 .rare
                 .as_ref()
@@ -2352,7 +2356,7 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
             o.next += 1;
         }
         let done = o.next >= o.array.len();
-        if deepest > chain_cap() && rare.blames_seed(main.bits) {
+        if deepest > chain_cap() && self.flags & SEED_KEPT == 0 && rare.blames_seed(main.bits) {
             self.flags |= RESEED_DUE;
         }
         if !done {

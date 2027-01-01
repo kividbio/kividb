@@ -48,6 +48,7 @@ fn sent(out: &mut Vec<u8>, args: &[&str]) {
 fn answers(port: u16, commands: &str) -> String {
     let mut out = Vec::new();
     for command in commands.split('|') {
+        let command = command.replace("client/reply", "client|reply");
         sent(&mut out, &command.split(' ').collect::<Vec<_>>());
     }
     exchange(port, &out)
@@ -110,6 +111,41 @@ fn client_reply_in_a_transaction() {
                 "+OK +OK +OK +QUEUED *-1 +PONG",
             ),
             ("CLIENT REPLY SKIP|CLIENT REPLY SKIP|PING|PING", "+PONG"),
+            (
+                "CLIENT REPLY OFF|CLIENT REPLY SKIP|PING|CLIENT REPLY ON",
+                "+OK",
+            ),
+            (
+                "CLIENT REPLY OFF|CLIENT REPLY BAD|PING|CLIENT REPLY ON",
+                "+OK",
+            ),
+            ("CLIENT REPLY OFF|RESET|PING", "+RESET +PONG"),
+            (
+                "CLIENT REPLY OFF|MULTI|CLIENT REPLY ON|RESET|PING",
+                "+RESET +PONG",
+            ),
+            // Refused, it asks for nothing.
+            (
+                "ACL SETUSER nr on >p ~* &* +@all -client/reply|AUTH nr p|CLIENT REPLY OFF|PING",
+                "+OK +OK -NOPERM +PONG",
+            ),
+            (
+                "AUTH nr p|MULTI|CLIENT REPLY OFF|PING|EXEC|PING",
+                "+OK +OK -NOPERM +QUEUED -EXECABORT Transaction discarded because of previous errors. +PONG",
+            ),
+            (
+                "CLIENT REPLY OFF|AUTH nr p|CLIENT REPLY ON|PING|AUTH default x|RESET|PING",
+                "+RESET +PONG",
+            ),
+            // Messages are sent, and what is said of them is not.
+            (
+                "CLIENT REPLY OFF|MULTI|SUBSCRIBE a|EXEC",
+                "*3 $9 subscribe $1 a :1",
+            ),
+            (
+                "CLIENT REPLY OFF|SUBSCRIBE|SUBSCRIBE a",
+                "*3 $9 subscribe $1 a :1",
+            ),
             // A command with more than one reply, and messages.
             (
                 "HELLO 3|MULTI|SUBSCRIBE c d|CLIENT REPLY OFF|LPUSH l x|SUBSCRIBE e|CLIENT REPLY ON|EXEC|PING",
@@ -128,6 +164,11 @@ fn client_reply_in_a_transaction() {
             {
                 got.drain(..at);
             }
+            // Which command, and which user, is another test's.
+            while let Some(at) = got.find("-NOPERM User") {
+                let end = at + got[at..].find("command").unwrap() + "command".len();
+                got.replace_range(at..end, "-NOPERM");
+            }
             assert_eq!(got, expected, "{commands}");
         }
     }
@@ -136,7 +177,7 @@ fn client_reply_in_a_transaction() {
 #[test]
 fn sort_by_a_pattern_orders_as_redis() {
     for Server(_, port) in &servers() {
-        let data = "FLUSHALL|RPUSH l 1 2 3|MSET t1 12 t2 3 t3 1 w1 b w2 a w3 nan n1 5 n2 5 n3 5 xb 2 xc 1 o1 obj1 o2 obj2|RPUSH s b a c B|RPUSH q 1.0 1 01 0|SADD u b a c|ZADD z 1 b 2 a 3 c";
+        let data = "FLUSHALL|RPUSH l 1 2 3|MSET t1 12 t2 3 t3 1 w1 b w2 a w3 nan n1 5 n2 5 n3 5 xb 2 xc 1 o1 obj1 o2 obj2|RPUSH s b a c B|RPUSH q 1.0 1 01 0|SADD u b a c|ZADD z 1 b 2 a 3 c|RPUSH hex 0x10 9 0x1p3|RPUSH far 1 1e400|RPUSH small 1 1e-400";
         answers(*port, data);
         for (command, expected) in [
             ("SORT l BY t* ALPHA", "3 1 2"),
@@ -159,6 +200,7 @@ fn sort_by_a_pattern_orders_as_redis() {
             ("SORT s BY const DESC", "B c a b"),
             ("SORT s BY nosort DESC LIMIT 1 2", "c a"),
             ("SORT z BY const", "b a c"),
+            ("SORT hex", "0x1p3 9 0x10"),
             ("SORT z BY const DESC", "c a b"),
             ("SORT q DESC", "1.0 1 01 0"),
         ] {
@@ -178,13 +220,56 @@ fn sort_by_a_pattern_orders_as_redis() {
             let got = answers(*port, &format!("{command}|LRANGE d 0 -1"));
             assert_eq!(got.split_once(' ').unwrap().1, stored, "{command}");
         }
-        for command in ["SORT l BY w*", "SORT s"] {
+        for command in ["SORT l BY w*", "SORT s", "SORT far", "SORT small"] {
             assert_eq!(
                 answers(*port, command),
                 "-ERR One or more scores can't be converted into double",
                 "{command}"
             );
         }
+    }
+}
+
+/// 1.3.0 and earlier wrote a `SORT … STORE` to the log as it was given. What they
+/// stored by it is what a start from that log has.
+#[test]
+fn a_sort_in_a_log_of_an_earlier_version_stores_what_it_stored() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let mut log = Vec::new();
+    for record in [
+        "RPUSH one abc",
+        "SORT one STORE single",
+        "RPUSH l 1 2 3",
+        "MSET w1 n/a w2 5 w3 -1",
+        "SORT l BY w* STORE weighed",
+        "SORT l BY w* ALPHA DESC STORE turned",
+        "RPUSH c c a b",
+        "SORT c BY const STORE const",
+        "SORT c BY nosort DESC STORE kept",
+    ] {
+        sent(&mut log, &record.split(' ').collect::<Vec<_>>());
+    }
+    std::fs::write(dir.join("appendonly.aof"), log).unwrap();
+    let (child, port) = common::start_verified(|port| {
+        Command::new(env!("CARGO_BIN_EXE_kividb"))
+            .current_dir(&dir)
+            .args(["--port", &port.to_string(), "--aof"])
+            .spawn()
+            .unwrap()
+    });
+    let _server = Server(child, port);
+    for (key, stored) in [
+        ("single", "*1 $3 abc"),
+        ("weighed", "*3 $1 3 $1 1 $1 2"),
+        ("turned", "*3 $1 2 $1 1 $1 3"),
+        ("const", "*3 $1 a $1 b $1 c"),
+        ("kept", "*3 $1 c $1 a $1 b"),
+    ] {
+        assert_eq!(
+            answers(port, &format!("LRANGE {key} 0 -1")),
+            stored,
+            "{key}"
+        );
     }
 }
 
@@ -259,9 +344,27 @@ fn library_functions_of_scripts() {
             ("tostring(math.max(1, 2, '3', 4))", "$1 4"),
             ("tostring(math.min(2, '1.5'))", "$3 1.5"),
             ("math.min(3, 1, 2)", ":1"),
+            (
+                "tostring(math.max('0xffffffffffffffff', 1))",
+                "$18 1.844674407371e+19",
+            ),
+            ("tostring(math.max('inf', 1))", "$3 inf"),
+            ("math.max('9007199254740993', 1) - 9007199254740992", ":1"),
+            (
+                "#redis.call('SORT', 'sorted', 'BY', 'const', 'DESC', 'LIMIT', 0, 2)",
+                ":2",
+            ),
+            (
+                "table.concat(redis.call('SORT', 'sorted', 'BY', 'const', 'DESC'), ' ')",
+                "$5 c b a",
+            ),
+            (
+                "table.concat(redis.call('SORT', 'sorted', 'BY', 'nosort'), ' ')",
+                "$5 a b c",
+            ),
             ("math.max(redis.call('INCR', 'n'), ARGV[1])", ":7"),
         ] {
-            answers(*port, "DEL n");
+            answers(*port, "DEL n sorted|SADD sorted b c a");
             let mut out = Vec::new();
             sent(&mut out, &["EVAL", &format!("return {script}"), "0", "7"]);
             assert_eq!(exchange(*port, &out), expected.trim_end(), "{script}");
@@ -270,6 +373,10 @@ fn library_functions_of_scripts() {
             (
                 "struct.unpack('bc0', string.char(255) .. 'a')",
                 "bad argument #2 to 'unpack' (data string too short)",
+            ),
+            (
+                "struct.unpack('<Lc0', '\\255\\255\\255\\255\\255\\255\\255\\127abc')",
+                "data string too short",
             ),
             (
                 "struct.unpack('Lc0', struct.pack('L', 9))",

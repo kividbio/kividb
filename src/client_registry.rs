@@ -167,10 +167,11 @@ pub struct ReplyGate {
     mark: usize,
     /// A command has begun whose reply has not been looked at.
     open: bool,
-    /// That command is one whose output is not a reply: see `begin`.
+    /// That command is one whose output is not a reply: see `settle_open`.
     keep: bool,
-    /// The mode before the last `CLIENT REPLY`, for one that is only queued.
-    before: ReplyMode,
+    /// That command is a `CLIENT REPLY`, or a `RESET`, which ends what one asked.
+    word: Option<ReplyWord>,
+    reset: bool,
 }
 
 /// Whether what the command writes is messages, as of `SUBSCRIBE` and the others.
@@ -184,7 +185,7 @@ pub struct QueuedReplies {
     /// Each with its place in the queue.
     words: Vec<(usize, ReplyWord)>,
     /// Where in the reply that of each command begins, and whether it is
-    /// messages. Kept only when there are `words`.
+    /// messages. Kept only when something of the reply may not be sent.
     starts: Vec<(usize, bool)>,
 }
 
@@ -200,16 +201,17 @@ impl QueuedReplies {
     }
 
     /// `EXEC` is about to run the next command, with `written` bytes of its
-    /// reply there.
+    /// reply there. `dropped`: replies are not wanted now ([`ReplyGate::drops_reply`]).
     #[inline]
-    pub fn runs(&mut self, name: &[u8], written: usize) {
-        if !self.words.is_empty() {
+    pub fn runs(&mut self, name: &[u8], written: usize, dropped: bool) {
+        if dropped || !self.words.is_empty() {
             self.starts.push((written, writes_messages(name)));
         }
     }
 
+    /// Whether `EXEC` ran none that [`ReplyGate::exec`] has to look at.
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty()
+        self.starts.is_empty()
     }
 }
 
@@ -245,9 +247,7 @@ enum ReplyMode {
     #[default]
     On,
     Off,
-    /// `SKIP` was just given: no reply to it, nor to the command after it.
-    SkipTwo,
-    /// No reply to this command; then replies again.
+    /// No reply to the next command; then replies again (`SKIP`).
     SkipOne,
 }
 
@@ -263,47 +263,22 @@ impl ReplyGate {
 
     #[cold]
     fn begin_gated(&mut self, cmd: &[&[u8]], out: &mut Vec<u8>) {
-        if self.mode != ReplyMode::On {
-            self.settle(out);
+        self.settle(out);
+        self.word = ReplyWord::of(cmd);
+        if self.mode == ReplyMode::On && self.word.is_none() {
+            return;
         }
-        if cmd.len() == 3
-            && cmd[0].len() == 6
-            && cmd[0].eq_ignore_ascii_case(b"CLIENT")
-            && cmd[1].eq_ignore_ascii_case(b"REPLY")
-        {
-            self.before = self.mode;
-            self.mark = out.len();
-            if cmd[2].eq_ignore_ascii_case(b"ON") {
-                self.mode = ReplyMode::On;
-            } else if cmd[2].eq_ignore_ascii_case(b"OFF") {
-                self.mode = ReplyMode::Off;
-            } else if cmd[2].eq_ignore_ascii_case(b"SKIP") && self.mode != ReplyMode::Off {
-                self.mode = ReplyMode::SkipTwo;
-            }
-        }
-        if self.mode != ReplyMode::On {
-            self.mark = out.len();
-            self.open = true;
-            // What the subscription commands write is not a reply but a
-            // message — the first of those the subscription brings — and
-            // messages are sent whatever was said about replies.
-            self.keep = writes_messages(cmd[0]);
-        }
-    }
-
-    /// The command that began last is a `CLIENT REPLY` that was queued for
-    /// `EXEC`, or refused there: it does nothing until that runs it.
-    pub fn queued(&mut self) {
-        self.mode = self.before;
-        self.open = self.mode != ReplyMode::On;
-        self.keep = false;
+        self.mark = out.len();
+        self.open = true;
+        self.keep = writes_messages(cmd[0]);
+        self.reset = cmd[0].eq_ignore_ascii_case(b"RESET");
     }
 
     /// The reply of an `EXEC` that ran `replies`: what of it is sent. As in Redis,
     /// a `CLIENT REPLY` works from where it runs on, so that the array can have
     /// fewer replies than it says.
     pub fn exec(&mut self, replies: &QueuedReplies, reply: Vec<u8>) -> Vec<u8> {
-        // None when nothing ran: an error, or a watched key had changed.
+        // None when nothing ran.
         let Some((first, _)) = replies.starts.first() else {
             return reply;
         };
@@ -331,8 +306,8 @@ impl ReplyGate {
                 }
                 None => {}
             }
-            // Messages are sent whatever was said about replies: see `begin`.
-            if sent || keep || one.first() == Some(&b'>') {
+            // Messages are sent whatever was said about replies: see `settle_open`.
+            if sent || (keep && one.first() != Some(&b'-')) || one.first() == Some(&b'>') {
                 out.extend_from_slice(one);
             }
         }
@@ -366,7 +341,7 @@ impl ReplyGate {
     /// The command that has just begun is one whose reply is not wanted
     /// (`CLIENT REPLY OFF`, or `SKIP`).
     pub fn drops_reply(&self) -> bool {
-        self.open && !self.keep
+        self.open && !self.keep && self.mode != ReplyMode::On
     }
 
     /// Drop the reply of the command that has just run, if it is not wanted.
@@ -377,18 +352,31 @@ impl ReplyGate {
         }
     }
 
+    /// What a command asks of the replies is done here, once its own says that it
+    /// ran: not when it was refused, or queued for an `EXEC`.
     #[cold]
     fn settle_open(&mut self, out: &mut Vec<u8>) {
         self.open = false;
-        // A push (RESP3's `>`) is not a reply: the confirmation of a
-        // subscription still goes out.
-        if !self.keep && out.get(self.mark) != Some(&b'>') {
+        let reply = out.get(self.mark..).unwrap_or_default();
+        let ran = !reply.starts_with(b"-") && !reply.starts_with(b"+QUEUED\r");
+        let word = self.word.take().filter(|_| ran);
+        let replies_again = word == Some(ReplyWord::On)
+            || (std::mem::take(&mut self.reset) && reply.starts_with(b"+RESET\r"));
+        if replies_again {
+            self.mode = ReplyMode::On;
+            return;
+        }
+        // What the subscription commands write is not a reply but a message — the
+        // first of those the subscription brings — and messages are sent whatever
+        // was said about replies. So is a push (RESP3's `>`).
+        let message = (self.keep && ran) || reply.starts_with(b">");
+        if word.is_some() || (self.mode != ReplyMode::On && !message) {
             out.truncate(self.mark);
         }
-        self.mode = match self.mode {
-            ReplyMode::SkipTwo => ReplyMode::SkipOne,
-            ReplyMode::SkipOne => ReplyMode::On,
-            mode => mode,
+        self.mode = match (word, self.mode) {
+            (Some(ReplyWord::Off), _) | (_, ReplyMode::Off) => ReplyMode::Off,
+            (Some(ReplyWord::Skip), _) => ReplyMode::SkipOne,
+            _ => ReplyMode::On,
         };
     }
 }

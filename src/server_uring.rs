@@ -3949,7 +3949,11 @@ pub async fn handle_client(
                             // in context `multi`, as in Redis.
                             let _context = crate::acl::log_context("multi");
                             for queued_cmd in queued {
-                                tx.replies.runs(&queued_cmd[0], exec_out.len());
+                                tx.replies.runs(
+                                    &queued_cmd[0],
+                                    exec_out.len(),
+                                    reply_gate.drops_reply(),
+                                );
                                 let queued_name = queued_cmd
                                     .first()
                                     .map(|name| String::from_utf8_lossy(name).to_ascii_uppercase())
@@ -4377,9 +4381,6 @@ pub async fn handle_client(
                 }
 
                 _ if tx.active => {
-                    if crate::client_registry::ReplyWord::of(&cmd).is_some() {
-                        reply_gate.queued();
-                    }
                     // Inside a transaction — queue, don't execute. In a
                     // cluster the command is routed now: one that belongs to
                     // another node is refused, and takes the transaction

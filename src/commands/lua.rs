@@ -124,7 +124,7 @@ struct.unpack = function(fmt, data, at)
             -- The value before is the length, and is not returned.
             local length = tonumber(out[#out])
             if length == nil then error("format 'c0' needs a previous size") end
-            if not (length > -1 and at + length - 1 < #data + 1) then
+            if not (length > -1 and length < #data + 2 - at) then
                 error("bad argument #2 to 'unpack' (data string too short)")
             end
             length = length < 0 and 0 or math.floor(length)
@@ -5078,6 +5078,28 @@ unsafe extern "C-unwind" fn script_max(state: *mut mlua::ffi::lua_State) -> std:
     }
 }
 
+/// The string at `at` as the number Lua 5.1 reads it for (`luaO_str2d`): what C's
+/// `strtod` takes, with space after it or none. `None` for anything else.
+unsafe fn lua51_text_number(state: *mut mlua::ffi::lua_State, at: std::ffi::c_int) -> Option<f64> {
+    use mlua::ffi;
+    unsafe {
+        if ffi::lua_type(state, at) != ffi::LUA_TSTRING {
+            return None;
+        }
+        // Lua's, with a NUL at its end, and there while it is on the stack.
+        let text = ffi::lua_tostring(state, at);
+        let mut end = std::ptr::null_mut();
+        let number = libc::strtod(text, &mut end);
+        if std::ptr::eq(end, text) {
+            return None;
+        }
+        while (*end as u8).is_ascii_whitespace() || *end as u8 == 0x0b {
+            end = end.add(1);
+        }
+        (*end == 0).then_some(number)
+    }
+}
+
 /// The argument that comes `before` the others. A number is returned as it is
 /// given, and a string as an integer if it has the value of one.
 unsafe fn first_by(
@@ -5093,10 +5115,14 @@ unsafe fn first_by(
         let mut best = 1;
         for at in 1..=ffi::lua_gettop(state).max(1) {
             if ffi::lua_type(state, at) != ffi::LUA_TNUMBER {
-                let number = ffi::luaL_checknumber(state, at);
+                let Some(number) = lua51_text_number(state, at) else {
+                    // No number: this raises the error that says so.
+                    return ffi::luaL_checknumber(state, at) as std::ffi::c_int;
+                };
                 let mut whole = 0;
                 let integer = ffi::lua_tointegerx(state, at, &mut whole);
-                if whole != 0 {
+                // Written in full it is exact; in hexadecimal it can wrap round.
+                if whole != 0 && integer as f64 == number {
                     ffi::lua_pushinteger(state, integer);
                 } else {
                     ffi::lua_pushnumber(state, number);
