@@ -763,14 +763,10 @@ fn the_struct_library_packs_and_unpacks_as_redis_s() {
     assert_eq!(
         eval(
             &mut c,
-            "local n, s, at = struct.unpack('Bc0', struct.pack('Bc0', 5, 'hello')) \
-             return {n, s, at}"
+            "local s, at = struct.unpack('Bc0', struct.pack('Bc0', 5, 'hello')) \
+             return {s, at}"
         ),
-        RespValue::Array(vec![
-            RespValue::Int(5),
-            RespValue::Bulk(b"hello".to_vec()),
-            RespValue::Int(7)
-        ])
+        RespValue::Array(vec![RespValue::Bulk(b"hello".to_vec()), RespValue::Int(7)])
     );
     // A number given for an integer is cut to one, as Redis's struct does.
     assert_eq!(
