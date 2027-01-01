@@ -86,6 +86,8 @@ pub(crate) struct Wanted {
     paths: Vec<String>,
     /// `LOAD *`.
     pub all: bool,
+    /// `FIELDS *` of a `COLLECT`: every field the schema names.
+    every: bool,
 }
 
 impl Wanted {
@@ -95,6 +97,7 @@ impl Wanted {
             names: ahash::AHashSet::new(),
             paths: Vec::new(),
             all: false,
+            every: false,
         };
         let clauses = cmd.get(start..).unwrap_or_default();
         for (i, raw) in clauses.iter().enumerate() {
@@ -111,6 +114,9 @@ impl Wanted {
                     .unwrap_or(rest.len());
                 wanted.names.insert(rest[..end].to_string());
                 wanted.names.insert(rest.to_string());
+            }
+            if text.eq_ignore_ascii_case("FIELDS") {
+                wanted.every |= clauses.get(i + 1).is_some_and(|a| *a == b"*");
             }
             if text.eq_ignore_ascii_case("LOAD") {
                 if clauses.get(i + 1).is_some_and(|a| *a == b"*") {
@@ -171,7 +177,7 @@ pub(crate) fn load_document(
     };
     for field in &def.fields {
         let name = field.attribute();
-        if !wanted.names(name) {
+        if !wanted.every && !wanted.names(name) {
             continue;
         }
         let Some(value) =

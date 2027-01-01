@@ -89,3 +89,18 @@
 < *8 +total_results :2 +results *2 *6 $5 __key $3 p:2 $7 __score $15 0.0161290322581 $5 price $1 2 *6 $5 __key $3 p:1 $7 __score $15 0.0327868852459 $5 price $1 3 +warnings *0 +execution_time ? ?
 > FT.HYBRID i SEARCH laptop VSIM @v $q LOAD 2 @name @price SORTBY 2 @price ASC PARAMS 2 q \x00\x00\x80\x3f\x00\x00\x80\x3f
 < *8 +total_results :2 +results *2 *4 $4 name $7 desktop $5 price $1 2 *4 $4 name $6 laptop $5 price $1 3 +warnings *0 +execution_time ? ?
+
+> FT.CREATE i ON JSON PREFIX 1 d: SCHEMA $.n AS n NUMERIC $.t AS t TAG
+< +OK
+> JSON.SET d:1 $ "{\x22n\x22:1,\x22t\x22:\x22a\x22}"
+< +OK
+> JSON.SET d:2 $ "{\x22n\x22:2,\x22t\x22:\x22a\x22}"
+< +OK
+> FT.AGGREGATE i * LOAD 2 @n @t GROUPBY 1 @t REDUCE COLLECT 3 FIELDS 1 @n AS c
+< *2 :1 *4 $1 t $1 a $1 c *2 *2 $1 n $1 1 *2 $1 n $1 2
+> FT.AGGREGATE i * LOAD 2 @n @t GROUPBY 1 @t REDUCE SUM 1 @n AS s
+< *2 :1 *4 $1 t $1 a $1 s $1 3
+> FT.AGGREGATE i * GROUPBY 1 @t REDUCE SUM 1 @n AS s
+< *2 :1 *4 $1 t $1 a $1 s $1 3
+> FT.AGGREGATE i * LOAD 1 @n APPLY "@n * 2" AS m SORTBY 2 @m DESC
+< *3 :2 *4 $1 n $1 2 $1 m $1 4 *4 $1 n $1 1 $1 m $1 2
