@@ -1624,10 +1624,15 @@ fn test_sort_by_external_string_key() {
     c.cmds(&["SET", "weight_item2", "5"]);
     c.cmds(&["SET", "weight_item3", "20"]);
 
-    let r = c.cmds(&["SORT", "items", "BY", "weight_*", "ALPHA"]);
+    let r = c.cmds(&["SORT", "items", "BY", "weight_*"]);
     let vals: Vec<&str> = r.as_array().iter().map(|v| v.as_str()).collect();
     // Sorted by weight: item2(5) < item1(10) < item3(20)
     assert_eq!(vals, vec!["item2", "item1", "item3"]);
+
+    // As text: "10" < "20" < "5".
+    let r = c.cmds(&["SORT", "items", "BY", "weight_*", "ALPHA"]);
+    let vals: Vec<&str> = r.as_array().iter().map(|v| v.as_str()).collect();
+    assert_eq!(vals, vec!["item1", "item3", "item2"]);
 }
 
 // SORT BY DESC with external keys

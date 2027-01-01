@@ -38,11 +38,17 @@
 //! 1e-28 per group under the Poisson model, while the longest chain filling
 //! to 3M is 4 groups (see the PR for #764 step 1b).
 //!
+//! A shrink can make long chains under any seed: a scan whose elements are
+//! removed as it returns them leaves those of the highest positions, and they
+//! are as close together in a smaller array as the array is smaller. The seed
+//! is not why, and a new one would move elements behind the scan. So only an
+//! array as large as any the seed has had counts (`Rare::widest`).
+//!
 //! **Scan guarantee.** A full scan, from cursor 0 to cursor 0, returns every
 //! element that was there for the whole scan at least once, and returns
 //! each exactly once if the table did not shrink meanwhile. This holds
 //! except across a resize with a new seed (positions change with the seed),
-//! which only a chain over the cap starts: a scan across one still ends,
+//! which only a chain over the cap starts, and no shrink: a scan across one still ends,
 //! and still never returns a cursor at or before the one it was given, but
 //! may miss elements: a write between two of its pages takes a step of the
 //! resize, which can move an element from an old-seed position the scan has
@@ -1682,6 +1688,9 @@ struct Rare {
     reseeds: u32,
     /// Resizes with a new seed since the main array last grew.
     reseeds_in_a_row: u8,
+    /// The bits of the largest main array since the seed was set: in a smaller
+    /// one a long chain says nothing of the seed.
+    widest: u8,
     /// A growth [`CollectionTable::reserve`] asked for while a resize was in
     /// progress: to `2^reserve_bits` groups, started when that one ends (0:
     /// none).
@@ -1696,8 +1705,15 @@ impl Rare {
             retired: None,
             reseeds: 0,
             reseeds_in_a_row: 0,
+            widest: 0,
             reserve_bits: 0,
         }
+    }
+
+    /// Whether a chain over the cap, in a main array of `bits`, makes a resize
+    /// with a new seed due.
+    fn blames_seed(&self, bits: u8) -> bool {
+        bits >= self.widest && self.reseeds_in_a_row < MAX_RESEEDS_IN_A_ROW
     }
 }
 
@@ -1791,12 +1807,6 @@ fn shrink_bits(n: usize) -> u8 {
         bits += 1;
     }
     bits
-}
-
-/// Whether a chain of `depth` groups makes a resize with a new seed due.
-#[inline]
-fn rare_reseed_due(depth: usize, reseeds_in_a_row: u8) -> bool {
-    depth > chain_cap() && reseeds_in_a_row < MAX_RESEEDS_IN_A_ROW
 }
 
 /// Put an element in its home group if there is a free slot. Returns false
@@ -2080,10 +2090,12 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
                 place_full::<A>(main, &mut self.rare_mut().arena, group, fp, slot)
             }
         };
-        if rare_reseed_due(
-            depth,
-            self.rare.as_ref().map_or(0, |rare| rare.reseeds_in_a_row),
-        ) {
+        if depth > chain_cap()
+            && self
+                .rare
+                .as_ref()
+                .is_some_and(|rare| rare.blames_seed(main.bits))
+        {
             self.flags |= RESEED_DUE;
         }
         self.len += 1;
@@ -2218,6 +2230,9 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
         let rare = self.rare_mut();
         if reseed {
             rare.reseeds += 1;
+            rare.widest = bits;
+        } else {
+            rare.widest = rare.widest.max(main.bits).max(bits);
         }
         if bits > main.bits {
             rare.reseeds_in_a_row = 0;
@@ -2253,13 +2268,7 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
         let Some(rare) = self.rare.as_mut() else {
             return true;
         };
-        let Rare {
-            arena,
-            old,
-            retired,
-            reseeds_in_a_row,
-            ..
-        } = &mut **rare;
+        let Rare { arena, old, .. } = &mut **rare;
         let Some(o) = old.as_mut() else {
             return true;
         };
@@ -2296,12 +2305,14 @@ impl<K: Kind, A: Memory> CollectionTable<K, A> {
             }
             o.next += 1;
         }
-        if rare_reseed_due(deepest, *reseeds_in_a_row) {
+        let done = o.next >= o.array.len();
+        if deepest > chain_cap() && rare.blames_seed(main.bits) {
             self.flags |= RESEED_DUE;
         }
-        if o.next < o.array.len() {
+        if !done {
             return false;
         }
+        let Rare { old, retired, .. } = &mut **rare;
         let o = old.take().expect("a resize in progress");
         let shrank = o.array.bits > main.bits;
         // Every element has moved out of it; nothing points into it.
@@ -5059,10 +5070,10 @@ mod tests {
         assert!(other.stats().max_chain <= 3, "{:?}", other.stats());
     }
 
-    /// A chain over the cap that a shrink's moves make starts a resize with
-    /// a new seed too.
+    /// A chain over the cap that a shrink's moves make keeps the seed: a scan
+    /// under way depends on it, and a new one is for chains it made.
     #[test]
-    fn a_shrink_onto_a_long_chain_reseeds() {
+    fn a_shrink_onto_a_long_chain_keeps_the_seed() {
         // Sizes for which the test's members share a home group only once
         // the shrinks end (in an array of 2^7 groups).
         let (others, top, n) = if cfg!(miri) {
@@ -5089,14 +5100,18 @@ mod tests {
             let m = format!("other-{i}").into_bytes();
             assert!(table.remove(&m));
             model.remove(&m);
-            if reseeding(&table) && i.is_multiple_of(3) {
-                check_set(&table, &model);
-            }
         }
         while !table.step_resize(usize::MAX) {}
         check_set(&table, &model);
-        assert!(reseeds(&table) >= 1, "{:?}", table.stats());
-        assert!(table.stats().max_chain <= 4, "{:?}", table.stats());
+        assert_eq!(reseeds(&table), 0, "{:?}", table.stats());
+        assert!(table.stats().max_chain > CHAIN_CAP, "{:?}", table.stats());
+        // Nor do writes to the chain start one, until the table is as large as
+        // it was.
+        let last = fields.last().unwrap();
+        assert!(table.remove(last));
+        table.insert(last).unwrap();
+        check_set(&table, &model);
+        assert_eq!(reseeds(&table), 0, "{:?}", table.stats());
     }
 
     #[test]

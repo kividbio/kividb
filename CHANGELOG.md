@@ -7,6 +7,27 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`HSCAN`, `SSCAN` and `ZSCAN` return every member to a client that deletes
+  each page before it asks for the next.** A table that shrinks during the scan
+  keeps its members in the order the cursor follows.
+- **Scripts: `struct.unpack` with `c0` returns the string and not its length
+  before it**, as Redis does: `struct.unpack('Bc0', v)` gives the string and the
+  next position. `math.min` and `math.max` take a string that reads as a number
+  for that number.
+- **`SORT` with `BY` and `ALPHA` orders by the bytes of what the pattern finds.**
+  Without `ALPHA`, equal weights are ordered by the elements, and a weight that
+  is no number is an error, as in Redis. A `BY` pattern without a `*` leaves the
+  order as it is, and `DESC` turns that of a list or a sorted set round; a set
+  that is stored, or sorted by a script, is ordered by its members' bytes.
+  Numbers are read as scores are, in hexadecimal too. A `SORT ... STORE` in a log
+  that 1.3.0 or earlier wrote stores what it stored there.
+- **`CLIENT REPLY` in a transaction is queued, and works from where `EXEC` runs
+  it.** `CLIENT REPLY SKIP` straight after another skips the reply of the
+  command after the second.
+  One that is refused changes nothing, and `RESET` turns replies on.
+
 ## [1.3.3] - 2027-01-01
 
 See [docs/releases/v1.3.3.md](docs/releases/v1.3.3.md) for who should upgrade.
