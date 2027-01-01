@@ -219,10 +219,19 @@ fn run_backup(handles: Handles, seq: u64, dir: PathBuf, tap: u64) {
     // With the write gate closed: attach the tap and capture the dataset.
     // Everything already written is in the capture; everything written after
     // goes to the tap.
+    // It may wait for another capture, and ending one that failed may take a
+    // while: neither with writes held.
+    let mut turn = crate::snapshot::on_disk::Turn::take(crate::tier::capture::CaptureKind::Backup);
     let frozen = {
         let _cut = crate::write_gate::cut();
         handles.repl_state.attach_tap(tap, tx);
-        crate::snapshot::freeze_dataset(&handles.store, Some(&handles.index_store))
+        let turn = turn
+            .as_mut()
+            .map_err(|e| std::io::Error::new(e.kind(), e.to_string()));
+        turn.and_then(|turn| {
+            let (store, indexes) = (&handles.store, &handles.index_store);
+            crate::snapshot::freeze_dataset_at(turn, store, Some(indexes))
+        })
     };
     {
         let mut backup = BACKUP.lock();

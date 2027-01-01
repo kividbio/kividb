@@ -19,6 +19,7 @@ use std::sync::Arc;
 pub mod blocks;
 mod large_collection;
 pub(crate) mod lzf;
+pub mod on_disk;
 mod rdb_812;
 #[cfg(test)]
 pub(crate) use rdb_812::with_expansion_limit;
@@ -6479,6 +6480,8 @@ pub struct FrozenDataset {
     /// Whether it is still wanted, if that can change while it is written
     /// (see [`FrozenDataset::while_wanted`]).
     wanted: Option<Wanted>,
+    /// The storage tier's turn, until it is known where the values on disk are.
+    turn: on_disk::Turn,
 }
 
 /// After how many times to live an image is asked for again (see
@@ -6890,6 +6893,23 @@ impl EncodedPart {
             .sum()
     }
 
+    /// Read what [`write_to`](Self::write_to) would write.
+    fn read_back<'a>(
+        self,
+        spills: &'a mut [SpillStream],
+        not_counted: &'a mut crate::memory_use::NotCounted,
+    ) -> ReadBack<'a> {
+        ReadBack {
+            pieces: self.pieces.into_iter(),
+            spills,
+            not_counted,
+            piece: Vec::new(),
+            len: 0,
+            at: 0,
+            counted: 0,
+        }
+    }
+
     /// Write the part out, piece by piece: a spilled one is read back from
     /// its file (into `read`), checked against the xxh3 its writer took of
     /// it, and its blocks given back once copied. A piece read back
@@ -6925,38 +6945,119 @@ impl EncodedPart {
                     offset,
                     len,
                 } => {
-                    let spilled = spills
-                        .get_mut(stream)
-                        .ok_or_else(|| io::Error::other("a spill file that is not there"))?
-                        .file()?;
-                    if read.len() < len {
-                        read.resize(len, 0);
-                    }
-                    let bytes = &mut read[..len];
-                    read_spilled(&spilled.file, bytes, offset)?;
-                    if crate::aof::injected_failure("snapshot-spill-read-fails") {
-                        return Err(io::Error::other(
-                            "a spill file could not be read (test failpoint)",
-                        ));
-                    }
-                    if crate::aof::injected("snapshot-spill-reads-wrong") {
-                        bytes[len / 2] ^= 1;
-                    }
-                    if spilled.hashes.get(seq) != Some(&xxhash_rust::xxh3::xxh3_64(bytes)) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "the spill file reads back otherwise than it was written \
-                                 ({len} bytes at {offset})"
-                            ),
-                        ));
-                    }
+                    let bytes = read_piece(spills, (stream, seq), (offset, len), read)?;
                     out.write_all(bytes)?;
-                    give_back(&spilled.file, offset, len);
+                    give_back(&spills[stream].file()?.file, offset, len);
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// A spilled piece, the `seq`th sent to the spill file of `stream`, read back into
+/// `read` and checked against the xxh3 its writer took of it.
+fn read_piece<'a>(
+    spills: &mut [SpillStream],
+    (stream, seq): (usize, usize),
+    (offset, len): (u64, usize),
+    read: &'a mut Vec<u8>,
+) -> io::Result<&'a [u8]> {
+    let spilled = spills
+        .get_mut(stream)
+        .ok_or_else(|| io::Error::other("a spill file that is not there"))?
+        .file()?;
+    if read.len() < len {
+        read.resize(len, 0);
+    }
+    let bytes = &mut read[..len];
+    read_spilled(&spilled.file, bytes, offset)?;
+    if crate::aof::injected_failure("snapshot-spill-read-fails") {
+        return Err(io::Error::other(
+            "a spill file could not be read (test failpoint)",
+        ));
+    }
+    if crate::aof::injected("snapshot-spill-reads-wrong") {
+        bytes[len / 2] ^= 1;
+    }
+    if spilled.hashes.get(seq) != Some(&xxhash_rust::xxh3::xxh3_64(bytes)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the spill file reads back otherwise than it was written \
+                 ({len} bytes at {offset})"
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// An [`EncodedPart`] being read ([`EncodedPart::read_back`]).
+struct ReadBack<'a> {
+    pieces: std::vec::IntoIter<Piece>,
+    spills: &'a mut [SpillStream],
+    not_counted: &'a mut crate::memory_use::NotCounted,
+    /// The piece being read: its length, how far it was read, and what its buffer
+    /// is counted as.
+    piece: Vec<u8>,
+    len: usize,
+    at: usize,
+    counted: usize,
+}
+
+impl ReadBack<'_> {
+    /// Go on to the next piece: whether there is one.
+    fn next_piece(&mut self) -> io::Result<bool> {
+        let Some(piece) = self.pieces.next() else {
+            return Ok(false);
+        };
+        self.at = 0;
+        match piece {
+            // Counted already, since it was laid out.
+            Piece::Held(bytes) => {
+                self.len = bytes.len();
+                self.piece = bytes;
+                self.not_counted.release(self.counted);
+                self.counted = self.piece.capacity();
+            }
+            Piece::Spilled {
+                stream,
+                seq,
+                offset,
+                len,
+            } => {
+                self.len = 0;
+                read_piece(self.spills, (stream, seq), (offset, len), &mut self.piece)?;
+                give_back(&self.spills[stream].file()?.file, offset, len);
+                self.len = len;
+                let now = self.piece.capacity();
+                self.not_counted.add(now - self.counted);
+                self.counted = now;
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for ReadBack<'_> {
+    fn drop(&mut self) {
+        // Freed first, and counted again after.
+        self.piece = Vec::new();
+        self.not_counted.release(self.counted);
+    }
+}
+
+impl Read for ReadBack<'_> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.len {
+            if !self.next_piece()? {
+                return Ok(0);
+            }
+        }
+        let n = into.len().min(self.len - self.at);
+        into[..n].copy_from_slice(&self.piece[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
     }
 }
 
@@ -7219,7 +7320,7 @@ struct FrozenPart {
     encoded: EncodedPart,
     sketches: Vec<(Key, crate::sketch::Sketch)>,
     timed: Vec<(Key, u64)>,
-    on_disk: Vec<store::promote::Captured>,
+    on_disk: on_disk::Kept,
     counted: crate::memory_use::NotCounted,
     series_links: SeriesLinks,
 }
@@ -7230,12 +7331,12 @@ fn part_bytes(
     strings: &Vec<store::EntryRef>,
     sketches: &Vec<(Key, crate::sketch::Sketch)>,
     timed: &Vec<(Key, u64)>,
-    on_disk: &Vec<store::promote::Captured>,
+    on_disk: &on_disk::Kept,
 ) -> usize {
     strings.capacity() * std::mem::size_of::<store::EntryRef>()
         + sketches.capacity() * std::mem::size_of::<(Key, crate::sketch::Sketch)>()
         + timed.capacity() * std::mem::size_of::<(Key, u64)>()
-        + on_disk.capacity() * std::mem::size_of::<store::promote::Captured>()
+        + on_disk.bytes()
 }
 
 #[derive(Default)]
@@ -7255,7 +7356,7 @@ struct FrozenDb {
     timed: Vec<Vec<(Key, u64)>>,
     /// The keys whose values are on disk, whatever their types, likewise: read
     /// and written once writes go on again.
-    on_disk: Vec<Vec<store::promote::Captured>>,
+    on_disk: on_disk::OfDb,
 }
 
 /// Capture the dataset. The caller is expected to hold the write gate
@@ -7264,7 +7365,17 @@ pub fn freeze_dataset(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
 ) -> std::io::Result<FrozenDataset> {
-    freeze(store, index_store, false, None, false)
+    freeze_dataset_at(&mut on_disk::Turn::default(), store, index_store)
+}
+
+/// [`freeze_dataset`], with the turn its capture took before writes were held. It is
+/// the caller's still if this fails: to be dropped once writes go on again.
+pub fn freeze_dataset_at(
+    turn: &mut on_disk::Turn,
+    store: &crate::store::Store,
+    index_store: Option<&crate::vector::IndexStore>,
+) -> std::io::Result<FrozenDataset> {
+    freeze(turn, store, index_store, false, None, false)
 }
 
 /// [`freeze_dataset`] for `dump.kdb`: with the vector indexes' graphs, which
@@ -7273,11 +7384,13 @@ pub fn freeze_dataset(
 /// What a capture thread lays out goes, [`SPILL_PART`] at a time, to a
 /// spill file in the working directory, the dump's (#825); in a unit test,
 /// the system's temporary directory.
-pub fn freeze_dataset_for_disk(
+#[cfg(test)]
+fn freeze_dataset_for_disk(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
 ) -> std::io::Result<FrozenDataset> {
-    freeze(store, index_store, true, Some(&disk_spill()), false)
+    let turn = &mut on_disk::Turn::default();
+    freeze(turn, store, index_store, true, Some(&disk_spill()), false)
 }
 
 fn disk_spill() -> Spill {
@@ -7290,18 +7403,19 @@ fn disk_spill() -> Spill {
 
 /// Only a caller holding the write gate can move work past the shard lock.
 /// Borrow the actual cut so that it outlives the entire capture.
+/// `turn` was taken before the cut, as for [`freeze_dataset_at`].
 pub(crate) fn freeze_disk_at_cut(
+    turn: &mut on_disk::Turn,
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
     cut: Option<&crate::write_gate::CutGuard>,
 ) -> std::io::Result<FrozenDataset> {
-    if cut.is_none() {
-        return freeze_dataset_for_disk(store, index_store);
-    }
-    freeze(store, index_store, true, Some(&disk_spill()), true)
+    let spill = disk_spill();
+    freeze(turn, store, index_store, true, Some(&spill), cut.is_some())
 }
 
 fn freeze(
+    turn: &mut on_disk::Turn,
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
     with_graphs: bool,
@@ -7317,7 +7431,10 @@ fn freeze(
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
-    freeze_with_threads(store, index_store, with_graphs, spill, threads, exclusive)
+    let how = (exclusive, turn.is_taken());
+    let mut frozen = freeze_with_threads(store, index_store, with_graphs, spill, threads, how)?;
+    frozen.turn = std::mem::take(turn);
+    Ok(frozen)
 }
 
 /// Smaller databases give all their shards to one capture worker.
@@ -7354,13 +7471,14 @@ fn join_capture_workers<T>(
     }
 }
 
+/// `exclusive`: under the cut. `turn`: its capture has one (`on_disk`).
 fn freeze_with_threads(
     store: &crate::store::Store,
     index_store: Option<&crate::vector::IndexStore>,
     with_graphs: bool,
     spill: Option<&Spill>,
     threads: usize,
-    exclusive: bool,
+    (exclusive, turn): (bool, bool),
 ) -> io::Result<FrozenDataset> {
     let split = exclusive && threads > 1 && spill.is_some();
     let mut worker_times = Vec::with_capacity(threads);
@@ -7411,7 +7529,7 @@ fn freeze_with_threads(
                     scope.spawn_released(move || {
                         let started = std::time::Instant::now();
                         let captured = capture_slot(
-                            at,
+                            (at, turn),
                             run,
                             out,
                             failed,
@@ -7427,7 +7545,10 @@ fn freeze_with_threads(
                 .collect();
             join_capture_workers(handles, failed)
         })?;
-        let mut frozen = FrozenDb::default();
+        let mut frozen = FrozenDb {
+            on_disk: on_disk::OfDb::of(at),
+            ..FrozenDb::default()
+        };
         // Charge each worker for its own run and any suffix it took.
         if keys != 0 && parts.len() > worker_times.len() {
             worker_times.resize(parts.len(), std::time::Duration::ZERO);
@@ -7523,6 +7644,7 @@ fn freeze_with_threads(
 
     Ok(FrozenDataset {
         wanted: None,
+        turn: on_disk::Turn::default(),
         dbs,
         index_section,
         alias_section,
@@ -7564,7 +7686,7 @@ impl ShardShare {
 /// A slot leaves the scan just once, even when it takes a second run.
 /// The two runs reuse one spill stream but keep separate output positions.
 fn capture_slot(
-    db: usize,
+    db: (usize, bool),
     run: &[&store::Shard],
     out: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
@@ -7611,10 +7733,10 @@ fn capture_slot(
 }
 
 /// One capture thread's run of shards of the database at place `db`: [`freeze`]'s,
-/// with writes held.
+/// with writes held. `turn`: its capture has one (`on_disk`).
 /// It stops at the next shard once another thread has failed (`failed`).
 fn capture_run(
-    db: usize,
+    (db, turn): (usize, bool),
     run: &[&store::Shard],
     spill: Option<(&Spill, usize, &mut SpillStream)>,
     failed: &std::sync::atomic::AtomicBool,
@@ -7634,7 +7756,7 @@ fn capture_run(
     let mut encoded = SpillingBuf::new(spill);
     let mut sketches = Vec::new();
     let mut timed = Vec::new();
-    let mut on_disk = Vec::new();
+    let mut on_disk = on_disk::Kept::new(turn);
     let mut counted = crate::memory_use::NotCounted::default();
     let mut series_links = SeriesLinks::default();
     for shard in run {
@@ -7659,7 +7781,7 @@ fn capture_run(
                 ValueRef::String(_) => strings.push(entry.hold()),
                 // Nor does it wait for the disk.
                 ValueRef::OnDisk(_) => {
-                    on_disk.push(store::promote::Captured::new(&entry, db));
+                    on_disk.push(&entry, db);
                     counted.set(part_bytes(&strings, &sketches, &timed, &on_disk));
                 }
                 // A sketch kept out of eviction is written as the values
@@ -7725,66 +7847,6 @@ fn capture_run(
     })
 }
 
-/// How many records a snapshot reads from disk at once, and about how many bytes.
-const RECORDS_AT_ONCE: usize = 32;
-const RECORD_BYTES_AT_ONCE: usize = 8 << 20;
-
-/// Write the keys of `part`, whose values are on disk, as entries of the image:
-/// as if they were in memory. `timed` is told of each that has a time to live.
-///
-/// A record is read once, and what it cannot give fails the snapshot: one without
-/// the key would say that it is not there.
-fn write_from_disk(
-    out: &mut impl Write,
-    part: Vec<store::promote::Captured>,
-    wanted: Option<&Wanted>,
-    mut timed: impl FnMut(&[u8], u64),
-) -> io::Result<()> {
-    let mut left = part.into_iter();
-    let mut reading = VecDeque::new();
-    let mut bytes = 0;
-    // The records in memory meanwhile are the snapshot's, as the rest of it is:
-    // not counted against `maxmemory`.
-    let mut not_counted = crate::memory_use::NotCounted::default();
-    loop {
-        while reading.len() < RECORDS_AT_ONCE && bytes < RECORD_BYTES_AT_ONCE {
-            let Some(next) = left.next() else { break };
-            let len = next.on_disk_len();
-            bytes += len;
-            let record = next.read();
-            reading.push_back((len, next, record));
-        }
-        not_counted.set(bytes);
-        let Some((len, captured, record)) = reading.pop_front() else {
-            return Ok(());
-        };
-        let entry = captured.entry();
-        let unread = |e: io::Error| {
-            io::Error::new(e.kind(), format!("a value on disk could not be read: {e}"))
-        };
-        still_wanted(wanted)?;
-        let record = captured
-            .wait(record, || still_wanted(wanted))
-            .map_err(unread)?;
-        if let Some(value) = as_saved(&record) {
-            write_key(out, entry.key())?;
-            write_blessed(out, entry.blessed())?;
-            out.write_all(value)?;
-        } else {
-            let value = value_of_record(&record)
-                .ok_or_else(|| unread(io::Error::new(io::ErrorKind::InvalidData, "no value")))?;
-            // Linked to no other series: those stay in memory.
-            let mut links = SeriesLinks::default();
-            let (key, blessed) = (entry.key(), entry.blessed());
-            write_kdb_entry_noting(out, key, value.view(), blessed, &mut links)?;
-        }
-        if let Some(at) = entry.expires() {
-            timed(entry.key(), at);
-        }
-        bytes -= len;
-    }
-}
-
 /// The bytes of a string [`freeze`] held.
 fn frozen_string(entry: &store::EntryRef) -> &[u8] {
     match entry.value() {
@@ -7846,12 +7908,7 @@ impl FrozenDataset {
             .flat_map(|db| db.sketches.iter().flatten())
             .map(|(key, sketch)| 4 + key.len() as u64 + 1 + sketch.kdb_len())
             .sum();
-        let on_disk_bytes: usize = self
-            .dbs
-            .iter()
-            .flat_map(|db| db.on_disk.iter().flatten())
-            .map(|value| value.entry().key().len() + value.on_disk_len() + 9)
-            .sum();
+        let on_disk_bytes: usize = self.dbs.iter().map(|db| db.on_disk.image_bytes()).sum();
         // Asked for, not assumed: the image of a large dataset may not be
         // had, and then the full sync or backup fails, not the process.
         let want = (16 + strings_bytes + encoded_bytes + self.index_section.len())
@@ -7928,6 +7985,18 @@ impl FrozenDataset {
         // Captured, with writes going on again: a test writes over and
         // deletes keys the capture holds here.
         crate::aof::failpoint("snapshot-writing");
+        // First, as the turn is given back then.
+        let on_disk = self
+            .dbs
+            .iter_mut()
+            .map(|db| std::mem::take(&mut db.on_disk));
+        let mut on_disk = on_disk::resolve(
+            std::mem::take(&mut self.turn),
+            on_disk.collect(),
+            &mut self.not_counted,
+            self.wanted.as_ref(),
+        )?;
+        crate::aof::failpoint("snapshot-resolved");
         write_kdb_header(out, self.dbs.len() as u32)?;
         // The times to live of the strings, for the expiry section after
         // the keys: each string's hold goes as soon as it is written, so
@@ -7937,7 +8006,7 @@ impl FrozenDataset {
         // What a spilled piece is read back into, [`SPILL_PART`] at most.
         let mut spills = std::mem::take(&mut self.spills);
         let mut read = Vec::new();
-        for db in &mut self.dbs {
+        for (at, db) in self.dbs.iter_mut().enumerate() {
             let mut timed = Vec::new();
             // What `timed` takes, counted as it grows: it is made here
             // (#848), and freed with the capture.
@@ -7971,18 +8040,15 @@ impl FrozenDataset {
                 // The holds' vector is freed here: no longer counted.
                 self.not_counted.release(held);
             }
-            for part in std::mem::take(&mut db.on_disk) {
-                let held = part.capacity() * std::mem::size_of::<store::promote::Captured>();
-                write_from_disk(out, part, self.wanted.as_ref(), |key, at| {
-                    timed.push((Key::from(key), at));
-                    let now = timed.capacity() * std::mem::size_of::<(Key, u64)>();
-                    if now != timed_counted {
-                        self.not_counted.add(now - timed_counted);
-                        timed_counted = now;
-                    }
-                })?;
-                self.not_counted.release(held);
-            }
+            on_disk.write(
+                at,
+                out,
+                &mut self.not_counted,
+                self.wanted.as_ref(),
+                |key, at| timed.push((Key::from(key), at)),
+            )?;
+            let now = timed.capacity() * std::mem::size_of::<(Key, u64)>();
+            self.not_counted.add(now - timed_counted);
             timed_strings.push(timed);
             // Each piece held in memory goes as soon as it is written, and
             // each spilled one's blocks (#825).
@@ -12303,16 +12369,24 @@ mod spill_tests {
 
     /// The image laid out with no spill.
     fn kept(store: &crate::store::Store) -> Vec<u8> {
-        freeze(store, None, true, None, false)
-            .unwrap()
-            .into_payload()
-            .unwrap()
+        freeze(
+            &mut on_disk::Turn::default(),
+            store,
+            None,
+            true,
+            None,
+            false,
+        )
+        .unwrap()
+        .into_payload()
+        .unwrap()
     }
 
     /// Keep the store unchanged across both captures. Comparing the whole
     /// image also checks ordering, expiries and the sections after the keys.
     fn assert_same_capture(store: &store::Store, spill: &Spill, threads: usize) -> usize {
-        let capture = |n| freeze_with_threads(store, None, true, Some(spill), n, true).unwrap();
+        let capture =
+            |n| freeze_with_threads(store, None, true, Some(spill), n, (true, false)).unwrap();
         let serial = capture(1);
         let expected = serial.into_payload().unwrap();
         let parallel = capture(threads);
@@ -12358,7 +12432,7 @@ mod spill_tests {
                     &shards[mid..]
                 };
                 let (_, suffix) = capture_slot(
-                    0,
+                    (0, false),
                     run,
                     Some((&config, slot, &mut stream)),
                     &failed,
@@ -12401,7 +12475,8 @@ mod spill_tests {
         let dir = tempfile::tempdir().unwrap();
         let config = spill(dir.path());
         let store = store::new_store(5);
-        let empty = freeze_with_threads(&store, None, true, Some(&config), 2, true).unwrap();
+        let empty =
+            freeze_with_threads(&store, None, true, Some(&config), 2, (true, false)).unwrap();
         assert!(empty.worker_times.is_empty());
         assert_eq!(empty.dbs.len(), 5);
         assert!(empty.dbs.iter().all(|db| db.encoded.is_empty()));
@@ -12415,7 +12490,8 @@ mod spill_tests {
         let mut times = vec![HashMap::new(); 5];
         times[1].insert(key, unix_ms_now() + 3_600_000);
         restore_expiries_into_store(times, &store);
-        let mixed = freeze_with_threads(&store, None, true, Some(&config), 2, true).unwrap();
+        let mixed =
+            freeze_with_threads(&store, None, true, Some(&config), 2, (true, false)).unwrap();
         assert_eq!(mixed.worker_times.len(), 1);
         assert!(mixed.into_payload().unwrap() == kept(&store));
         assert_eq!(listing(dir.path()), 0);
@@ -12640,7 +12716,7 @@ mod spill_tests {
                 let scanning = std::sync::atomic::AtomicUsize::new(scanners);
                 let mut stream = SpillStream::default();
                 let (mut part, suffix) = capture_slot(
-                    0,
+                    (0, false),
                     &run,
                     Some((&config, 0, &mut stream)),
                     &AtomicBool::new(false),
@@ -12724,7 +12800,7 @@ mod spill_tests {
             assert_eq!(assert_same_capture(&store, &config, slots), 1);
         }
         let bad = spill(&dir.path().join("missing"));
-        let result = freeze_with_threads(&store, None, true, Some(&bad), 3, true)
+        let result = freeze_with_threads(&store, None, true, Some(&bad), 3, (true, false))
             .and_then(FrozenDataset::into_payload);
         assert!(result.is_err());
         assert_eq!(listing(dir.path()), 0);
@@ -12756,13 +12832,13 @@ mod spill_tests {
         let spill = spill(dir.path());
         assert_eq!(assert_same_capture(&store, &spill, 2), 2);
         assert_eq!(assert_same_capture(&store, &spill, 4), 3);
-        let serial = freeze_with_threads(&store, None, true, None, 4, true).unwrap();
+        let serial = freeze_with_threads(&store, None, true, None, 4, (true, false)).unwrap();
         assert_eq!(serial.worker_times.len(), 1);
         let nested = {
             let _write = crate::write_gate::enter();
             let cut = crate::write_gate::cut();
             assert!(cut.is_none());
-            freeze_disk_at_cut(&store, None, cut.as_ref()).unwrap()
+            freeze_disk_at_cut(&mut on_disk::Turn::default(), &store, None, cut.as_ref()).unwrap()
         };
         assert_eq!(nested.worker_times.len(), 1);
         assert!(nested.into_payload().unwrap() == serial.into_payload().unwrap());
@@ -12781,7 +12857,7 @@ mod spill_tests {
             stalled: Some(stalled.clone()),
             ..spill(dir.path())
         };
-        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 4, true);
+        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 4, (true, false));
         stalled.store(false, Ordering::Release);
         let frozen = frozen.unwrap();
         assert_eq!(frozen.worker_times.len(), 2);
@@ -12795,7 +12871,7 @@ mod spill_tests {
         assert!(frozen.into_payload().unwrap() == kept(&store));
         let bad = spill(&dir.path().join("missing"));
         assert!(
-            freeze_with_threads(&store, None, true, Some(&bad), 4, true)
+            freeze_with_threads(&store, None, true, Some(&bad), 4, (true, false))
                 .and_then(FrozenDataset::into_payload)
                 .is_err()
         );
@@ -12860,7 +12936,7 @@ mod spill_tests {
         let keys: Vec<_> = tags.iter().map(|(k, _)| Key::from(k.as_slice())).collect();
         assert_eq!(restore_blessed_into_store(vec![keys], &store), tags.len());
         assert!(assert_same_capture(&store, &spill, 5) > 1);
-        let image = freeze_with_threads(&store, None, true, Some(&spill), 5, true)
+        let image = freeze_with_threads(&store, None, true, Some(&spill), 5, (true, false))
             .unwrap()
             .into_payload()
             .unwrap();
@@ -12920,7 +12996,7 @@ mod spill_tests {
             let _write = crate::write_gate::enter();
             let cut = crate::write_gate::cut();
             assert!(cut.is_none());
-            freeze_disk_at_cut(&store, None, cut.as_ref()).unwrap()
+            freeze_disk_at_cut(&mut on_disk::Turn::default(), &store, None, cut.as_ref()).unwrap()
         };
         assert_eq!(nested.worker_times.len(), 1);
         assert!(nested.into_payload().unwrap() == serial.into_payload().unwrap());
@@ -12939,7 +13015,7 @@ mod spill_tests {
             stalled: Some(stalled.clone()),
             ..spill(dir.path())
         };
-        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 2, true);
+        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 2, (true, false));
         stalled.store(false, Ordering::Release);
         let frozen = frozen.unwrap();
         assert_eq!(frozen.worker_times.len(), 2);
@@ -12952,7 +13028,7 @@ mod spill_tests {
         }
         assert!(frozen.into_payload().unwrap() == kept(&store));
         let bad = spill(&dir.path().join("missing"));
-        let result = freeze_with_threads(&store, None, true, Some(&bad), 2, true)
+        let result = freeze_with_threads(&store, None, true, Some(&bad), 2, (true, false))
             .and_then(FrozenDataset::into_payload);
         assert!(result.is_err());
         assert_eq!(listing(dir.path()), 0);
@@ -13056,7 +13132,7 @@ mod spill_tests {
 
         // Both writers share the table walk. Check the loaded fields against
         // the original sequence independently of either traversal.
-        let image = freeze_with_threads(&store, None, true, Some(&spill), 4, true)
+        let image = freeze_with_threads(&store, None, true, Some(&spill), 4, (true, false))
             .unwrap()
             .into_payload()
             .unwrap();
@@ -13106,7 +13182,8 @@ mod spill_tests {
         assert_eq!(assert_same_capture(&store, &spill, 3), 3);
         assert_eq!(assert_same_capture(&store, &spill, 2), 2);
         // No proof of a cut: a disk image must stay on its shard worker.
-        let unsplit = freeze_with_threads(&store, None, true, Some(&spill), 4, false).unwrap();
+        let unsplit =
+            freeze_with_threads(&store, None, true, Some(&spill), 4, (false, false)).unwrap();
         assert_eq!(unsplit.worker_times.len(), 1);
         assert!(unsplit.into_payload().unwrap() == kept(&store));
         assert_eq!(listing(dir.path()), 0);
@@ -13124,7 +13201,7 @@ mod spill_tests {
             stalled: Some(stalled.clone()),
             ..spill(dir.path())
         };
-        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 2, true);
+        let frozen = freeze_with_threads(&store, None, true, Some(&slow), 2, (true, false));
         stalled.store(false, Ordering::Release);
         let frozen = frozen.unwrap();
         assert_eq!(frozen.worker_times.len(), 2);
@@ -13137,7 +13214,7 @@ mod spill_tests {
         }
         assert!(frozen.into_payload().unwrap() == kept(&store));
         let bad = spill(&dir.path().join("missing"));
-        let result = freeze_with_threads(&store, None, true, Some(&bad), 2, true)
+        let result = freeze_with_threads(&store, None, true, Some(&bad), 2, (true, false))
             .and_then(FrozenDataset::into_payload);
         assert!(result.is_err());
         assert_eq!(listing(dir.path()), 0);
@@ -13156,7 +13233,7 @@ mod spill_tests {
         let scanning = std::sync::atomic::AtomicUsize::new(1);
         let mut streams = [SpillStream::default(), SpillStream::default()];
         let (mut part, _) = capture_slot(
-            0,
+            (0, false),
             &[&store[0][shard]],
             Some((&config, 0, &mut streams[0])),
             &failed,
@@ -13236,7 +13313,7 @@ mod spill_tests {
             let scanning = std::sync::atomic::AtomicUsize::new(scanners);
             let mut streams: Vec<_> = (0..slots).map(|_| SpillStream::default()).collect();
             let (mut part, _) = capture_slot(
-                0,
+                (0, false),
                 &run,
                 Some((&config, 0, &mut streams[0])),
                 &failed,
@@ -13299,7 +13376,15 @@ mod spill_tests {
         let store = dataset();
         let dir = tempfile::tempdir().unwrap();
         let spill = spill(dir.path());
-        let spilling = freeze(&store, None, true, Some(&spill), true).unwrap();
+        let spilling = freeze(
+            &mut on_disk::Turn::default(),
+            &store,
+            None,
+            true,
+            Some(&spill),
+            true,
+        )
+        .unwrap();
         let threads = crate::cpus::available_parallelism()
             .map_or(1, |n| n.get())
             .clamp(1, 8);
@@ -13350,7 +13435,15 @@ mod spill_tests {
             stalled: Some(stalled.clone()),
             ..spill(dir.path())
         };
-        let spilling = freeze(&store, None, true, Some(&spill), true).unwrap();
+        let spilling = freeze(
+            &mut on_disk::Turn::default(),
+            &store,
+            None,
+            true,
+            Some(&spill),
+            true,
+        )
+        .unwrap();
         let (mut held, mut spilled) = (0, 0);
         for db in 0..3 {
             for piece in pieces(&spilling, db) {
@@ -13381,7 +13474,15 @@ mod spill_tests {
             named: true,
             ..spill(dir.path())
         };
-        let spilling = freeze(&store, None, true, Some(&spill), true).unwrap();
+        let spilling = freeze(
+            &mut on_disk::Turn::default(),
+            &store,
+            None,
+            true,
+            Some(&spill),
+            true,
+        )
+        .unwrap();
         let image = spilling.into_payload().unwrap();
         assert!(image == kept(&store), "the images differ");
         assert_eq!(listing(dir.path()), 0);
@@ -13395,7 +13496,15 @@ mod spill_tests {
         use std::os::unix::fs::FileExt;
         let store = dataset();
         let dir = tempfile::tempdir().unwrap();
-        let mut spilling = freeze(&store, None, true, Some(&spill(dir.path())), true).unwrap();
+        let mut spilling = freeze(
+            &mut on_disk::Turn::default(),
+            &store,
+            None,
+            true,
+            Some(&spill(dir.path())),
+            true,
+        )
+        .unwrap();
         let written = spilling.spills[0].file().unwrap();
         let mut byte = [0u8; 1];
         written.file.read_exact_at(&mut byte, 100).unwrap();
@@ -13415,8 +13524,15 @@ mod spill_tests {
             waits: false,
             ..spill(&dir.path().join("not-there"))
         };
-        let image =
-            freeze(&store, None, true, Some(&spill), true).and_then(FrozenDataset::into_payload);
+        let image = freeze(
+            &mut on_disk::Turn::default(),
+            &store,
+            None,
+            true,
+            Some(&spill),
+            true,
+        )
+        .and_then(FrozenDataset::into_payload);
         assert!(image.is_err());
         assert_eq!(listing(dir.path()), 0);
     }

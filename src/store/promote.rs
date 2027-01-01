@@ -387,7 +387,7 @@ pub struct Captured {
 }
 
 /// How long a snapshot's read may wait to be admitted: the clients' come first.
-const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a snapshot goes on asking for one that is refused, for that or because
 /// too many wait, before it fails: for each record, as one that gets some of them
 /// goes on, however slowly.
@@ -424,34 +424,34 @@ impl Captured {
         self.held.disk().map_or(0, |at| at.len as usize)
     }
 
-    /// Begin to read the record: [`Captured::wait`] gives it.
+    /// Begin to read the record: [`wait_for_capture`] gives it.
     pub fn read(&self) -> Completion<Buf> {
         let tier = crate::tier::store().expect("a value on disk, and no store");
         tier.read(self.pinned.clone(), Instant::now() + CAPTURE_TIMEOUT)
     }
+}
 
-    /// The record that `read` reads. One the disk had no time for is asked for
-    /// again: a busy disk makes a snapshot slow, and does not fail it. Not once
-    /// `wanted` is an error, which is the answer then.
-    pub fn wait(
-        &self,
-        mut read: Completion<Buf>,
-        wanted: impl Fn() -> std::io::Result<()>,
-    ) -> std::io::Result<Buf> {
-        let began = Instant::now();
-        let mut pause = CAPTURE_PAUSE;
-        loop {
-            match read.wait_while(&wanted) {
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        && began.elapsed() < CAPTURE_REFUSED => {}
-                answer => return answer,
-            }
-            std::thread::sleep(pause);
-            wanted()?;
-            pause = (pause * 2).min(Duration::from_secs(1));
-            read = self.read();
+/// The record that `read` reads for a snapshot. One the disk had no time for is
+/// asked for `again`: a busy disk makes a snapshot slow, and does not fail it. Not
+/// once `wanted` is an error, which is the answer then.
+pub fn wait_for_capture(
+    mut read: Completion<Buf>,
+    again: impl Fn() -> Completion<Buf>,
+    wanted: impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<Buf> {
+    let began = Instant::now();
+    let mut pause = CAPTURE_PAUSE;
+    loop {
+        match read.wait_while(&wanted) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && began.elapsed() < CAPTURE_REFUSED => {}
+            answer => return answer,
         }
+        std::thread::sleep(pause);
+        wanted()?;
+        pause = (pause * 2).min(Duration::from_secs(1));
+        read = again();
     }
 }
 
