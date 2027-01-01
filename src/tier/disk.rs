@@ -379,8 +379,10 @@ type FreeBytes = Box<dyn Fn() -> io::Result<u64> + Send + Sync>;
 /// the files in it.
 struct LinkedDir {
     number: u64,
+    /// A start may take it for a snapshot: it was published, or nearly.
+    published: bool,
     segments: Vec<Arc<Charge>>,
-    _manifest: Option<Arc<Charge>>,
+    manifest: Option<Arc<Charge>>,
 }
 
 /// What a start found, until its ids are bound.

@@ -407,13 +407,8 @@ fn a_start_finds_what_the_snapshot_names<S: Captures + Restart>(store: S, start:
     assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     // By the ids they had, in any order, with one between them that is free.
     store.bind(b, at[1], b_is.len).unwrap();
-    // Not by another id, however large, nor once more.
-    for (id, at, len) in [
-        (ExtentId(u32::MAX), at[0], a_is.len),
-        (between, at[0], a_is.len),
-        (a, at[0], a_is.len + 1),
-        (b, at[1], b_is.len),
-    ] {
+    // Not by an id that is higher than any it names, nor once more.
+    for (id, at, len) in [(ExtentId(u32::MAX), at[0], a_is.len), (b, at[1], b_is.len)] {
         let refused = store.bind(id, at, len).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidData, "{id:?}");
     }
@@ -433,6 +428,21 @@ fn a_start_finds_what_the_snapshot_names<S: Captures + Restart>(store: S, start:
     store.durable(&given[2..]).wait().unwrap();
     let (_, new) = publish(&store, &given[2..]);
     assert!(new.iter().all(|new| !at.contains(new)));
+}
+
+/// The store on disk would have to read the record: the first read of it finds that.
+#[test]
+fn the_store_in_memory_binds_a_record_as_it_is() {
+    let store = MemoryStore::new(1, 4000);
+    let (a, is) = append(&store, b'a', b"first").unwrap();
+    let (b, _) = append(&store, b'b', b"second").unwrap();
+    let (snapshot, at) = publish(&store, &[a, b]);
+    let store = MemoryStore::recover(store, Some(snapshot)).unwrap();
+    for (id, len) in [(b, is.len), (a, is.len + 1)] {
+        let refused = store.bind(id, at[0], len).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData, "{id:?}");
+    }
+    store.bind(a, at[0], is.len).unwrap();
 }
 
 fn a_load_may_go_past_the_bound<S: Captures + Restart>(store: S, start: Start<S>) {
@@ -466,17 +476,34 @@ fn a_snapshot_goes_once_a_later_one_is_installed<S: Captures + Restart>(store: S
     let (first, of_first) = publish(&store, &[a]);
     let (second, of_second) = publish(&store, &[b]);
     // The second may not be in place: a start may find either.
+    let (empty, _) = publish(&store, &[]);
+    let numbers = [
+        (first.number, true),
+        (second.number, true),
+        (empty.number, false),
+    ];
+    let there = |store: &S| {
+        let there = store.published().into_iter();
+        there
+            .map(|one| (one.number, one.values))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(there(&store), numbers);
     let store = start(store, Some(first)).unwrap();
-    assert_eq!(store.stats().snapshots, 2);
+    // Before anything is bound.
+    assert_eq!(there(&store), numbers);
+    assert_eq!(store.tier_id(), first.tier);
+    assert_eq!(store.stats().snapshots, 3);
     let refused = store.bind(b, of_second[0], b_is.len).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     store.bind(a, of_first[0], a_is.len).unwrap();
     store.bound();
     store.started();
     let (third, of_third) = publish(&store, &[a]);
-    assert!(third.number > second.number);
-    assert_eq!(store.stats().snapshots, 3);
+    assert!(third.number > empty.number);
+    assert_eq!(store.stats().snapshots, 4);
     store.installed(third);
+    assert_eq!(there(&store), [(third.number, true)]);
     assert_eq!(store.stats().snapshots, 1);
     let store = start(store, Some(third)).unwrap();
     store.bind(a, of_third[0], a_is.len).unwrap();

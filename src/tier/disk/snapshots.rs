@@ -10,7 +10,7 @@ use super::{
     Records, Turn, spawn,
 };
 use crate::tier::SegmentStore;
-use crate::tier::capture::{CaptureKind, Captures, Location, Restart, SnapshotId};
+use crate::tier::capture::{CaptureKind, Captures, Location, Published, Restart, SnapshotId};
 use crate::tier::format::{Manifest, RECORD_OVERHEAD, invalid};
 use crate::tier::identity::{CaptureDir, TierDir};
 use crate::tier::room::Charge;
@@ -72,12 +72,13 @@ impl Links {
     }
 
     /// The directory with what is in it, by its number now.
-    fn linked_dir(&self, number: u64) -> LinkedDir {
+    fn linked_dir(&self, number: u64, published: bool) -> LinkedDir {
         let segments = self.segments.values().map(|segment| segment.charge());
         LinkedDir {
             number,
+            published,
             segments: segments.chain(&self.maybe_linked).cloned().collect(),
-            _manifest: self.manifest.clone(),
+            manifest: self.manifest.clone(),
         }
     }
 }
@@ -114,7 +115,7 @@ impl Drop for Capture {
         let Some(number) = links.dir.as_ref().map(CaptureDir::number) else {
             return;
         };
-        let dir = links.linked_dir(number);
+        let dir = links.linked_dir(number, false);
         // Closes the files, which then go with their last links.
         drop(links);
         self.records.doom([dir]);
@@ -210,7 +211,10 @@ impl Captures for DiskStore {
         let last_id = capture.last_id.load(Relaxed);
         let number = self.dir.publish_capture(dir, last_id, segments, |number| {
             // From here on a start may find it, whatever comes next.
-            self.records.published.lock().push(links.linked_dir(number));
+            self.records
+                .published
+                .lock()
+                .push(links.linked_dir(number, true));
         })?;
         Ok(SnapshotId {
             tier: self.dir.tier_id(),
@@ -231,6 +235,27 @@ impl Captures for DiskStore {
             std::mem::replace(&mut *published, kept)
         };
         self.records.doom(gone);
+    }
+
+    fn tier_id(&self) -> [u8; 16] {
+        self.dir.tier_id()
+    }
+
+    fn published(&self) -> Vec<Published> {
+        // While some are being removed they are in neither list.
+        let _one = self.records.removing.lock();
+        let of = |snapshot: &LinkedDir| Published {
+            number: snapshot.number,
+            // Without a manifest it does not say what it held.
+            values: !snapshot.segments.is_empty() || snapshot.manifest.is_none(),
+        };
+        let doomed = self.records.doomed.lock();
+        let to_go = doomed.iter().filter(|dir| dir.published).map(of);
+        let mut all: Vec<Published> = to_go.collect();
+        drop(doomed);
+        all.extend(self.records.published.lock().iter().map(of));
+        all.sort_unstable_by_key(|snapshot| snapshot.number);
+        all
     }
 }
 
@@ -264,8 +289,9 @@ impl Files<'_> {
         }
         Ok(LinkedDir {
             number,
+            published,
             segments,
-            _manifest: manifest,
+            manifest,
         })
     }
 }
@@ -895,6 +921,38 @@ mod tests {
         fs::remove_file(unknown).unwrap();
         until("the directory goes", || !dir.exists());
         counts_its_files(&store, path.path(), "its room is given back");
+    }
+
+    /// A start would find it until then.
+    #[test]
+    fn a_snapshot_that_is_to_go_is_listed_while_it_is_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tempfile::tempdir().unwrap();
+        let store = create(path.path());
+        let a = append(&store, 1, ALONE);
+        let (first, _) = publish(&store, &[a]);
+        let (second, _) = publish(&store, &[]);
+        let may_change = |mode| {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(path.path(), mode).unwrap();
+        };
+        let listed = || {
+            let there = store.published().into_iter();
+            there
+                .map(|one| (one.number, one.values))
+                .collect::<Vec<_>>()
+        };
+        may_change(0o500);
+        store.installed(second);
+        let both = [(first.number, true), (second.number, false)];
+        let (now, later) = (listed(), {
+            std::thread::sleep(Duration::from_millis(50));
+            listed()
+        });
+        may_change(0o700);
+        assert_eq!((now.as_slice(), later.as_slice()), (&both[..], &both[..]));
+        until("it goes", || listed() == both[1..]);
+        assert_eq!(dirs(path.path()), [format!("snap-{}", second.number)]);
     }
 
     /// A snapshot that could not be removed is tried again, and has lost its name
