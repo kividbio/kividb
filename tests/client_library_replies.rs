@@ -345,6 +345,10 @@ fn library_functions_of_scripts() {
             ("tostring(math.min(2, '1.5'))", "$3 1.5"),
             ("math.min(3, 1, 2)", ":1"),
             (
+                "(function() local a, n = '1', 0 for i = a -- x\r, 3 do\n while n < 1 do n = n + 1 end n = n + 1 end return n end)()",
+                ":4",
+            ),
+            (
                 "tostring(math.max('0xffffffffffffffff', 1))",
                 "$18 1.844674407371e+19",
             ),

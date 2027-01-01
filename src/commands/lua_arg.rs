@@ -128,7 +128,7 @@ fn loop_bounds(source: &str) -> Option<Vec<(usize, &'static str)>> {
                 start = at;
             }
             number &= match token {
-                Token::Literal => source.as_bytes()[at] != b'\'' && source.as_bytes()[at] != b'"',
+                Token::Literal => !matches!(source.as_bytes()[at], b'\'' | b'"' | b'['),
                 Token::Punct(b'-' | b'#') => tokens == 0,
                 Token::Name(_) => tokens == 1 && source.as_bytes()[start] == b'#',
                 _ => false,
@@ -209,7 +209,12 @@ impl<'a> Lexer<'a> {
                     if let Some(level) = self.long_bracket(self.at) {
                         self.at = self.skip_long(self.at, level).ok_or(())?;
                     } else {
-                        while self.bytes.get(self.at).is_some_and(|&c| c != b'\n') {
+                        // A carriage return alone ends a line of Lua's too.
+                        while self
+                            .bytes
+                            .get(self.at)
+                            .is_some_and(|&c| c != b'\n' && c != b'\r')
+                        {
                             self.at += 1;
                         }
                     }
@@ -416,6 +421,11 @@ mod tests {
                 "for i = (f(1, 2))+0 -- from\n, g(1, 2) do end",
             ),
             ("for i = '1', 2 do end", "for i = ('1')+0, 2 do end"),
+            ("for i = [[1]], 2 do end", "for i = ([[1]])+0, 2 do end"),
+            (
+                "for i = a -- x\r, 2 do\n while b do end end",
+                "for i = (a)+0 -- x\r, 2 do\n while b do end end",
+            ),
             (
                 "for i = (function() for j in x do end return 1 end)(), 2 do end",
                 "for i = ((function() for j in x do end return 1 end)())+0, 2 do end",
