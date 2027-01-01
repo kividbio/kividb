@@ -598,6 +598,7 @@ fn snapshots(dir: &Dir) -> Vec<u64> {
 }
 
 /// Has the tier publish nothing, or again.
+#[cfg(unix)]
 fn block_tier(dir: &Dir, blocked: bool) {
     use std::os::unix::fs::PermissionsExt;
     let mode = if blocked { 0o500 } else { 0o700 };
@@ -830,6 +831,7 @@ fn a_dump_names_the_records_of_its_cut() {
 /// A checkpoint that fails removes nothing, whether the tier or the dump could not be
 /// written; the next that does not takes its place. Without a value on disk, the dump
 /// is as any other.
+#[cfg(unix)]
 #[test]
 fn a_checkpoint_that_fails_leaves_the_one_before() {
     for io in io_models() {

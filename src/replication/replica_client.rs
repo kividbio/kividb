@@ -1982,6 +1982,11 @@ async fn run_replication_session(
                     }
                 };
                 if let Some(e) = failed {
+                    // What was applied before it is in the dataset and not in the point.
+                    // A save takes the lock to record the two together: the point goes
+                    // before it is let go of, whosever session this is by now. At the
+                    // worst the newest one asks for a full sync.
+                    repl_state.set_resync_point(None);
                     drop(_applying);
                     drop(_gate);
                     drop(_alone);

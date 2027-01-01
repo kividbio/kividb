@@ -549,7 +549,7 @@ Today `dump.kdb` is a self-contained logical snapshot ([PERSISTENCE.md](../PERSI
 **Accepted.** Portable files stay logical and are written in full (§10.1). With tiering on, the local snapshot is the restart base, and the engine installs the file that names its directory only after that directory is published (§10.4). `SAVE` runs off the client's worker when tiering is on (Accepted).
 
 **As built (engine design, "Persistence, restart, replication").**
-- The local snapshot is `dump.kdb`. With values on disk it begins with `KIVIDBT1` and the places, and the plain image with the keys in memory follows; with none it is the plain file. No checkpoint reads a cold value.
+- The local snapshot is `dump.kdb`. With values on disk it begins with `KIVIDBT1` and the places, and the plain image with the keys in memory follows; with none it is the plain file, once no older snapshot with values is left either: until then the file names its snapshot all the same. No checkpoint reads a cold value.
 - Releases without tiering, a server without that tier and `--preload-file` refuse a file that names places. The generation file and the AOF header treat it as any other dump.
 - A start is refused, with nothing removed or written, when the tier holds values that do not go with the dump: those are the dump's snapshot and older ones, and those of saves that did not end, which the engine marks in `dump.kdb.saving`. `--preload-file` needs a tier that holds none.
 
