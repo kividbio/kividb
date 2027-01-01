@@ -156,6 +156,11 @@ jobs:
                 if [ "$newest" = true ]; then tags+=("${registry}:latest"); fi
               else
                 tags=("${registry}:${TAG}-${variant}")
+                # As release.yml has them: `full` alone has floating tags too.
+                if [ "$variant" = full ]; then
+                  if [ "$newest_of_minor" = true ]; then tags+=("${registry}:${MAJOR_MINOR}-full"); fi
+                  if [ "$newest" = true ]; then tags+=("${registry}:latest-full"); fi
+                fi
               fi
               for t in "${tags[@]}"; do
                 docker buildx imagetools create -t "$t" "${srcs[@]}"
