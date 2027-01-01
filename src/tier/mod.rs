@@ -52,6 +52,45 @@ pub fn open(make: impl FnOnce() -> Store) -> &'static Store {
     STORE.get_or_init(make)
 }
 
+static PLACE: parking_lot::Mutex<Option<store::Place>> = parking_lot::Mutex::new(None);
+
+/// Where the process's store is to be: for [`start`], which comes after.
+pub fn keep_at(place: store::Place) {
+    *PLACE.lock() = Some(place);
+}
+
+/// Where that is, until the store is opened.
+pub fn place() -> Option<std::path::PathBuf> {
+    PLACE.lock().as_ref().map(|place| place.dir().to_path_buf())
+}
+
+/// Opens the process's store where it was said to be ([`keep_at`]), from the snapshot
+/// the dump to be loaded names. `None` if it was not said: there is no store.
+pub fn start(snapshot: Option<capture::SnapshotId>) -> io::Result<Option<&'static Store>> {
+    let Some(place) = PLACE.lock().take() else {
+        return Ok(None);
+    };
+    let opened = <Store as capture::Restart>::recover(place, snapshot)?;
+    // The first so many reads fail, or are refused: for tests of a start.
+    #[cfg(debug_assertions)]
+    for (name, set) in [
+        (
+            "KIVIDB_TEST_TIER_FAIL",
+            store::faults::Faults::fail as fn(&_, _),
+        ),
+        ("KIVIDB_TEST_TIER_REFUSE", store::faults::Faults::refuse),
+    ] {
+        let given = std::env::var(name).ok().and_then(|n| n.parse().ok());
+        if let Some(n) = given {
+            set(&opened.faults, n);
+        }
+    }
+    if STORE.set(opened).is_err() {
+        return Err(io::Error::other("the store is open already"));
+    }
+    Ok(store())
+}
+
 /// A record's name while the server runs. It stays the same when compaction
 /// moves the record, and is given to another record once this one is
 /// released.

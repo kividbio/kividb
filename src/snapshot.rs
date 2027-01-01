@@ -3175,6 +3175,9 @@ fn read_image(
         })();
         return read.map_err(blocks::refusal);
     }
+    if &magic == on_disk::PLACES_MAGIC {
+        return Err(on_disk::needs_its_tier());
+    }
     if &magic != KDB_MAGIC {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
     }
@@ -7501,7 +7504,10 @@ fn freeze_with_threads(
         // Only a cut makes this count stable. Keep the database (and its
         // end marker) without starting a thread to scan empty shards.
         if exclusive && keys == 0 {
-            dbs.push(FrozenDb::default());
+            dbs.push(FrozenDb {
+                on_disk: on_disk::OfDb::of(at),
+                ..FrozenDb::default()
+            });
             continue;
         }
         let per = if keys < PARALLEL_CAPTURE_MIN_KEYS {
@@ -7881,12 +7887,13 @@ impl FrozenDataset {
     /// compressed image is compressed as it is laid out: the image whole is
     /// never in memory, only what it compresses to, counted as it grows.
     pub fn into_image_as(
-        self,
+        mut self,
         compressed: bool,
     ) -> std::io::Result<(Vec<u8>, crate::memory_use::NotCounted)> {
         if compressed {
+            let on_disk = self.resolve()?;
             let mut writer = blocks::BlockWriter::new(CapturedBuf::default())?;
-            self.write_to(&mut writer)?;
+            self.write_to(&mut writer, on_disk)?;
             let (_, _, out) = writer.finish()?;
             return Ok(out.finish());
         }
@@ -7925,7 +7932,10 @@ impl FrozenDataset {
         })?;
         let mut not_counted = crate::memory_use::NotCounted::new(out.capacity());
         let before = out.capacity();
-        if let Err(e) = self.write_to(&mut out) {
+        let written = self
+            .resolve()
+            .and_then(|on_disk| self.write_to(&mut out, on_disk));
+        if let Err(e) = written {
             // Freed first, and counted again after (see
             // `EncodedPart::write_to`).
             drop(out);
@@ -7944,14 +7954,29 @@ impl FrozenDataset {
     /// Compressed with `rdbcompression yes` (#879; `no` is the default): on this
     /// thread and the compression threads (see [`blocks::BlockWriter`]),
     /// never the serving threads.
-    pub fn write_file(self, path: &str) -> std::io::Result<()> {
+    ///
+    /// For `dump.kdb`: if the storage tier keeps snapshots, the values on disk
+    /// stay there, and the file names where they are. The snapshot that has them
+    /// is returned, for [`on_disk::installed`] once the file is in its place.
+    pub fn write_file(
+        mut self,
+        path: &str,
+    ) -> std::io::Result<Option<crate::tier::capture::SnapshotId>> {
         let started = std::time::Instant::now();
+        let mut on_disk = self.resolve()?;
+        let snapshot = on_disk.publish()?;
+        if snapshot.is_some() {
+            crate::aof::failpoint("snapshot-published");
+        }
         let raw = PacedFile::new(File::create(path)?);
         let mut file = BufWriter::with_capacity(1 << 20, raw);
+        if let Some(snapshot) = snapshot {
+            on_disk.write_places(snapshot, &mut file, &mut self.not_counted)?;
+        }
         let compressed = blocks::enabled();
         let (image, written) = if compressed {
             let mut writer = blocks::BlockWriter::new(&mut file)?;
-            self.write_to(&mut writer)?;
+            self.write_to(&mut writer, on_disk)?;
             let (image, written, _) = writer.finish()?;
             (image, written)
         } else {
@@ -7959,7 +7984,7 @@ impl FrozenDataset {
                 out: &mut file,
                 bytes: 0,
             };
-            self.write_to(&mut counted)?;
+            self.write_to(&mut counted, on_disk)?;
             (counted.bytes, counted.bytes)
         };
         file.flush()?;
@@ -7978,25 +8003,34 @@ impl FrozenDataset {
                 started.elapsed().as_millis()
             );
         }
-        Ok(())
+        Ok(snapshot)
     }
 
-    fn write_to(mut self, out: &mut impl Write) -> std::io::Result<()> {
+    /// Find out where the values on disk are ([`on_disk::resolve`]): once, before
+    /// anything is written, as the turn is given back then.
+    fn resolve(&mut self) -> std::io::Result<on_disk::Resolved> {
         // Captured, with writes going on again: a test writes over and
         // deletes keys the capture holds here.
         crate::aof::failpoint("snapshot-writing");
-        // First, as the turn is given back then.
         let on_disk = self
             .dbs
             .iter_mut()
             .map(|db| std::mem::take(&mut db.on_disk));
-        let mut on_disk = on_disk::resolve(
+        let resolved = on_disk::resolve(
             std::mem::take(&mut self.turn),
             on_disk.collect(),
             &mut self.not_counted,
             self.wanted.as_ref(),
         )?;
         crate::aof::failpoint("snapshot-resolved");
+        Ok(resolved)
+    }
+
+    fn write_to(
+        mut self,
+        out: &mut impl Write,
+        mut on_disk: on_disk::Resolved,
+    ) -> std::io::Result<()> {
         write_kdb_header(out, self.dbs.len() as u32)?;
         // The times to live of the strings, for the expiry section after
         // the keys: each string's hold goes as soon as it is written, so
@@ -8040,15 +8074,23 @@ impl FrozenDataset {
                 // The holds' vector is freed here: no longer counted.
                 self.not_counted.release(held);
             }
+            // Counted as it grows too: the reads of those on disk may take long.
+            let mut timed_more = crate::memory_use::NotCounted::default();
             on_disk.write(
                 at,
                 out,
                 &mut self.not_counted,
                 self.wanted.as_ref(),
-                |key, at| timed.push((Key::from(key), at)),
+                |key, at| {
+                    timed.push((Key::from(key), at));
+                    let now = timed.capacity() * std::mem::size_of::<(Key, u64)>();
+                    if now != timed_counted {
+                        timed_more.add(now - timed_counted);
+                        timed_counted = now;
+                    }
+                },
             )?;
-            let now = timed.capacity() * std::mem::size_of::<(Key, u64)>();
-            self.not_counted.add(now - timed_counted);
+            self.not_counted.absorb(timed_more);
             timed_strings.push(timed);
             // Each piece held in memory goes as soon as it is written, and
             // each spilled one's blocks (#825).

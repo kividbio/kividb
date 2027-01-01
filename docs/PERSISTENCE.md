@@ -849,7 +849,9 @@ kividb --preload-file rdb:/backups/n1/dump.kdb
 
 The target is loaded *instead of* the working directory's `dump.kdb` and
 `appendonly.aof`. A target that does not exist or cannot be read is fatal: a
-server asked to start from a backup does not start empty.
+server asked to start from a backup does not start empty. Take the option
+out again after the first start: each start with it loads that file, not what
+was saved since, and is refused once the storage tier holds values.
 
 Not in BASE: HNSW graphs (rebuilt in the background after loading). Search
 synonym groups and dictionaries are in it, as they are in every snapshot,

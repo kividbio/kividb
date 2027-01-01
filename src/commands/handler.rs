@@ -1803,10 +1803,33 @@ fn dispatched_again_after_waiting(
     reply
 }
 
+thread_local! {
+    /// See [`take_unread`].
+    static UNREAD: std::cell::Cell<Option<Unread>> = const { std::cell::Cell::new(None) };
+}
+
+/// Why a command did not do what it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// The disk had no time to read its value. It has changed nothing.
+    Busy,
+    /// A value could not be read, for it or for what a script calls: what it was to
+    /// change may be changed in part.
+    Failed,
+}
+
+/// Whether a command that ran on this thread since this was last asked could not have
+/// a value from disk: for what applies the writes of another (a replica, a log's
+/// replay), which are not to be left out. A script may have answered otherwise.
+pub(crate) fn take_unread() -> Option<Unread> {
+    UNREAD.take()
+}
+
 /// The answer to a command whose value could not be read from disk. Never a
 /// nil: the key is there.
 #[cold]
 pub(crate) fn disk_error(e: &std::io::Error) -> Vec<u8> {
+    UNREAD.set(Some(Unread::Failed));
     if e.kind() == std::io::ErrorKind::WouldBlock {
         return resp_error("TIERBUSY the disk did not take the read in time");
     }
@@ -1824,7 +1847,11 @@ pub(crate) fn not_read(
     if registry.get_asking(client_id) {
         registry.update(client_id, |info| info.asking = false);
     }
-    disk_error(e)
+    let answer = disk_error(e);
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        UNREAD.set(Some(Unread::Busy));
+    }
+    answer
 }
 
 /// The command asked for values on disk: nothing it began outlives it. The
