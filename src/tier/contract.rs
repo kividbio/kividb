@@ -1,5 +1,6 @@
 //! What the engine may expect of any [`SegmentStore`], asked of each.
 
+use super::capture::{CaptureKind, Captures, Restart, SnapshotId};
 use super::memory::MemoryStore;
 use super::{Expect, ExtentId, Record, SegmentStore};
 use std::io;
@@ -228,4 +229,283 @@ fn threads_demote_and_read(store: &impl SegmentStore) {
     });
     assert_ne!(appended.load(Relaxed), 0);
     assert_eq!(held(store), (0, 0));
+}
+
+/// What the engine may expect of the captures of any store. The one on disk is
+/// to be asked the same once it has them.
+macro_rules! of_captures {
+    ($($name:ident)*) => {
+        mod memory_captures {
+            $(#[test]
+            fn $name() {
+                super::$name(super::MemoryStore::new(1, 4000));
+            })*
+        }
+    };
+}
+
+of_captures! {
+    a_capture_has_what_was_named_when_it_took_its_turn
+    captures_take_turns
+    a_dropped_capture_holds_nothing
+    only_a_checkpoint_is_published
+    a_start_finds_what_the_snapshot_names
+    a_snapshot_goes_once_a_later_one_is_installed
+    a_load_may_go_past_the_bound
+    a_start_without_a_snapshot_has_no_records
+    a_snapshot_of_another_tier_is_not_found
+    records_are_resolved_while_others_are_released
+}
+
+fn a_capture_has_what_was_named_when_it_took_its_turn(store: impl Captures) {
+    let (a, a_is) = append(&store, b'a', b"first").unwrap();
+    let (b, b_is) = append(&store, b'b', b"second").unwrap();
+    store.durable(&[a, b]).wait().unwrap();
+    let capture = store.capture(CaptureKind::Backup).unwrap();
+    // Gone before it is resolved, and its id is nobody's yet.
+    store.release(a, a_is.len);
+    assert_eq!(store.stats().records, 1);
+    let (c, c_is) = append(&store, b'c', b"third").unwrap();
+    assert_ne!(c, a);
+    let at = [a, b].map(|id| store.resolve(&capture, id).unwrap());
+    assert_ne!(at[0], at[1]);
+    let capture = store.resolved(capture);
+    // And after.
+    store.release(b, b_is.len);
+    for (at, expect, payload) in [(at[0], a_is, &b"first"[..]), (at[1], b_is, b"second")] {
+        let read = |expect| {
+            store
+                .read_captured(&capture, at, expect, Instant::now())
+                .wait()
+        };
+        assert_eq!(&*read(expect).unwrap(), payload);
+        let other = Expect { db: 9, ..expect };
+        assert_eq!(read(other).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+    assert_eq!(read(&store, c, c_is).unwrap(), b"third");
+    store.release(c, c_is.len);
+    assert_eq!(store.stats().records, 0);
+}
+
+fn captures_take_turns(store: impl Captures) {
+    let (a, is) = append(&store, b'a', b"value").unwrap();
+    store.durable(&[a]).wait().unwrap();
+    let first = store.capture(CaptureKind::FullSync).unwrap();
+    assert!(store.try_capture(CaptureKind::Backup).unwrap().is_none());
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| store.capture(CaptureKind::Backup).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!second.is_finished());
+        let at = store.resolve(&first, a).unwrap();
+        let first = store.resolved(first);
+        // The second has the turn while the first is read.
+        let second = second.join().unwrap();
+        assert_eq!(store.resolve(&second, a).unwrap(), at);
+        let read = store.read_captured(&first, at, is, Instant::now());
+        assert_eq!(&*read.wait().unwrap(), b"value");
+    });
+    assert!(store.try_capture(CaptureKind::Backup).unwrap().is_some());
+    store.release(a, is.len);
+}
+
+fn a_dropped_capture_holds_nothing(store: impl Captures) {
+    let (a, is) = append(&store, b'a', b"value").unwrap();
+    store.durable(&[a]).wait().unwrap();
+    let capture = store.capture(CaptureKind::Checkpoint).unwrap();
+    store.resolve(&capture, a).unwrap();
+    store.release(a, is.len);
+    drop(capture);
+    drop(store.try_capture(CaptureKind::Checkpoint).unwrap().unwrap());
+    // The id released meanwhile can be given out again, and once.
+    let (b, b_is) = append(&store, b'b', b"b").unwrap();
+    let (c, c_is) = append(&store, b'c', b"c").unwrap();
+    assert_ne!(b, c);
+    store.release(b, b_is.len);
+    store.release(c, c_is.len);
+}
+
+fn publish(store: &impl Captures, ids: &[ExtentId]) -> (SnapshotId, Vec<super::capture::Location>) {
+    let capture = store.capture(CaptureKind::Checkpoint).unwrap();
+    let at = ids.iter().map(|id| store.resolve(&capture, *id).unwrap());
+    let at = at.collect();
+    (store.publish(store.resolved(capture)).unwrap(), at)
+}
+
+fn only_a_checkpoint_is_published(store: impl Captures) {
+    for kind in [CaptureKind::FullSync, CaptureKind::Backup] {
+        let capture = store.resolved(store.capture(kind).unwrap());
+        let refused = store.publish(capture).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{kind:?}");
+    }
+    let (first, _) = publish(&store, &[]);
+    let (second, _) = publish(&store, &[]);
+    assert_eq!(first.tier, second.tier);
+    assert!(first.number < second.number);
+}
+
+fn a_start_finds_what_the_snapshot_names(store: MemoryStore) {
+    let (a, a_is) = append(&store, b'a', b"first").unwrap();
+    let (between, _) = append(&store, b'x', b"").unwrap();
+    let (b, b_is) = append(&store, b'b', b"second").unwrap();
+    store.durable(&[a, b]).wait().unwrap();
+    store.release(between, 0);
+    let hash = store.record_hash(b"key");
+    let (snapshot, at) = publish(&store, &[a, b]);
+    // After it: released, and appended.
+    store.release(a, a_is.len);
+    let (late, _) = append(&store, b'c', b"late").unwrap();
+    store.durable(&[late]).wait().unwrap();
+
+    let store = MemoryStore::recover(store, Some(snapshot)).unwrap();
+    assert_eq!(store.record_hash(b"key"), hash);
+    let nowhere = super::capture::Location {
+        segment: u64::MAX,
+        offset: 0,
+    };
+    let refused = store.bind(ExtentId(9), nowhere, 5).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    // By the ids they had, in any order, with one between them that is free.
+    store.bind(b, at[1], b_is.len).unwrap();
+    store.bind(a, at[0], a_is.len).unwrap();
+    store.bound();
+    store.started();
+    assert_eq!((store.stats().records, store.stats().live_bytes), (2, 11));
+    assert_eq!(read(&store, a, a_is).unwrap(), b"first");
+    assert_eq!(read(&store, b, b_is).unwrap(), b"second");
+    let mut given = vec![a, b];
+    for key in 0..10 {
+        let (id, _) = append(&store, key, b"new").unwrap();
+        assert!(!given.contains(&id));
+        given.push(id);
+    }
+    // A record appended now is where none of the snapshot's is.
+    let (_, new) = publish(&store, &given[2..]);
+    assert!(new.iter().all(|new| !at.contains(new)));
+}
+
+fn a_load_may_go_past_the_bound(store: MemoryStore) {
+    let full = |store: &MemoryStore| loop {
+        if let Err(e) = append(store, 0, &[0; 500]) {
+            assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+            break;
+        }
+    };
+    full(&store);
+    let (snapshot, _) = publish(&store, &[]);
+    store.loading();
+    append(&store, 1, &[0; 500]).unwrap();
+    store.started();
+    full(&store);
+    // A start is one too.
+    let store = MemoryStore::recover(store, Some(snapshot)).unwrap();
+    store.bound();
+    for key in 0..20 {
+        append(&store, key, &[0; 500]).unwrap();
+    }
+    store.started();
+    full(&store);
+}
+
+fn a_snapshot_goes_once_a_later_one_is_installed(store: MemoryStore) {
+    let (a, a_is) = append(&store, b'a', b"value").unwrap();
+    let (b, b_is) = append(&store, b'b', b"other").unwrap();
+    store.durable(&[a, b]).wait().unwrap();
+    let (first, of_first) = publish(&store, &[a]);
+    let (second, of_second) = publish(&store, &[b]);
+    // The second may not be in place: a start may find either.
+    let store = MemoryStore::recover(store, Some(first)).unwrap();
+    assert_eq!(store.stats().snapshots, 2);
+    let refused = store.bind(b, of_second[0], b_is.len).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    store.bind(a, of_first[0], a_is.len).unwrap();
+    store.bound();
+    store.started();
+    let (third, of_third) = publish(&store, &[a]);
+    assert!(third.number > second.number);
+    assert_eq!(store.stats().snapshots, 3);
+    store.installed(third);
+    assert_eq!(store.stats().snapshots, 1);
+    let store = MemoryStore::recover(store, Some(third)).unwrap();
+    store.bind(a, of_third[0], a_is.len).unwrap();
+    store.bound();
+    assert_eq!(read(&store, a, a_is).unwrap(), b"value");
+    let gone = MemoryStore::recover(store, Some(second)).map(|_| ());
+    assert_eq!(gone.unwrap_err().kind(), io::ErrorKind::NotFound);
+}
+
+/// The log alone, or a dump with every value in it: what was on disk is nobody's.
+fn a_start_without_a_snapshot_has_no_records(store: MemoryStore) {
+    let (a, is) = append(&store, b'a', &[1; 900]).unwrap();
+    store.durable(&[a]).wait().unwrap();
+    let hash = store.record_hash(b"key");
+    let store = MemoryStore::recover(store, None).unwrap();
+    store.bound();
+    store.started();
+    assert_eq!(held(&store), (0, 0));
+    assert_eq!(store.record_hash(b"key"), hash);
+    let (a, _) = append(&store, b'a', &[2; 900]).unwrap();
+    store.durable(&[a]).wait().unwrap();
+    assert_eq!(read(&store, a, is).unwrap(), [2; 900]);
+    // One that was published stays, for a start that names it.
+    let (snapshot, at) = publish(&store, &[a]);
+    let store = MemoryStore::recover(store, None).unwrap();
+    store.bound();
+    assert_eq!((held(&store), store.stats().snapshots), ((0, 0), 1));
+    let store = MemoryStore::recover(store, Some(snapshot)).unwrap();
+    store.bind(a, at[0], is.len).unwrap();
+    store.bound();
+    assert_eq!(read(&store, a, is).unwrap(), [2; 900]);
+}
+
+fn a_snapshot_of_another_tier_is_not_found(store: MemoryStore) {
+    let other = MemoryStore::new(1, 4000);
+    let publish_one = |store: &MemoryStore| {
+        let (a, _) = append(store, b'a', b"value").unwrap();
+        store.durable(&[a]).wait().unwrap();
+        publish(store, &[a]).0
+    };
+    let (ours, theirs) = (publish_one(&store), publish_one(&other));
+    assert_eq!(ours.number, theirs.number);
+    let refused = MemoryStore::recover(store, Some(theirs)).map(|_| ());
+    assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::NotFound);
+}
+
+/// Several threads resolve while keys are deleted and written.
+fn records_are_resolved_while_others_are_released(store: impl Captures) {
+    const RECORDS: u8 = 60;
+    let records = (0..RECORDS).map(|key| append(&store, key, &[key; 20]).unwrap());
+    let records: Vec<_> = records.collect();
+    let ids: Vec<_> = records.iter().map(|&(id, _)| id).collect();
+    store.durable(&ids).wait().unwrap();
+    let capture = store.capture(CaptureKind::FullSync).unwrap();
+    let mut at = Vec::new();
+    std::thread::scope(|scope| {
+        let (store, capture) = (&store, &capture);
+        let resolving: Vec<_> = ids
+            .chunks(15)
+            .map(|ids| {
+                scope.spawn(move || {
+                    let at = ids.iter().map(|id| store.resolve(capture, *id).unwrap());
+                    at.collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        scope.spawn(|| {
+            for (n, &(id, is)) in records.iter().enumerate() {
+                store.release(id, is.len);
+                let (new, new_is) = append(store, 200, &[n as u8; 20]).unwrap();
+                assert!(!ids.contains(&new), "an id of the capture is given out");
+                store.release(new, new_is.len);
+            }
+        });
+        for part in resolving {
+            at.extend(part.join().unwrap());
+        }
+    });
+    let capture = store.resolved(capture);
+    for (key, (at, (_, is))) in at.into_iter().zip(records).enumerate() {
+        let read = store.read_captured(&capture, at, is, Instant::now());
+        assert_eq!(*read.wait().unwrap(), [key as u8; 20]);
+    }
+    assert_eq!(held(&store), (0, 0));
 }
