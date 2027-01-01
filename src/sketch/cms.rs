@@ -340,28 +340,40 @@ impl CountMin {
 /// the total count the weighted sum of theirs, each count taken as a signed
 /// 64-bit number. `None` if a counter's sum is below 0 or above what it
 /// holds, or the count's below 0 or above 2^63 − 1, as Redis refuses them.
-/// The sums are exact (128 bits), so a weight that would wrap a 64-bit
-/// product is refused too.
-pub fn merged(sources: &[(&CountMin, i64)], cell: u8) -> Result<Option<(Counters, u64)>, CmsError> {
-    let count: i128 = sources
+/// Each product, and each sum on the way, is to be a signed 64-bit number too,
+/// as in Redis; unless the merge was `applied` by another node or came from
+/// an AOF: 1.3.x took any whose end was in range.
+pub fn merged(
+    sources: &[(&CountMin, i64)],
+    cell: u8,
+    applied: bool,
+) -> Result<Option<(Counters, u64)>, CmsError> {
+    let fits = |n: &i128| applied || i64::try_from(*n).is_ok();
+    let add = |sum: Option<i128>, (n, weight): (i128, i64)| {
+        let product = n.checked_mul(i128::from(weight)).filter(fits)?;
+        sum?.checked_add(product).filter(fits)
+    };
+    let count = sources
         .iter()
-        .map(|(s, w)| i128::from(s.count as i64) * i128::from(*w))
-        .sum();
-    if !(0..=i128::from(i64::MAX)).contains(&count) {
+        .map(|(s, w)| (i128::from(s.count as i64), *w))
+        .fold(Some(0), add)
+        .filter(|count| (0..=i128::from(i64::MAX)).contains(count));
+    let Some(count) = count else {
         return Ok(None);
-    }
+    };
     let n = sources.first().map_or(0, |(s, _)| s.counters.count());
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(n * usize::from(cell))
         .map_err(|_| CmsError::NoMemory)?;
     for at in 0..n {
-        let mut sum: i128 = 0;
-        for (s, w) in sources {
-            sum += i128::from(s.counters.get(at)) * i128::from(*w);
-        }
-        if !(0..=i128::from(top(cell))).contains(&sum) {
+        let sum = sources
+            .iter()
+            .map(|(s, w)| (i128::from(s.counters.get(at)), *w))
+            .fold(Some(0), add)
+            .filter(|sum| (0..=i128::from(top(cell))).contains(sum));
+        let Some(sum) = sum else {
             return Ok(None);
-        }
+        };
         out.extend_from_slice(&(sum as u64).to_le_bytes()[..usize::from(cell)]);
     }
     Ok(Some((Counters::from_bytes(out, cell), count as u64)))
@@ -441,7 +453,7 @@ mod tests {
     use super::*;
 
     fn merged4(sources: &[(&CountMin, i64)]) -> Result<Option<(Counters, u64)>, CmsError> {
-        merged(sources, 4)
+        merged(sources, 4, false)
     }
 
     fn rng(seed: &mut u64) -> u64 {
@@ -578,6 +590,22 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // Sums past 128 bits: of counters of 8 bytes, and of the counts.
+        let mut wide = CountMin::new(1, 1, 8).unwrap();
+        wide.incr_by(b"i", i64::MAX).unwrap();
+        for n in [4, 5, 6, 8, 9] {
+            let sources = vec![(&wide, i64::MAX); n];
+            assert!(merged(&sources, 8, false).unwrap().is_none(), "{n}");
+            assert!(merged(&sources, 8, true).unwrap().is_none(), "{n}");
+        }
+        let least = vec![(&wide, i64::MIN); 5];
+        assert!(merged(&least, 8, true).unwrap().is_none());
+        // A product past 64 bits that another takes away again: a merge 1.3.x
+        // did, and is applied.
+        let there_and_back = [(&x, i64::MAX), (&x, -i64::MAX), (&x, 1)];
+        assert!(merged(&there_and_back, 4, false).unwrap().is_none());
+        let (c, n) = merged(&there_and_back, 4, true).unwrap().unwrap();
+        assert_eq!((c.get(0), n), (5, 5));
         // The count: a signed 64-bit number, which must stay in range.
         let mut big = CountMin::new(1, 1, 4).unwrap();
         big.incr_held(b"i", i64::MAX).unwrap();

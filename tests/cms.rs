@@ -522,6 +522,44 @@ fn replicas_snapshots_and_the_aof_keep_every_counter() {
     let _ = std::fs::remove_dir_all(&replica_dir);
 }
 
+/// A `CMS.INCRBY` that adds and takes away is logged and sent as a command
+/// for each, in one step: a replica of 1.3.x applies those that add. One that
+/// only adds is logged as it came.
+#[test]
+fn an_increment_that_takes_away_is_logged_apart_in_one_step() {
+    let dir = tmp_dir("apart");
+    let server = Child::start(&dir, &["--aof"]);
+    let mut c = server.conn();
+    c.cmd(&["CMS.INITBYDIM", "k", "100", "3"]);
+    assert_eq!(
+        c.cmd(&["CMS.INCRBY", "k", "a", "5", "a", "-2", "b", "-9", "c", "4"]),
+        b"*4\r\n:5\r\n:3\r\n-CMS: INCRBY underflow\r\n:4\r\n"
+    );
+    c.cmd(&["CMS.INCRBY", "k", "a", "1", "c", "1"]);
+    let record = |words: &[&str]| -> String {
+        let mut out = format!("*{}\r\n", words.len());
+        for word in words {
+            out.push_str(&format!("${}\r\n{word}\r\n", word.len()));
+        }
+        out
+    };
+    let want = [
+        &["MULTI"][..],
+        &["CMS.INCRBY", "k", "a", "5"],
+        &["CMS.INCRBY", "k", "a", "-2"],
+        &["CMS.INCRBY", "k", "c", "4"],
+        &["EXEC"],
+        &["CMS.INCRBY", "k", "a", "1", "c", "1"],
+    ]
+    .map(record)
+    .concat();
+    wait_until("the log", || {
+        let log = std::fs::read(dir.join("appendonly.aof")).unwrap_or_default();
+        String::from_utf8_lossy(&log).ends_with(&want)
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ── Generic commands ─────────────────────────────────────────────────────
 
 #[test]

@@ -1336,17 +1336,7 @@ pub fn execute_command(mut ctx: Ctx) -> Vec<u8> {
     crate::cmdstats::note_last_command(elapsed);
     crate::latency::note_command(ctx.latency, name, elapsed);
     if !crate::commands::blocking::parked(ctx) {
-        if ctx.cluster.enabled
-            && name.starts_with("FT.")
-            && crate::cluster::search::is_forwarded(ctx)
-        {
-            // This node's part of a search another coordinates: counted by
-            // the name Redis gives it (`_ft.search`), apart from the
-            // searches clients sent here.
-            crate::cmdstats::record(&format!("_{name}"), &ctx.cmd, &reply, elapsed);
-        } else {
-            crate::cmdstats::record(name, &ctx.cmd, &reply, elapsed);
-        }
+        crate::cmdstats::record(name, &ctx.cmd, &reply, elapsed);
     }
     // An index definition goes to the rest of the cluster once it is made
     // here, with nothing held: see `cluster::ddl`.
@@ -3784,10 +3774,10 @@ fn notify_failed_bf_write(ctx: &Ctx) {
 ///   again under it.
 /// * `CMS.INCRBY`: the sketch found under the shard's read lock, and
 ///   checked and added to under one hold of its own write lock; two of
-///   them on a key run one before the other. Its additions commute (each
-///   counter is held at 2^32 − 1, the total wraps, and an item at the top
-///   is answered with an error but added to all the same), so the sketch
-///   ends as it would in either order.
+///   them on a key run one before the other. Which comes first can decide
+///   whether an item fits (one that does not changes nothing), as it can
+///   for two clients of Redis: each is answered by what it found, and the
+///   sketch is what the two leave in the order they ran.
 ///
 /// The hash commands only while no search index is defined: they bring the
 /// indexes up to date after the shard is let go of, and two of them beside

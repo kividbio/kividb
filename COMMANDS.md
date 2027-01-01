@@ -890,7 +890,7 @@ Redis can `RESTORE`. `TYPE` is `CMSk-TYPE`; the ACL category is `@cms`.
 | `CMS.INITBYPROB` | `CMS.INITBYPROB key error probability [CELL_SIZE 1\|2\|4\|8]` | Width `ceil(2 / error)`, depth `ceil(log10(probability) / log10(0.5))`, as Redis sizes them; both in (0, 1) |
 | `CMS.INCRBY` | `CMS.INCRBY key item increment [item increment ...]` | One reply per item: its count after the increment, which may be negative. An item that would take one of its counters past what it holds, or below 0, is answered `CMS: INCRBY overflow` or `CMS: INCRBY underflow` and changes nothing; the others are added |
 | `CMS.QUERY` | `CMS.QUERY key item [item ...]` | One count per item |
-| `CMS.MERGE` | `CMS.MERGE destination numKeys source [source ...] [WEIGHTS weight [weight ...]]` | The destination (which must exist, and have the sources' width, depth and cell size) becomes the weighted sum of the sources; `CMS: MERGE overflow`, changing nothing, if a counter would be below 0 or above what it holds |
+| `CMS.MERGE` | `CMS.MERGE destination numKeys source [source ...] [WEIGHTS weight [weight ...]]` | The destination (which must exist, and have the sources' width, depth and cell size) becomes the weighted sum of the sources; `CMS: MERGE overflow`, changing nothing, if a counter would be below 0 or above what it holds, or a product or a sum on the way passes a signed 64-bit number |
 | `CMS.INFO` | `CMS.INFO key` | `width`, `depth`, `count` (the total added) and `cell_size`; a map in RESP3 |
 
 ### Differences from Redis

@@ -510,8 +510,9 @@ other files:
 - Count-min sketches: counts are Redis's exactly (items are placed as
   Redis places them), with counters of 1, 2, 4 or 8 bytes (`CELL_SIZE`).
   1.3.x does not read a sketch whose counters are not of 4 bytes, the
-  default, nor apply an increment below 0: use them once every node, and
-  every version that may have to read the files, is 1.4. `COPY` copies one, which Redis refuses. A sketch has
+  default, nor apply an increment below 0 (it applies the other items of the
+  same command): use them once every node, and every version that may have to
+  read the files, is 1.4. `COPY` copies one, which Redis refuses. A sketch has
   at most 134,217,728 counters and 65,536 rows, made or loaded; `CMS.INCRBY`,
   `CMS.QUERY` and `CMS.MERGE` have per-command limits, checked before they
   start. `CMS.MERGE` names its sources as keys (ACL patterns and cluster

@@ -72,21 +72,33 @@ pub(crate) fn arity(name: &str) -> Option<i16> {
 
 /// What a `CMS.INCRBY` that answered `reply` is sent on as: the items it
 /// added, without those it refused, which a replica or a log of 1.3.x would
-/// add to by its own rules. `None` if it added none.
-pub(crate) fn incrby_feed(cmd: &[&[u8]], reply: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// add to by its own rules. In their order, and where items to take away come
+/// next to items to add, in a command for each: 1.3.x refuses a command with a
+/// negative increment whole. They are one step to a replica and the AOF
+/// (`replication::replicate_feeds`).
+pub(crate) fn incrby_feed(cmd: &[&[u8]], reply: &[u8]) -> Vec<Vec<Vec<u8>>> {
     if reply.first() != Some(&b'*') {
         // Applied from a stream: sent on as it came.
-        return Some(cmd.iter().map(|word| word.to_vec()).collect());
+        return vec![cmd.iter().map(|word| word.to_vec()).collect()];
     }
     // One line for each item, after the array's.
     let lines = reply.split(|b| *b == b'\n').skip(1);
-    let mut parts: Vec<Vec<u8>> = cmd[..2].iter().map(|word| word.to_vec()).collect();
+    let mut feeds: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut taking = None;
     for (pair, line) in cmd[2..].as_chunks::<2>().0.iter().zip(lines) {
-        if line.first() != Some(&b'-') {
-            parts.extend(pair.iter().map(|word| word.to_vec()));
+        if line.first() == Some(&b'-') {
+            continue;
+        }
+        let takes = pair[1].first() == Some(&b'-');
+        if taking != Some(takes) {
+            taking = Some(takes);
+            feeds.push(cmd[..2].iter().map(|word| word.to_vec()).collect());
+        }
+        if let Some(feed) = feeds.last_mut() {
+            feed.extend(pair.iter().map(|word| word.to_vec()));
         }
     }
-    (parts.len() > 2).then_some(parts)
+    feeds
 }
 
 /// What `CMS.INITBYDIM` and `CMS.INITBYPROB` are sent on as: without a
@@ -520,7 +532,7 @@ fn merge(ctx: &mut Ctx) -> Vec<u8> {
     }
     debug_assert!(!crate::sketch::room::asking());
     let weighted: Vec<(&CountMin, i64)> = copies.iter().zip(weights).collect();
-    let (sums, count) = match merged(&weighted, cell) {
+    let (sums, count) = match merged(&weighted, cell, ctx.apply_replication) {
         Ok(Some(done)) => done,
         Ok(None) => return resp_error("CMS: MERGE overflow"),
         Err(e) => return cms_error(e),
@@ -551,5 +563,38 @@ mod tests {
         assert_eq!(arity("CMS.QUERY"), Some(-3));
         assert_eq!(arity("CMS.INFO"), Some(2));
         assert_eq!(arity("CMS.NOPE"), None);
+    }
+
+    /// The items added and the items taken away go in commands of their own,
+    /// in the order they came; those refused do not go.
+    #[test]
+    fn what_is_taken_away_is_sent_apart() {
+        let feeds = |line: &str, reply: &str| -> Vec<String> {
+            let cmd: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+            incrby_feed(&cmd, reply.as_bytes())
+                .iter()
+                .map(|feed| String::from_utf8(feed.join(&b' ')).unwrap())
+                .collect()
+        };
+        assert_eq!(
+            feeds(
+                "CMS.INCRBY k a 5 b 0 a -2 c -9 b -1 c 3",
+                "*6\r\n:5\r\n:0\r\n:3\r\n-CMS: x\r\n:0\r\n:3\r\n"
+            ),
+            [
+                "CMS.INCRBY k a 5 b 0",
+                "CMS.INCRBY k a -2 b -1",
+                "CMS.INCRBY k c 3"
+            ]
+        );
+        assert_eq!(
+            feeds("CMS.INCRBY k a 1 c -9 b 1", "*3\r\n:1\r\n-CMS: x\r\n:1\r\n"),
+            ["CMS.INCRBY k a 1 b 1"]
+        );
+        assert!(feeds("CMS.INCRBY k c -9", "*1\r\n-CMS: x\r\n").is_empty());
+        assert_eq!(
+            feeds("CMS.INCRBY k a 1 b -1", "+OK\r\n"),
+            ["CMS.INCRBY k a 1 b -1"]
+        );
     }
 }
