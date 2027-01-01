@@ -3894,6 +3894,9 @@ pub(crate) fn write_and_install(
     generation: u64,
     alone: bool,
 ) -> std::io::Result<()> {
+    if injected_failure_for_now("checkpoint-fails") {
+        return Err(std::io::Error::other("the checkpoint was to fail"));
+    }
     let tmp = temp_dump_name();
     let snapshot = frozen
         .write_file(&tmp)
@@ -4353,7 +4356,8 @@ pub fn spawn_auto_rewrite_thread(
             {
                 log_info!("AOF: a checkpoint, as the start found more than one tier snapshot");
                 if let Err(e) = checkpoint(&store, &index_store) {
-                    log_warn!("AOF: that checkpoint failed: {e}");
+                    log_warn!("AOF: that checkpoint failed, and is taken again: {e}");
+                    CHECKPOINT_TO_SETTLE.store(true, Ordering::Relaxed);
                 }
                 continue;
             }
@@ -4932,23 +4936,25 @@ pub fn replay_aof(
         } else {
             crate::vector::quant::without_quant_options(cmd).0
         };
-        if env
-            .apply_command(
-                cmd,
-                store,
-                repl_state,
-                index_store,
-                dict_store,
-                wait_table,
-                ts_index,
-                config,
-                compaction_tx,
-                &mut selected_db,
-                &watch_registry,
-                "aof-replay",
-            )
-            .is_err()
-        {
+        let applied = env.apply_command(
+            cmd,
+            store,
+            repl_state,
+            index_store,
+            dict_store,
+            wait_table,
+            ts_index,
+            config,
+            compaction_tx,
+            &mut selected_db,
+            &watch_registry,
+            "aof-replay",
+        );
+        if let Err(e) = applied {
+            // Not left out, as a record with an error of its own is: it had none.
+            if e.is::<crate::replication::replica_client::Unread>() {
+                return Err(std::io::Error::other(e.to_string()));
+            }
             stats.errors += 1;
         }
         if let Some(delay) = test_replay_delay() {
@@ -5644,7 +5650,9 @@ pub fn recover_local(
 
     // The commands of a log put their series in the index of labels; a snapshot
     // does not hold it, so those of the dump are put in here.
-    crate::store::rebuild_ts_label_index(store, ts_index);
+    if let Err(e) = crate::store::rebuild_ts_label_index(store, ts_index) {
+        fatal_persistence(&format!("the labels of the time series are not known: {e}"));
+    }
     tier_started(aof_enabled);
     recovery
 }
@@ -5775,7 +5783,7 @@ fn preload(
         index_names = index_schemas.into_iter().map(|s| s.name).collect();
         keys
     };
-    crate::store::rebuild_ts_label_index(store, ts_index);
+    crate::store::rebuild_ts_label_index(store, ts_index)?;
     log_info!("preload-file: {keys} keys from the base snapshot");
 
     if let Some(incr) = incr {

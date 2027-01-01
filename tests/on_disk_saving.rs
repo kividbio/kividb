@@ -61,6 +61,11 @@ impl Conn {
         }
     }
 
+    /// How long a reply may take from now on.
+    fn answers_within(&mut self, time: Duration) {
+        self.0.get_mut().set_read_timeout(Some(time)).unwrap();
+    }
+
     fn cmd(&mut self, line: &str) -> String {
         self.send(line);
         self.read()
@@ -341,7 +346,7 @@ fn captures_take_turns() {
         return;
     }
     for io in io_models() {
-        let held_at = [("KIVIDB_TEST_FAILPOINTS", "snapshot-writing")];
+        let held_at = [("KIVIDB_TEST_FAILPOINTS", "snapshot-writing,capture-waits")];
         let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
         let server = Server::start_with(dir, io, &[], &held_at);
         let mut conn = server.conn();
@@ -355,9 +360,14 @@ fn captures_take_turns() {
         };
         wait_until("the capture", || held(1).exists());
         replica.cmd(&format!("REPLICAOF 127.0.0.1 {}", server.port));
-        std::thread::sleep(Duration::from_millis(500));
+        let waits = server.dir.path().join("failpoint.capture-waits.1");
+        wait_until("the full sync to wait", || waits.exists());
+        // Past this it waits for the turn.
+        std::fs::remove_file(waits).unwrap();
         // It has not held writes back to wait: it has not begun.
+        conn.answers_within(Duration::from_secs(5));
         assert_eq!(conn.cmd("SET since v"), "OK", "{io}");
+        conn.answers_within(Duration::from_secs(30));
         assert_eq!(info(&mut conn, "sync_full:"), 0, "{io}");
         std::fs::remove_file(held(1)).unwrap();
         wait_until("the full sync", || held(2).exists());
@@ -649,7 +659,9 @@ fn a_start_takes_what_is_on_disk_by_where_it_is() {
             assert!(!dump.windows(50).any(|some| some == [b'v'; 50]), "{case}");
             kill(server);
 
-            let server = kept(&dir, io, &extra);
+            // Nor for a fingerprint, as with more values than are read for one.
+            let env = [KEPT, ("KIVIDB_TEST_FAILPOINTS", "digest-too-many")];
+            let server = Server::start_with(dir.clone(), io, &extra, &env);
             let mut conn = server.conn();
             assert_eq!(number(&mut conn, "DEBUG TIER RECORDS"), records, "{case}");
             assert_eq!(number(&mut conn, "DEBUG TIER READS"), 1, "{case}");
@@ -955,4 +967,277 @@ fn a_start_refuses_places_it_cannot_go_by() {
     // None of that changed anything.
     let server = kept(&dir, io_models()[0], &[]);
     assert_eq!(dataset(&mut server.conn()), all);
+}
+
+/// A server whose log is in `server.log`.
+fn logged(dir: &Dir, io: &str, extra: &[&str], env: &[(&str, &str)]) -> Server {
+    let log = std::fs::File::create(dir.path().join("server.log")).unwrap();
+    let (child, port) = common::start_verified(|port| {
+        Command::new(env!("CARGO_BIN_EXE_kividb"))
+            .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
+            .args(["--enable-debug-command", "yes", "--threads", "3"])
+            .args(["--io-model", io])
+            .args(extra)
+            .envs(env.iter().copied())
+            .current_dir(dir.path())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log.try_clone().unwrap()))
+            .spawn()
+            .unwrap()
+    });
+    Server {
+        child,
+        port,
+        dir: dir.clone(),
+    }
+}
+
+fn log_says(dir: &Dir, what: &str) -> bool {
+    let log = std::fs::read_to_string(dir.path().join("server.log")).unwrap();
+    log.contains(what)
+}
+
+/// The fingerprint a replica is continued by has the values on disk: with the same of
+/// them it is continued, in memory there or not, and with another it is sent all. So it
+/// is when one cannot be read, or they are too many to be.
+#[test]
+fn a_replica_is_continued_only_with_the_same_values_on_disk() {
+    for io in io_models() {
+        for (case, keys, env, full) in [
+            ("the same", 0, ("NONE", ""), 0),
+            ("another", 0, ("NONE", ""), 1),
+            ("unread", 0, ("KIVIDB_TEST_TIER_FAIL", "4"), 1),
+            ("read in the end", 0, ("KIVIDB_TEST_TIER_FAIL", "3"), 0),
+            (
+                "too many",
+                1,
+                ("KIVIDB_TEST_FAILPOINTS", "digest-too-many"),
+                1,
+            ),
+        ] {
+            let case = format!("{io}, {case}");
+            let (m, r) = (new_dir(), new_dir());
+            let extra = ["--appendonly", "yes"];
+            let master = kept(&m, io, &extra);
+            let mut conn = master.conn();
+            if case.ends_with("unread") || case.ends_with("read in the end") || keys > 0 {
+                // No series: those are read first.
+                conn.cmd("DEBUG TIER KEEP -1");
+                conn.cmd(&format!("SET timed {}", value(1)));
+            } else {
+                fill(&mut conn);
+            }
+            let replica = kept(&r, io, &extra);
+            let mut copy = replica.conn();
+            copy.cmd(&format!("REPLICAOF 127.0.0.1 {}", master.port));
+            in_step(&mut copy);
+            let all = dataset_on_disk(&mut conn);
+            assert_eq!(dataset(&mut copy), all, "{case}");
+            checkpoint(&r, &mut copy, "yes");
+            kill(replica);
+            if case.ends_with("another") {
+                conn.cmd(&format!("SET timed {}", value(2)));
+            }
+            let all = dataset_on_disk(&mut conn);
+            checkpoint(&m, &mut conn, "yes");
+            kill(master);
+
+            let master = logged(&m, io, &extra, &[KEPT, env]);
+            let to = master.port.to_string();
+            let more = ["--appendonly", "yes", "--replicaof", "127.0.0.1", &to];
+            let replica = kept(&r, io, &more);
+            let mut copy = replica.conn();
+            in_step(&mut copy);
+            let mut conn = master.conn();
+            assert_eq!(info(&mut conn, "sync_full:"), full, "{case}");
+            assert_eq!(dataset(&mut copy), all, "{case}");
+            let none = case.ends_with("unread") || keys > 0;
+            assert_eq!(log_says(&m, "has no fingerprint"), none, "{case}");
+        }
+    }
+}
+
+/// A start whose log holds a write to a value on disk.
+fn with_a_write_in_the_log(io: &str, writes: &[&str]) -> (Dir, Vec<String>) {
+    let dir = new_dir();
+    let extra = ["--appendonly", "yes", "--appendfsync", "always"];
+    let server = kept(&dir, io, &extra);
+    let mut conn = server.conn();
+    conn.cmd("DEBUG TIER KEEP -1");
+    conn.cmd(&format!("SET a {}", value(1)));
+    conn.cmd(&format!("SET b {}", value(2)));
+    assert_eq!(number(&mut conn, "DEBUG TIER DEMOTE a b"), 2);
+    checkpoint(&dir, &mut conn, "yes");
+    for write in writes {
+        let reply = conn.cmd(write);
+        assert!(!reply.starts_with('-'), "{write}: {reply}");
+    }
+    let all = dataset(&mut conn);
+    kill(server);
+    (dir, all)
+}
+
+/// A write in the log whose value cannot be read stops the start: without it, the
+/// dataset would be another. What is on disk is left as it is. A busy disk is asked
+/// again.
+#[test]
+fn a_log_is_replayed_whole_or_not_at_all() {
+    for io in io_models() {
+        for writes in [
+            &["APPEND a more"][..],
+            &["MULTI", "SET c v", "APPEND a more", "APPEND b more", "EXEC"],
+            &["RENAME a c", "COPY c a"],
+        ] {
+            let case = format!("{io}, {writes:?}");
+            let (dir, all) = with_a_write_in_the_log(io, writes);
+            let files = ["dump.kdb", "appendonly.aof"].map(|name| dir.path().join(name));
+            let there = snapshots(&dir);
+            let before = files.clone().map(|file| std::fs::read(file).unwrap());
+            let extra = ["--appendonly", "yes"];
+            let said = refusal(&dir, &extra, &[KEPT, ("KIVIDB_TEST_TIER_FAIL", "1")]);
+            assert!(said.contains("could not be applied"), "{case}: {said}");
+            assert!(said.contains("FATAL"), "{case}: {said}");
+            assert!(
+                files.map(|file| std::fs::read(file).unwrap()) == before,
+                "{case}"
+            );
+            assert_eq!(snapshots(&dir), there, "{case}");
+            let busy = [KEPT, ("KIVIDB_TEST_TIER_REFUSE", "3")];
+            let server = logged(&dir, io, &extra, &busy);
+            assert_eq!(dataset(&mut server.conn()), all, "{case}");
+        }
+    }
+}
+
+/// So a script in the log, whatever it makes of the error itself.
+#[cfg(feature = "lua")]
+#[test]
+fn a_script_in_the_log_is_replayed_whole_or_not_at_all() {
+    for call in ["call", "pcall"] {
+        let io = io_models()[0];
+        let (dir, _) = with_a_write_in_the_log(io, &[]);
+        let script = format!("redis.{call}('APPEND', 'a', 'more') return 1");
+        let record = format!(
+            "*3\r\n$4\r\nEVAL\r\n${}\r\n{script}\r\n$1\r\n0\r\n",
+            script.len()
+        );
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("appendonly.aof"))
+            .unwrap();
+        log.write_all(record.as_bytes()).unwrap();
+        drop(log);
+        let extra = ["--appendonly", "yes"];
+        let said = refusal(&dir, &extra, &[KEPT, ("KIVIDB_TEST_TIER_FAIL", "1")]);
+        assert!(said.contains("could not be applied"), "{call}: {said}");
+        let busy = [KEPT, ("KIVIDB_TEST_TIER_REFUSE", "3")];
+        let server = logged(&dir, io, &extra, &busy);
+        let wanted = format!("{}more", value(1));
+        assert_eq!(server.conn().cmd("GET a"), wanted, "{call}");
+    }
+}
+
+/// The labels of a series on disk are read again when they cannot be, and then the
+/// start fails: it would be found by none of them.
+#[test]
+fn a_start_has_the_labels_of_every_series_or_fails() {
+    let io = io_models()[0];
+    let dir = new_dir();
+    let server = kept(&dir, io, &[]);
+    let mut conn = server.conn();
+    conn.cmd("DEBUG TIER KEEP -1");
+    conn.cmd("TS.CREATE one LABELS k v");
+    conn.cmd("TS.CREATE two LABELS k v");
+    assert_eq!(number(&mut conn, "DEBUG TIER DEMOTE one two"), 2);
+    assert_eq!(conn.cmd("SAVE"), "OK");
+    kill(server);
+    let said = refusal(&dir, &[], &[KEPT, ("KIVIDB_TEST_TIER_FAIL", "1000")]);
+    assert!(said.contains("could not be read from disk"), "{said}");
+    for (name, n) in [
+        ("KIVIDB_TEST_TIER_FAIL", "2"),
+        ("KIVIDB_TEST_TIER_REFUSE", "5"),
+    ] {
+        let server = logged(&dir, io, &[], &[KEPT, (name, n)]);
+        let found = server.conn().cmd("TS.QUERYINDEX k=v");
+        assert!(
+            found == "[one two]" || found == "[two one]",
+            "{name} {found}"
+        );
+    }
+}
+
+/// A snapshot that no dump names goes too, by a checkpoint of the start's own, which is
+/// taken again if it fails. That of a dump with every value in it has no records, and
+/// starts none.
+#[test]
+fn a_snapshot_that_nothing_names_goes() {
+    let io = io_models()[0];
+    let dir = new_dir();
+    let extra = ["--appendonly", "yes", "--appendfsync", "always"];
+    let env = [KEPT, ("KIVIDB_TEST_FAILPOINTS", "snapshot-published")];
+    let server = Server::start_with(dir.clone(), io, &extra, &env);
+    let mut conn = server.conn();
+    conn.cmd("DEBUG TIER KEEP -1");
+    conn.cmd(&format!("SET a {}", value(1)));
+    assert_eq!(number(&mut conn, "DEBUG TIER DEMOTE a"), 1);
+    conn.cmd("BGREWRITEAOF");
+    let held = dir.path().join("failpoint.snapshot-published.1");
+    wait_until("the snapshot", || held.exists());
+    kill(server);
+    std::fs::remove_file(held).unwrap();
+    let first = snapshots(&dir);
+    assert_eq!(first.len(), 1);
+
+    let fails = dir.path().join("inject.checkpoint-fails");
+    std::fs::write(&fails, "").unwrap();
+    let env = [KEPT, ("KIVIDB_TEST_FAILPOINTS", "checkpoint-fails")];
+    let server = logged(&dir, io, &extra, &env);
+    wait_until("it to fail", || log_says(&dir, "is taken again"));
+    assert_eq!(snapshots(&dir), first);
+    std::fs::remove_file(fails).unwrap();
+    wait_until("it to go", || {
+        let now = snapshots(&dir);
+        now.len() == 1 && now != first
+    });
+    let mut conn = server.conn();
+    assert_eq!(conn.cmd("GET a"), value(1));
+    conn.cmd("FLUSHALL");
+    checkpoint(&dir, &mut conn, "yes");
+    let last = snapshots(&dir);
+    assert_eq!(last.len(), 1);
+    kill(server);
+    if std::env::var_os("KIVIDB_TEST_TIER").is_some_and(|tier| tier == "disk") {
+        // Its first segment is there as well, which is no record's.
+        return;
+    }
+    let _server = logged(&dir, io, &extra, &[KEPT]);
+    std::thread::sleep(Duration::from_secs(12));
+    assert_eq!(snapshots(&dir), last);
+    assert!(!log_says(&dir, "a checkpoint, as the start found"));
+}
+
+/// A full sync whose replica leaves while it waits for another capture takes no cut.
+#[test]
+fn a_replica_that_leaves_before_its_turn_holds_no_writes() {
+    for io in io_models() {
+        let dir = new_dir();
+        let steps = "snapshot-writing,capture-waits";
+        let server = logged(&dir, io, &[], &[KEPT, ("KIVIDB_TEST_FAILPOINTS", steps)]);
+        let mut conn = server.conn();
+        fill(&mut conn);
+        let at = |step: &str| dir.path().join(format!("failpoint.{step}.1"));
+        assert!(conn.cmd("BGSAVE").starts_with("Background"), "{io}");
+        wait_until("the capture", || at("snapshot-writing").exists());
+        let copy = Server::start(io, &[]);
+        copy.conn()
+            .cmd(&format!("REPLICAOF 127.0.0.1 {}", server.port));
+        wait_until("the full sync to wait", || at("capture-waits").exists());
+        kill(copy);
+        // For the server to see its side closed.
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::remove_file(at("capture-waits")).unwrap();
+        std::fs::remove_file(at("snapshot-writing")).unwrap();
+        wait_until("it to be given up", || log_says(&dir, "is given up"));
+        assert_eq!(info(&mut conn, "sync_full:"), 0, "{io}");
+    }
 }

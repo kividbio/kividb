@@ -957,9 +957,17 @@ async fn run_replication_session(
         );
         let ours = {
             let store = store.clone();
-            crate::cpus::spawn_blocking(move || crate::replication::digest::dataset_digest(&store))
-                .await
-                .ok()
+            use crate::replication::digest::{TO_COMPARE, dataset_digest};
+            let digest =
+                crate::cpus::spawn_blocking(move || dataset_digest(&store, TO_COMPARE)).await;
+            match digest {
+                Ok(Ok(digest)) => Some(digest),
+                Ok(Err(e)) => {
+                    log_info!("Replication: This dataset has no fingerprint to compare: {e}");
+                    None
+                }
+                Err(_) => None,
+            }
         };
         let (ask_id, ask_offset) = match offered {
             Some((id, digest)) if ours == Some(digest) && id.len() == 40 => {
@@ -1339,7 +1347,7 @@ async fn run_replication_session(
                     crate::aof::log_superseded();
                     index_store.write().clear();
                     dict_store.write().clear();
-                    crate::store::rebuild_ts_label_index(store, ts_index);
+                    ts_index.write().clear();
                     wait_table.clear();
                     // `empty` now holds the old dataset, and takes it with
                     // it.
@@ -1378,6 +1386,9 @@ async fn run_replication_session(
         // The live dataset is replaced from here (already dropped, with
         // `repl-diskless-load` dropping it first).
         started.dataset_touched();
+        // Before writes are held, as some may have to be read from disk.
+        let ts_labels = crate::store::ts_labels(&staged.store)
+            .map_err(|e| SessionError::Link(format!("full sync: {e}")))?;
         {
             // Stop the world for the swap, the same way a checkpoint does, so a
             // local AOF record cannot straddle it.
@@ -1392,7 +1403,7 @@ async fn run_replication_session(
             crate::aof::log_superseded();
             index_store.write().clear();
             dict_store.write().clear();
-            crate::store::rebuild_ts_label_index(store, ts_index);
+            *ts_index.write() = ts_labels;
             wait_table.clear();
         }
         // The node now holds exactly the master's snapshot, not a dataset
@@ -2812,6 +2823,30 @@ async fn expect_ok(
     }
 }
 
+/// A write that is applied could not have a value it needs from disk: the dataset is
+/// not what it was made on, and none after it may be applied.
+#[derive(Debug)]
+pub(crate) struct Unread(String);
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a write could not be applied, as a value it needs could not be read: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Unread {}
+
+/// For how long a write is applied again whose value a busy disk had no time to read,
+/// and how long is waited before that, at first and at most. It is the position in
+/// the stream that waits, and whoever asks for that.
+const AGAIN_FOR: Duration = Duration::from_secs(30);
+const AGAIN_FIRST: Duration = Duration::from_millis(5);
+const AGAIN_LONGEST: Duration = Duration::from_millis(500);
+
 /// Built once when entering the master's replication byte stream — not per APPLY.
 ///
 /// Previously every replicated command reconstructed channels, ACL, client registry,
@@ -2975,7 +3010,7 @@ impl ReplicationApplyEnv {
             selected_db,
             watch_registry,
             peer_addr,
-        );
+        )?;
         if let Some((set_command, what)) = member_ttl
             && out.starts_with(b"-WRONGTYPE")
         {
@@ -2992,7 +3027,7 @@ impl ReplicationApplyEnv {
                 selected_db,
                 watch_registry,
                 peer_addr,
-            );
+            )?;
             if out.starts_with(b"-WRONGTYPE") {
                 return Err(Box::new(keydb::Unfollowable(what)));
             }
@@ -3007,7 +3042,8 @@ impl ReplicationApplyEnv {
         Ok(())
     }
 
-    /// One write from the master, applied; its reply.
+    /// One write from the master, applied; its reply. An error if the disk kept it
+    /// from being applied.
     #[allow(clippy::too_many_arguments)]
     fn execute_applied(
         &self,
@@ -3023,10 +3059,11 @@ impl ReplicationApplyEnv {
         selected_db: &mut usize,
         watch_registry: &dyn crate::watch::WatchNotifier,
         peer_addr: &str,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, Unread> {
         use crate::commands::ctx::Ctx;
         use crate::commands::execute_command;
-        let cmd_refs: Vec<&[u8]> = cmd.iter().map(|v| v.as_slice()).collect();
+        use crate::commands::handler;
+        let mut first = Some(cmd.iter().map(Vec::as_slice).collect());
 
         // A write the master made, or one the AOF holds, is applied to the
         // keys as they were when it was made: none of them has expired here
@@ -3042,47 +3079,69 @@ impl ReplicationApplyEnv {
                 .master_propagates_field_expiry
                 .load(Ordering::Relaxed),
         );
-        execute_command(Ctx {
-            cmd: cmd_refs,
-            store,
-            lastsave: &self.lastsave,
-            selected_db,
-            aof_tx: self.aof_tx.as_ref(),
-            // Re-read per command so `CONFIG SET appendonly yes` on a running
-            // replica starts logging immediately.
-            aof_enabled: self.aof_live
-                && crate::aof::AOF_ENABLED.load(std::sync::atomic::Ordering::Relaxed),
-            config,
-            started_at: &self.started_at,
-            index_store,
-            dict_store,
-            wait_table,
-            ts_index,
-            pubsub: &self.pubsub,
-            hub_tx: &self.discard_hub_tx,
-            repl_state,
-            watch_registry,
-            client_id: 0,
-            client_registry: &self.client_registry,
-            // Applying a replicated write locally, not replying to a real client.
-            resp: 2,
-            acl_store: &self.acl_store,
-            acl_log: &self.acl_log,
-            slowlog: &self.slowlog,
-            latency: &self.latency,
-            compaction_tx,
-            cluster: &self.cluster,
-            bypass_cluster_check: true,
-            apply_replication: true,
-            skip_write_side_effects: false,
-            peer_addr,
-            // Not read here: this context bypasses the cluster check.
-            peer_ipv6: false,
-            monitor_registry: &self.monitor_registry,
-            authenticated_user: "default",
-            tracking_table: &self.tracking_table,
-            blocking: None,
-        })
+        let _ = handler::take_unread();
+        let mut pause = AGAIN_FIRST;
+        let mut began: Option<Instant> = None;
+        loop {
+            let reply = execute_command(Ctx {
+                // Once, but for one that is applied again.
+                cmd: first
+                    .take()
+                    .unwrap_or_else(|| cmd.iter().map(Vec::as_slice).collect()),
+                store,
+                lastsave: &self.lastsave,
+                selected_db,
+                aof_tx: self.aof_tx.as_ref(),
+                // Re-read per command so `CONFIG SET appendonly yes` on a running
+                // replica starts logging immediately.
+                aof_enabled: self.aof_live
+                    && crate::aof::AOF_ENABLED.load(std::sync::atomic::Ordering::Relaxed),
+                config,
+                started_at: &self.started_at,
+                index_store,
+                dict_store,
+                wait_table,
+                ts_index,
+                pubsub: &self.pubsub,
+                hub_tx: &self.discard_hub_tx,
+                repl_state,
+                watch_registry,
+                client_id: 0,
+                client_registry: &self.client_registry,
+                // Applying a replicated write locally, not replying to a real client.
+                resp: 2,
+                acl_store: &self.acl_store,
+                acl_log: &self.acl_log,
+                slowlog: &self.slowlog,
+                latency: &self.latency,
+                compaction_tx,
+                cluster: &self.cluster,
+                bypass_cluster_check: true,
+                apply_replication: true,
+                skip_write_side_effects: false,
+                peer_addr,
+                // Not read here: this context bypasses the cluster check.
+                peer_ipv6: false,
+                monitor_registry: &self.monitor_registry,
+                authenticated_user: "default",
+                tracking_table: &self.tracking_table,
+                blocking: None,
+            });
+            match handler::take_unread() {
+                None => return Ok(reply),
+                // It has changed nothing: once more, in its place.
+                Some(handler::Unread::Busy)
+                    if began.get_or_insert_with(Instant::now).elapsed() < AGAIN_FOR =>
+                {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(AGAIN_LONGEST);
+                }
+                Some(_) => {
+                    let why = reply.strip_prefix(b"-").unwrap_or(&reply);
+                    return Err(Unread(String::from_utf8_lossy(why).trim_end().to_string()));
+                }
+            }
+        }
     }
 }
 

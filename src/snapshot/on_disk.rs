@@ -33,13 +33,14 @@ impl Turn {
         let Some(tier) = crate::tier::store().filter(|tier| tier.takes_captures()) else {
             return Ok(Turn(None));
         };
-        if !crate::write_gate::held_by_this_thread() {
-            return tier.capture(kind).map(|turn| Turn(Some(turn)));
+        if let Some(turn) = tier.try_capture(kind)? {
+            return Ok(Turn(Some(turn)));
         }
-        match tier.try_capture(kind)? {
-            Some(turn) => Ok(Turn(Some(turn))),
-            None => Err(io::Error::other("another snapshot is being captured")),
+        if crate::write_gate::held_by_this_thread() {
+            return Err(io::Error::other("another snapshot is being captured"));
         }
+        crate::aof::failpoint("capture-waits");
+        tier.capture(kind).map(|turn| Turn(Some(turn)))
     }
 
     pub(super) fn is_taken(&self) -> bool {
@@ -139,6 +140,15 @@ struct Places {
     pinned: Vec<Vec<Captured>>,
 }
 
+/// Where the places go. Writes go on meanwhile: whoever lays them out waits for the file,
+/// and does not gather in memory what that is behind with.
+fn places_spill() -> Spill {
+    Spill {
+        waits: true,
+        ..disk_spill()
+    }
+}
+
 /// Find out where the records of `dbs` are. The entries go, and the turn with
 /// them. `not_counted` has what the vectors took, and from then on what is held
 /// in their stead.
@@ -148,7 +158,7 @@ pub(super) fn resolve(
     not_counted: &mut crate::memory_use::NotCounted,
     wanted: Option<&Wanted>,
 ) -> io::Result<Resolved> {
-    let spill = disk_spill();
+    let spill = places_spill();
     let mut stream = SpillStream::default();
     let mut places = Vec::with_capacity(dbs.len());
     for db in dbs {
@@ -728,6 +738,7 @@ pub fn restore_places(path: Option<&str>, store: &store::Store) -> io::Result<us
             )
         })?;
     promote::tier_opened();
+    NAMED.store(true, std::sync::atomic::Ordering::Relaxed);
     if !promote::restore_identities(identities) {
         return Err(damaged("the databases' identities"));
     }
@@ -759,15 +770,25 @@ pub fn restore_places(path: Option<&str>, store: &store::Store) -> io::Result<us
     Ok(total)
 }
 
+/// Whether the dump of this start named a snapshot.
+static NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The start that [`restore_places`] began is over, with the log replayed. Whether the
 /// tier has a snapshot that only the next checkpoint settles: one that is not the
 /// dump's.
+///
+/// One alone that the dump does not name may be that of a dump with every value in it:
+/// it has no records, and is left. With any, it holds files that are not the store's.
 pub fn started() -> bool {
     let Some(tier) = crate::tier::store() else {
         return false;
     };
     tier.started();
-    tier.stats().snapshots > 1
+    let now = tier.stats();
+    match NAMED.load(std::sync::atomic::Ordering::Relaxed) {
+        true => now.snapshots > 1,
+        false => now.snapshots > 1 || (now.snapshots == 1 && now.disk_bytes > now.live_bytes),
+    }
 }
 
 /// The dump that names `snapshot` is in place, and on disk.
@@ -777,15 +798,14 @@ pub fn installed(snapshot: SnapshotId) {
     }
 }
 
-/// How many series are read at once for their labels.
-const SERIES_AT_ONCE: usize = 32;
-
 /// Tell `each` of the key and the series of every time series on disk in `store`. They
-/// are read for it and stay where they are. One that cannot be read is passed over,
-/// and logged: it is of no use to a command either.
-pub fn series_on_disk(store: &store::Store, mut each: impl FnMut(&[u8], &TsInner)) {
+/// are read for it and stay where they are. An error if one cannot be.
+pub fn series_on_disk(
+    store: &store::Store,
+    mut each: impl FnMut(&[u8], &TsInner),
+) -> io::Result<()> {
     if crate::tier::store().is_none() {
-        return;
+        return Ok(());
     }
     let mut series = Vec::new();
     for (at, db) in store.iter().enumerate() {
@@ -799,22 +819,46 @@ pub fn series_on_disk(store: &store::Store, mut each: impl FnMut(&[u8], &TsInner
             }
         }
     }
-    for some in series.chunks(SERIES_AT_ONCE) {
-        let reads: Vec<_> = some.iter().map(Captured::read).collect();
-        for (one, read) in some.iter().zip(reads) {
-            let record = promote::wait_for_capture(read, || one.read(), || Ok(()));
-            let value = record.and_then(|record| {
-                value_of_record(&record).ok_or_else(|| io::ErrorKind::InvalidData.into())
-            });
-            match value {
-                Ok(KiviDBValue::TimeSeries(series)) => each(one.entry().key(), &series.read()),
-                Ok(_) => {}
-                Err(e) => log_error!(
-                    "The time series '{}' is on disk and could not be read: it is not found by \
-                     its labels: {e}",
-                    String::from_utf8_lossy(one.entry().key())
-                ),
-            }
+    promote::read_each(&series, |one, value| {
+        if let KiviDBValue::TimeSeries(series) = value {
+            each(one.entry().key(), &series.read());
         }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file that does not keep up holds up who lays the places out: no more than its
+    /// queue is in memory.
+    #[test]
+    fn places_wait_for_their_file() {
+        let stalled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let spill = Spill {
+            stalled: Some(stalled.clone()),
+            ..places_spill()
+        };
+        let goes_on = crate::cpus::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            stalled.store(false, std::sync::atomic::Ordering::Release);
+        });
+        let mut stream = SpillStream::default();
+        let mut out = SpillingBuf::new(Some((&spill, 0, &mut stream)));
+        let some = vec![7; spill.part / 2];
+        for _ in 0..6 * spill.queue {
+            out.write_all(&some).unwrap();
+        }
+        let (part, _) = out.finish().unwrap();
+        let held = part
+            .pieces
+            .iter()
+            .filter(|piece| matches!(piece, Piece::Held(_)));
+        assert_eq!(
+            (held.count(), part.len()),
+            (0, 6 * spill.queue * some.len())
+        );
+        goes_on.join().unwrap();
     }
 }

@@ -8074,15 +8074,23 @@ impl FrozenDataset {
                 // The holds' vector is freed here: no longer counted.
                 self.not_counted.release(held);
             }
+            // Counted as it grows too: the reads of those on disk may take long.
+            let mut timed_more = crate::memory_use::NotCounted::default();
             on_disk.write(
                 at,
                 out,
                 &mut self.not_counted,
                 self.wanted.as_ref(),
-                |key, at| timed.push((Key::from(key), at)),
+                |key, at| {
+                    timed.push((Key::from(key), at));
+                    let now = timed.capacity() * std::mem::size_of::<(Key, u64)>();
+                    if now != timed_counted {
+                        timed_more.add(now - timed_counted);
+                        timed_counted = now;
+                    }
+                },
             )?;
-            let now = timed.capacity() * std::mem::size_of::<(Key, u64)>();
-            self.not_counted.add(now - timed_counted);
+            self.not_counted.absorb(timed_more);
             timed_strings.push(timed);
             // Each piece held in memory goes as soon as it is written, and
             // each spilled one's blocks (#825).

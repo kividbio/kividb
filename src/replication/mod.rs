@@ -2530,9 +2530,17 @@ impl ReplState {
     /// client is served.
     pub fn fingerprint_at_start(&self, store: &crate::store::Store, hub_tx: &HubTx) {
         let started = std::time::Instant::now();
-        let digest = digest::dataset_digest(store);
-        *self.startup_digest.lock() = Some(digest);
+        let digest = digest::dataset_digest(store, digest::AT_START);
+        let why_none = digest.as_ref().err().map(ToString::to_string);
+        *self.startup_digest.lock() = digest.ok();
         self.resume_as_master(self.repl_id(), 0, hub_tx);
+        if let Some(why) = why_none {
+            log_info!(
+                "Replication: the dataset has no fingerprint: {why} — a replica is sent the \
+                 dataset, whatever it holds"
+            );
+            return;
+        }
         log_info!(
             "Replication: dataset fingerprinted in {} ms — a replica that holds the same \
              data will be continued rather than sent it",
@@ -6271,6 +6279,11 @@ pub fn begin_full_sync(
     // while: neither with writes held.
     let mut turn =
         crate::snapshot::on_disk::Turn::take(crate::tier::capture::CaptureKind::FullSync)?;
+    // Nor for one that left while this waited.
+    if queue.replica_left() {
+        given_up();
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     let started = std::time::Instant::now();
     let cut = crate::write_gate::cut();
 

@@ -34,6 +34,8 @@ static PROMOTED: AtomicU64 = AtomicU64::new(0);
 
 /// A record longer than this is decoded on a thread of its own.
 const LONG: u32 = 256 << 10;
+/// How long a replay asks for a value that the disk has no time for.
+const REPLAY_REFUSED: Duration = Duration::from_secs(60);
 /// How long a read may wait to be admitted.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -358,12 +360,34 @@ pub fn promoted() -> u64 {
 /// Any other's are [`begin`]'s.
 ///
 /// What it gives is to be kept until the command has run.
+///
+/// A replay of the log asks a busy disk again: its commands are not to be left out,
+/// and nothing else is held up by it.
 pub fn promote_met(store: &Store) -> std::io::Result<Pins> {
     let mut pins = Pins::default();
+    let insists = crate::expiry::replaying();
     for held in MET.take().into_values() {
-        if let Ok(read) = Read::begin(store, held) {
-            let payload = read.payload.wait();
-            pins.hold(install(store, read.held, read.db, payload).0?);
+        let Ok(mut read) = Read::begin(store, held) else {
+            continue;
+        };
+        let (began, mut pause) = (Instant::now(), CAPTURE_PAUSE);
+        let payload = loop {
+            match read.payload.wait() {
+                Err(e)
+                    if insists
+                        && e.kind() == std::io::ErrorKind::WouldBlock
+                        && began.elapsed() < REPLAY_REFUSED => {}
+                answer => break Some((answer, read.held, read.db)),
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_secs(1));
+            match Read::begin(store, read.held) {
+                Ok(again) => read = again,
+                Err(_) => break None,
+            }
+        };
+        if let Some((payload, held, db)) = payload {
+            pins.hold(install(store, held, db, payload).0?);
         }
     }
     Ok(pins)
@@ -477,6 +501,65 @@ pub fn wait_for_capture(
         wanted()?;
         pause = (pause * 2).min(Duration::from_secs(1));
         read = again();
+    }
+}
+
+/// How often a record is read that [`read_each`] could not have, and the pause before
+/// the second time: each is twice the one before.
+const EACH_TRIES: u32 = 4;
+const EACH_PAUSE: Duration = Duration::from_millis(50);
+/// How many records it reads at once, and about how many bytes.
+const EACH_AT_ONCE: usize = 32;
+const EACH_BYTES: usize = 8 << 20;
+
+/// Give `each` the values of `keys`, which stay on disk, until it fails. For what has to
+/// have every one of them: one that cannot be read is asked for again, and is the end
+/// of this if it still cannot.
+pub fn read_each<'a>(
+    keys: &'a [Captured],
+    mut each: impl FnMut(&'a Captured, KiviDBValue) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut left = keys.iter();
+    let mut reading = std::collections::VecDeque::new();
+    let mut bytes = 0;
+    loop {
+        while reading.len() < EACH_AT_ONCE
+            && bytes < EACH_BYTES
+            && let Some(one) = left.next()
+        {
+            bytes += one.on_disk_len();
+            reading.push_back((one, one.read()));
+        }
+        let Some((one, mut read)) = reading.pop_front() else {
+            return Ok(());
+        };
+        bytes -= one.on_disk_len();
+        let mut tried = 1;
+        let value = loop {
+            let record = wait_for_capture(read, || one.read(), || Ok(()));
+            let value = record.and_then(|record| {
+                crate::snapshot::value_of_record(&record).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "a record that is no value",
+                    )
+                })
+            });
+            match value {
+                Ok(value) => break value,
+                // Damaged, it is so the next time too.
+                Err(e) if tried == EACH_TRIES || e.kind() == std::io::ErrorKind::InvalidData => {
+                    let key = String::from_utf8_lossy(one.entry().key());
+                    let why = format!("the value of '{key}' could not be read from disk: {e}");
+                    return Err(std::io::Error::new(e.kind(), why));
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(EACH_PAUSE * (1 << (tried - 1)));
+            tried += 1;
+            read = one.read();
+        };
+        each(one, value)?;
     }
 }
 

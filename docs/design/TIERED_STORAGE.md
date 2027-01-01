@@ -440,14 +440,22 @@ move is decided from Linux RSS measurements, not ahead of them.
   snapshot. With no value on disk, the file is the image alone, which any
   release reads.
 
-  The one value a start reads is a time series on disk, for the labels it is
-  found by; it stays on disk.
+  A start reads the time series on disk, for the labels they are found by;
+  they stay on disk. One that cannot be read, after a few times, fails the
+  start. A master also reads the values on disk for the fingerprint of its
+  dataset (`src/replication/digest.rs`), by which a replica that holds the
+  same is continued, if they are at most 1 GiB (4 KiB added for each) and
+  read within two seconds. Otherwise it has no fingerprint, and replicas
+  are sent the dataset.
   `save`/`BGSAVE` to a single portable file (`dump.kdb` for another
   machine, a backup) writes the values out in full, streamed from the
   segments, in the existing format: such a file loads on a node with the
   tier off, memory permitting.
 - **AOF.** Commands are logged as today. The base of a rewrite is a
-  snapshot as above. Replay promotes what it must, in place.
+  snapshot as above. Replay promotes what it must, in place. It asks a busy
+  disk again for up to a minute; any other failed read stops the start, with
+  the dump and the logs as they were, since a write that is left out makes
+  another dataset.
 - **Loading with less memory than data.** Every loader (snapshot, AOF
   base, full sync, `RESTORE`, slot import) demotes as it goes once memory
   reaches the limit, so a dataset larger than memory loads in bounded

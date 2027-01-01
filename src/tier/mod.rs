@@ -66,6 +66,20 @@ pub fn start(snapshot: Option<capture::SnapshotId>) -> io::Result<Option<&'stati
         return Ok(None);
     };
     let opened = <Store as capture::Restart>::recover(place, snapshot)?;
+    // The first so many reads fail, or are refused: for tests of a start.
+    #[cfg(debug_assertions)]
+    for (name, set) in [
+        (
+            "KIVIDB_TEST_TIER_FAIL",
+            store::faults::Faults::fail as fn(&_, _),
+        ),
+        ("KIVIDB_TEST_TIER_REFUSE", store::faults::Faults::refuse),
+    ] {
+        let given = std::env::var(name).ok().and_then(|n| n.parse().ok());
+        if let Some(n) = given {
+            set(&opened.faults, n);
+        }
+    }
     if STORE.set(opened).is_err() {
         return Err(io::Error::other("the store is open already"));
     }

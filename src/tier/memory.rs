@@ -36,6 +36,8 @@ struct Table {
     /// stay.
     released: Option<HashSet<u32>>,
     published: BTreeMap<u64, Held>,
+    /// The bytes of the payloads in those.
+    published_bytes: u64,
     last_published: u64,
     /// Those of `published` whose file cannot be read.
     damaged: BTreeSet<u64>,
@@ -55,6 +57,12 @@ impl Table {
 
 /// The records a capture or a snapshot holds.
 type Held = HashMap<Location, Arc<Kept>>;
+
+fn bytes_of(held: &Held) -> u64 {
+    held.values()
+        .map(|record| record.payload.len() as u64)
+        .sum()
+}
 
 #[derive(Default)]
 struct Shared {
@@ -122,6 +130,7 @@ impl MemoryStore {
                 table.damaged.insert(number);
                 Default::default()
             });
+            table.published_bytes += bytes_of(&held);
             table.published.insert(number, held);
             table.last_published = number;
             table.appended = table.appended.max(appended);
@@ -323,6 +332,8 @@ impl SegmentStore for MemoryStore {
                 - table.free.len()
                 - table.released.as_ref().map_or(0, HashSet::len)) as u64,
             live_bytes: table.live_bytes,
+            // A snapshot's are counted beside the store's own, as if each had its files.
+            disk_bytes: table.live_bytes + table.published_bytes,
             table_bytes: (table.slots.capacity() * size_of::<Option<Arc<Kept>>>()) as u64,
             snapshots: table.published.len() as u64,
             ..TierStats::default()
@@ -445,7 +456,9 @@ impl Captures for MemoryStore {
         if let Some(dir) = &self.dir {
             write_snapshot(dir, self.tier, number, &capture.held, appended)?;
         }
+        let bytes = bytes_of(&capture.held);
         let mut table = self.shared.table.lock();
+        table.published_bytes += bytes;
         table.published.insert(number, capture.held);
         Ok(SnapshotId {
             tier: self.tier,
@@ -461,6 +474,7 @@ impl Captures for MemoryStore {
         // Let go of with the table free.
         let kept = table.published.split_off(&number);
         let gone = std::mem::replace(&mut table.published, kept);
+        table.published_bytes -= gone.values().map(bytes_of).sum::<u64>();
         table.damaged = table.damaged.split_off(&number);
         drop(table);
         // One that stays is found again by the next start, and goes then.
@@ -496,6 +510,7 @@ impl Restart for MemoryStore {
             None => Held::new(),
         };
         let table = Table {
+            published_bytes: published.values().map(bytes_of).sum(),
             binding: Some(binding),
             loading: true,
             published,
@@ -518,15 +533,19 @@ impl Restart for MemoryStore {
         let table = &mut *table;
         let binding = table.binding.as_mut().expect("bind() after bound()");
         let of_len = |record: &Arc<Kept>| record.payload.len() == len as usize;
-        if !binding.get(&at).is_some_and(of_len) {
+        let found = binding.get(&at).filter(|record| of_len(record));
+        // The id is the record's own, before anything is made as large as it says; and
+        // each record is taken once.
+        if found.is_none_or(|record| record.id != extent) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        assert_eq!(binding[&at].id, extent, "a record is bound to another id");
         let id = extent.0 as usize;
         if table.slots.len() <= id {
             table.slots.resize(id + 1, None);
         }
-        assert!(table.slots[id].is_none(), "an id is bound twice");
+        if table.slots[id].is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         table.slots[id] = binding.remove(&at);
         table.live_bytes += len as u64;
         crate::memory_use::not_counted_add(len as usize);
