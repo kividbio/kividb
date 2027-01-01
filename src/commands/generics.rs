@@ -380,6 +380,52 @@ pub(crate) fn sort_pattern_outside<'a>(
     })
 }
 
+/// Sorts as Redis does: by `keys`, what a `BY` pattern found for each element, or
+/// by the elements themselves. With `alpha` by bytes, what was not found first;
+/// otherwise by number, what was not found as 0, and equal numbers by the bytes
+/// of the elements. `descending` turns all of that round. `false` when something
+/// to be read as a number is none.
+fn sort_elements(
+    elements: &mut Vec<Arc<[u8]>>,
+    keys: Option<Vec<Option<Vec<u8>>>>,
+    alpha: bool,
+    descending: bool,
+) -> bool {
+    let turned = |order: std::cmp::Ordering| if descending { order.reverse() } else { order };
+    if alpha {
+        match keys {
+            None => elements.sort_unstable_by(|a, b| turned(a.cmp(b))),
+            Some(keys) => {
+                let mut paired: Vec<_> = keys.into_iter().zip(std::mem::take(elements)).collect();
+                paired.sort_by(|a, b| turned(a.0.cmp(&b.0)));
+                elements.extend(paired.into_iter().map(|(_, element)| element));
+            }
+        }
+        return true;
+    }
+    let number = |text: &[u8]| {
+        let number = std::str::from_utf8(text).ok()?.parse::<f64>().ok()?;
+        (!number.is_nan()).then_some(number)
+    };
+    let scores: Option<Vec<f64>> = match &keys {
+        None => elements.iter().map(|element| number(element)).collect(),
+        Some(keys) => keys
+            .iter()
+            .map(|key| key.as_deref().map_or(Some(0.0), number))
+            .collect(),
+    };
+    let Some(scores) = scores else {
+        return false;
+    };
+    let mut paired: Vec<_> = scores.into_iter().zip(std::mem::take(elements)).collect();
+    paired.sort_unstable_by(|a, b| {
+        let by_score = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
+        turned(by_score.then_with(|| a.1.cmp(&b.1)))
+    });
+    elements.extend(paired.into_iter().map(|(_, element)| element));
+    true
+}
+
 /// What a `SORT` `BY` or `GET` pattern names for `elem`, read as Redis reads
 /// it (`lookupKeyByPattern`): the first `*` stands for the element's bytes,
 /// and a `->field` after it, with a field name, names a field of the hash
@@ -1882,15 +1928,13 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                     ));
                 }
             };
-            // A sorted set has an order of its own, which `BY nosort` keeps
-            // — backwards, with `DESC`.
-            let in_score_order = matches!(map.get(key), Some(ValueRef::SortedSet(_)));
+            // A list and a sorted set have an order of their own, which a `BY`
+            // without a `*` (`BY nosort`) keeps — backwards, with `DESC`.
+            let has_an_order = matches!(
+                map.get(key),
+                Some(ValueRef::List(_) | ValueRef::SortedSet(_))
+            );
             drop(map);
-
-            let constant_by_lex = by_pattern
-                .as_deref()
-                .map(|p| !p.eq_ignore_ascii_case(b"nosort") && !p.contains(&b'*'))
-                .unwrap_or(false);
 
             // ── BY <pattern>: resolve sort keys via external key lookups ──────────────
             //
@@ -1898,30 +1942,23 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             // For Hash fields: "obj_*->field" → look up key obj_{elem}, read field.
             // Missing keys sort as 0.0 (numeric) or "" (alpha), matching Redis.
             //
-            // "nosort" and "NOSORT" skip this entirely — elements keep insertion order.
-
-            let sort_keys: Vec<Option<f64>> = if constant_by_lex {
-                vec![]
-            } else {
-                match by_pattern.as_deref() {
-                    None => {
-                        // No BY
-                        vec![None; elements.len()]
-                    }
-
-                    Some(p) if p.eq_ignore_ascii_case(b"nosort") => {
-                        // BY nosort
-                        vec![None; elements.len()]
-                    }
-
-                    Some(pat) => elements
+            // A pattern with no `*` skips this entirely.
+            let unsorted = by_pattern.as_deref().is_some_and(|p| !p.contains(&b'*'));
+            // What is stored has an order in any case, the same on a replica: that
+            // of the bytes.
+            let (unsorted, alpha) = match unsorted && !has_an_order && store_dst.is_some() {
+                true => (false, true),
+                false => (unsorted, alpha),
+            };
+            // What each element is ordered by, where that is not the element.
+            let sort_keys: Option<Vec<Option<Vec<u8>>>> = match by_pattern.as_deref() {
+                Some(pat) if pat.contains(&b'*') => Some(
+                    elements
                         .iter()
-                        .map(|elem| {
-                            sort_pattern_value(ctx, pat, elem)
-                                .and_then(|v| std::str::from_utf8(&v).ok()?.parse::<f64>().ok())
-                        })
+                        .map(|elem| sort_pattern_value(ctx, pat, elem))
                         .collect(),
-                }
+                ),
+                _ => None,
             };
 
             if missing {
@@ -1934,81 +1971,15 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
             }
 
             // ── Sort ───────────────────────────────────────────────────────────
-            let is_nosort = by_pattern
-                .as_deref()
-                .map(|p| p.eq_ignore_ascii_case(b"nosort"))
-                .unwrap_or(false);
-
             // On Tokio, the sort of millions of elements is long work: run
             // as such (`long_work`). `false` for a value that is no number.
             let units = elements.len();
             let sorted = crate::commands::helpers::long_work(units, || {
-                if is_nosort && in_score_order && descending {
+                if !unsorted {
+                    return sort_elements(&mut elements, sort_keys, alpha, descending);
+                }
+                if has_an_order && descending {
                     elements.reverse();
-                } else if constant_by_lex {
-                    if descending {
-                        elements.sort_unstable_by(|a, b| b.cmp(a));
-                    } else {
-                        elements.sort_unstable();
-                    }
-                } else if !is_nosort {
-                    // Zip elements with their resolved sort keys, sort the pairs, unzip.
-                    // This is the idiomatic Rust way to sort with external keys while
-                    // keeping indices aligned — no unsafe, no index juggling.
-                    let has_external_keys = sort_keys.iter().any(|k| k.is_some());
-
-                    if has_external_keys {
-                        // External BY pattern — sort by resolved numeric keys.
-                        // Missing keys (None) sort as 0.0 matching Redis behaviour.
-                        let mut paired: Vec<(f64, Arc<[u8]>)> = sort_keys
-                            .into_iter()
-                            .zip(std::mem::take(&mut elements))
-                            .map(|(k, e)| (k.unwrap_or(0.0), e))
-                            .collect();
-
-                        if descending {
-                            paired.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-                        } else {
-                            paired.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                        }
-                        elements = paired.into_iter().map(|(_, e)| e).collect();
-                    } else if alpha {
-                        // ALPHA sort by element value
-                        if descending {
-                            elements.sort_unstable_by(|a, b| b.cmp(a));
-                        } else {
-                            elements.sort_unstable();
-                        }
-                    } else {
-                        // Numeric sort by element value (default)
-                        // Use a Cell to signal parse failure from inside the closure —
-                        // sort_unstable_by requires Ord so we can't return a Result.
-                        let sort_err = std::cell::Cell::new(false);
-                        elements.sort_unstable_by(|a, b| {
-                            let na = std::str::from_utf8(a)
-                                .ok()
-                                .and_then(|s| s.parse::<f64>().ok());
-                            let nb = std::str::from_utf8(b)
-                                .ok()
-                                .and_then(|s| s.parse::<f64>().ok());
-                            match (na, nb) {
-                                (Some(x), Some(y)) => {
-                                    if descending {
-                                        y.total_cmp(&x)
-                                    } else {
-                                        x.total_cmp(&y)
-                                    }
-                                }
-                                _ => {
-                                    sort_err.set(true);
-                                    std::cmp::Ordering::Equal
-                                }
-                            }
-                        });
-                        if sort_err.get() {
-                            return false;
-                        }
-                    }
                 }
                 true
             });

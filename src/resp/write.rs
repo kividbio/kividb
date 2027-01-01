@@ -160,6 +160,37 @@ pub fn resp_error_wire(msg: &str) -> Vec<u8> {
     out
 }
 
+/// The length of the first reply in `replies`, whole replies of any type: 0 when
+/// there is none.
+pub fn reply_len(replies: &[u8]) -> usize {
+    let mut at = 0;
+    // Replies still to come, those inside the ones read so far.
+    let mut left = 1usize;
+    while left > 0 {
+        let Some(line) = replies
+            .get(at..)
+            .and_then(|rest| Some(&rest[..memchr::memchr(b'\n', rest)? + 1]))
+        else {
+            return 0;
+        };
+        at += line.len();
+        left -= 1;
+        // A null has a negative count, and nothing follows it.
+        let count = std::str::from_utf8(&line[1..])
+            .ok()
+            .and_then(|count| count.trim_end().parse::<usize>().ok());
+        match (line[0], count) {
+            (b'$' | b'=' | b'!', Some(len)) => at += len + 2,
+            (b'*' | b'~' | b'>', Some(n)) => left += n,
+            (b'%', Some(n)) => left += 2 * n,
+            // And what it describes.
+            (b'|', Some(n)) => left += 2 * n + 1,
+            _ => {}
+        }
+    }
+    at
+}
+
 pub fn resp_null_bulk() -> Vec<u8> {
     b"$-1\r\n".to_vec()
 }

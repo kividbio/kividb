@@ -169,6 +169,35 @@ pub struct ReplyGate {
     open: bool,
     /// That command is one whose output is not a reply: see `begin`.
     keep: bool,
+    /// The mode before the last `CLIENT REPLY`, for one that is only queued.
+    before: ReplyMode,
+}
+
+/// What a `CLIENT REPLY` asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReplyWord {
+    On,
+    Off,
+    Skip,
+}
+
+impl ReplyWord {
+    /// Of a command that is a valid `CLIENT REPLY`.
+    pub fn of(cmd: &[&[u8]]) -> Option<Self> {
+        let [client, reply, word] = cmd else {
+            return None;
+        };
+        if !client.eq_ignore_ascii_case(b"CLIENT") || !reply.eq_ignore_ascii_case(b"REPLY") {
+            return None;
+        }
+        [
+            (&b"ON"[..], Self::On),
+            (b"OFF", Self::Off),
+            (b"SKIP", Self::Skip),
+        ]
+        .into_iter()
+        .find_map(|(name, mode)| word.eq_ignore_ascii_case(name).then_some(mode))
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -202,11 +231,13 @@ impl ReplyGate {
             && cmd[0].eq_ignore_ascii_case(b"CLIENT")
             && cmd[1].eq_ignore_ascii_case(b"REPLY")
         {
+            self.before = self.mode;
+            self.mark = out.len();
             if cmd[2].eq_ignore_ascii_case(b"ON") {
                 self.mode = ReplyMode::On;
             } else if cmd[2].eq_ignore_ascii_case(b"OFF") {
                 self.mode = ReplyMode::Off;
-            } else if cmd[2].eq_ignore_ascii_case(b"SKIP") && self.mode == ReplyMode::On {
+            } else if cmd[2].eq_ignore_ascii_case(b"SKIP") && self.mode != ReplyMode::Off {
                 self.mode = ReplyMode::SkipTwo;
             }
         }
@@ -219,6 +250,65 @@ impl ReplyGate {
             self.keep =
                 cmd[0].len() >= 9 && cmd[0][cmd[0].len() - 9..].eq_ignore_ascii_case(b"SUBSCRIBE");
         }
+    }
+
+    /// The command that began last is a `CLIENT REPLY` that was queued for
+    /// `EXEC`, or refused there: it does nothing until that runs it.
+    pub fn queued(&mut self) {
+        self.mode = self.before;
+        self.open = self.mode != ReplyMode::On;
+        self.keep = false;
+    }
+
+    /// The reply of an `EXEC` that ran the `CLIENT REPLY`s in `modes`, each with
+    /// its place in the queue: what of it is sent. As in Redis, they work from
+    /// where they run on, so that the array can have fewer replies than it says.
+    pub fn exec(&mut self, modes: &[(usize, ReplyWord)], reply: Vec<u8>) -> Vec<u8> {
+        // Nothing ran: an error, or a watched key had changed.
+        let Some(header) = reply
+            .strip_prefix(b"*")
+            .filter(|rest| rest.first() != Some(&b'-'))
+            .and_then(|_| memchr::memchr(b'\n', &reply))
+        else {
+            return reply;
+        };
+        let (mut off, mut skip_next) = (self.mode == ReplyMode::Off, false);
+        let mut sent = self.mode == ReplyMode::On;
+        let mut out = Vec::with_capacity(reply.len());
+        let (head, mut rest) = reply.split_at(header + 1);
+        if sent {
+            out.extend_from_slice(head);
+        }
+        let mut modes = modes.iter().peekable();
+        for at in 0.. {
+            let len = crate::resp::write::reply_len(rest);
+            if len == 0 {
+                break;
+            }
+            let (one, after) = rest.split_at(len);
+            rest = after;
+            // Refused when it ran: an error as any.
+            let word = modes.next_if(|(place, _)| *place == at);
+            match word.filter(|_| one[0] != b'-') {
+                Some((_, ReplyWord::On)) => (off, sent) = (false, true),
+                Some((_, ReplyWord::Off)) => (off, sent) = (true, false),
+                Some((_, ReplyWord::Skip)) => {
+                    skip_next |= !off;
+                    continue;
+                }
+                None => {}
+            }
+            if sent {
+                out.extend_from_slice(one);
+            }
+        }
+        self.open = false;
+        self.mode = match (off, skip_next) {
+            (true, _) => ReplyMode::Off,
+            (_, true) => ReplyMode::SkipOne,
+            _ => ReplyMode::On,
+        };
+        out
     }
 
     /// The command that began last is dispatched again (a parked command

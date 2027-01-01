@@ -3256,7 +3256,7 @@ pub async fn handle_client(
             // blocked client.
             let started = Instant::now();
             let mut waited_for = std::time::Duration::ZERO;
-            let response = match cmd_name.as_str() {
+            let mut response = match cmd_name.as_str() {
                 "MULTI" => {
                     if tx.active {
                         b"-ERR MULTI calls can not be nested\r\n".to_vec()
@@ -4376,6 +4376,9 @@ pub async fn handle_client(
                 }
 
                 _ if tx.active => {
+                    if crate::client_registry::ReplyWord::of(&cmd).is_some() {
+                        reply_gate.queued();
+                    }
                     // Inside a transaction — queue, don't execute. In a
                     // cluster the command is routed now: one that belongs to
                     // another node is refused, and takes the transaction
@@ -4676,6 +4679,10 @@ pub async fn handle_client(
                 );
             }
             if matches!(cmd_name.as_str(), "EXEC" | "DISCARD") {
+                let words = std::mem::take(&mut tx.reply_words);
+                if !words.is_empty() && cmd_name == "EXEC" {
+                    response = reply_gate.exec(&words, response);
+                }
                 crate::cluster::routing::transaction_ended(
                     &cluster_state,
                     &client_registry,

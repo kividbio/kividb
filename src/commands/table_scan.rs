@@ -254,6 +254,29 @@ mod tests {
         }
     }
 
+    /// What is left of a scan that removes what it returns is at the highest
+    /// positions, close together in the smaller arrays it shrinks to.
+    #[test]
+    fn a_scan_that_removes_what_it_returns_returns_everything() {
+        for n in [300, 2_000, 10_000, 100_000] {
+            for count in [1, 10, 100, 1_000] {
+                let mut set = set_of(n);
+                let (mut cursor, mut seen) = (0, 0);
+                loop {
+                    let mut page = Vec::new();
+                    cursor = scan_members(&set, cursor, count, None, |m| page.push(m.to_vec()));
+                    for m in page {
+                        seen += set.remove(&m) as u64;
+                    }
+                    if cursor == 0 {
+                        break;
+                    }
+                }
+                assert_eq!((seen, set.len()), (n, 0), "count {count}");
+            }
+        }
+    }
+
     /// `COUNT` is a hint again: a page of a large set at `COUNT 10` holds
     /// about ten members, not `len / 1024` of them, and a full scan takes
     /// about `len / 10` pages.

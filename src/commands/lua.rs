@@ -112,7 +112,7 @@ struct.pack = function(fmt, ...)
 end
 struct.unpack = function(fmt, data, at)
     at = at or 1
-    local state, out, last = "", {}, nil
+    local state, out = "", {}
     for _, item in ipairs(struct_items(fmt)) do
         local option, size = item[1], item[2]
         if struct_state(option) then
@@ -121,17 +121,19 @@ struct.unpack = function(fmt, data, at)
         elseif option == "x" then
             at = string.unpack(state .. "x" .. size, data, at)
         elseif option == "c" and size == "0" then
-            local length = math.tointeger(last)
+            -- The value before is the length, and is not returned.
+            local length = tonumber(out[#out])
             if length == nil then error("format 'c0' needs a previous size") end
-            if at + length - 1 > #data then error("data string too short") end
-            last = data:sub(at, at + length - 1)
-            out[#out + 1] = last
+            if not (length > -1 and at + length - 1 < #data + 1) then
+                error("bad argument #2 to 'unpack' (data string too short)")
+            end
+            length = length < 0 and 0 or math.floor(length)
+            out[#out] = data:sub(at, at + length - 1)
             at = at + length
         else
             local value
             value, at = string.unpack(state .. struct_option(option, size), data, at)
             out[#out + 1] = value
-            last = value
         end
     end
     out[#out + 1] = at
@@ -2876,6 +2878,11 @@ fn new_lua_vm() -> Lua {
         globals
             .set("pcall", lua.create_c_function(script_pcall).unwrap())
             .unwrap();
+        let math: LuaTable = globals.get("math").unwrap();
+        math.set("min", lua.create_c_function(script_min).unwrap())
+            .unwrap();
+        math.set("max", lua.create_c_function(script_max).unwrap())
+            .unwrap();
         // `collectgarbage` is Lua's, and what it changes of the collector is
         // the script's own: see `put_collector_back`.
         lua.exec_raw::<()>((), |state| {
@@ -5049,6 +5056,59 @@ unsafe extern "C-unwind" fn script_assert(state: *mut mlua::ffi::lua_State) -> s
         }
         let message = ffi::luaL_optstring(state, 2, c"assertion failed!".as_ptr());
         ffi::luaL_error(state, c"%s".as_ptr(), message)
+    }
+}
+
+/// `math.min` in scripts: a string that reads as a number is one, as in Lua
+/// 5.1 and in the other functions of `math`. 5.4's compares it as a string.
+unsafe extern "C-unwind" fn script_min(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+    unsafe {
+        first_by(state, |state, a, b| {
+            mlua::ffi::lua_compare(state, a, b, mlua::ffi::LUA_OPLT)
+        })
+    }
+}
+
+/// `math.max`, as [`script_min`].
+unsafe extern "C-unwind" fn script_max(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+    unsafe {
+        first_by(state, |state, a, b| {
+            mlua::ffi::lua_compare(state, b, a, mlua::ffi::LUA_OPLT)
+        })
+    }
+}
+
+/// The argument that comes `before` the others. A number is returned as it is
+/// given, and a string as an integer if it has the value of one.
+unsafe fn first_by(
+    state: *mut mlua::ffi::lua_State,
+    before: unsafe fn(
+        *mut mlua::ffi::lua_State,
+        std::ffi::c_int,
+        std::ffi::c_int,
+    ) -> std::ffi::c_int,
+) -> std::ffi::c_int {
+    use mlua::ffi;
+    unsafe {
+        let mut best = 1;
+        for at in 1..=ffi::lua_gettop(state).max(1) {
+            if ffi::lua_type(state, at) != ffi::LUA_TNUMBER {
+                let number = ffi::luaL_checknumber(state, at);
+                let mut whole = 0;
+                let integer = ffi::lua_tointegerx(state, at, &mut whole);
+                if whole != 0 {
+                    ffi::lua_pushinteger(state, integer);
+                } else {
+                    ffi::lua_pushnumber(state, number);
+                }
+                ffi::lua_replace(state, at);
+            }
+            if before(state, at, best) != 0 {
+                best = at;
+            }
+        }
+        ffi::lua_pushvalue(state, best);
+        1
     }
 }
 
