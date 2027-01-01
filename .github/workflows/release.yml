@@ -25,7 +25,7 @@ env:
 #   default  (none)        (none)           v1.2.3 · MAJOR.MINOR · latest
 #   lua      lua           -lua             v1.2.3-lua
 #   tls      tls           -tls             v1.2.3-tls
-#   full     lua,tls       -full            v1.2.3-full
+#   full     lua,tls       -full            v1.2.3-full · MAJOR.MINOR-full · latest-full
 #
 # The Linux jobs of the default and full variants also produce .deb / .rpm
 # packages: `kividb` and `kividb-full`, which conflict with each other
@@ -399,7 +399,7 @@ jobs:
   #   default → {TAG}  ·  MAJOR.MINOR  ·  latest   (stable only)
   #   lua     → {TAG}-lua
   #   tls     → {TAG}-tls
-  #   full    → {TAG}-full
+  #   full    → {TAG}-full  ·  MAJOR.MINOR-full  ·  latest-full   (as the default's)
 
   docker-amd64:
     needs: [linux-amd64]
@@ -599,6 +599,17 @@ jobs:
               else
                 # Named variant tag (e.g. v1.2.3-lua, v1.2.3-tls, v1.2.3-full)
                 docker buildx imagetools create -t "${registry}:${TAG}-${variant}" "${AMD64}" "${ARM64}"
+
+                # Floating tags of the variant with everything, for those who
+                # run `latest` and need Lua or TLS: as the default's above
+                if [ "${variant}" = "full" ] && [ "${IS_STABLE}" = "true" ]; then
+                  if [ "${NEWEST_OF_MINOR}" = "true" ]; then
+                    docker buildx imagetools create -t "${registry}:${MAJOR_MINOR}-full" "${AMD64}" "${ARM64}"
+                  fi
+                  if [ "${NEWEST}" = "true" ]; then
+                    docker buildx imagetools create -t "${registry}:latest-full"          "${AMD64}" "${ARM64}"
+                  fi
+                fi
               fi
             done
           done
