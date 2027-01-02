@@ -1,0 +1,71 @@
+name: Full image tags
+
+# Points the floating tags of the full variant, `MAJOR.MINOR-full` and
+# `latest-full`, at a released version's `-full` image on Docker Hub.
+# Nothing is built: the tags get the digest `vX.Y.Z-full` has, with every
+# architecture of it. No other tag moves.
+#
+# release.yml moves them with every stable release. This is for a version
+# released without them, and for putting them back to one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Released tag the full tags should point at (e.g. v1.3.3)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tags:
+    # Its secrets live in the `release` environment: a run waits for a
+    # required reviewer, and only master and v* tags may use it.
+    environment: release
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag }}
+    steps:
+      # With every tag, for newest.sh.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag is a stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$TAG is not a stable version tag"; exit 1; }
+          gh release view "$TAG" --repo "${{ github.repository }}" --json tagName >/dev/null
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Point the full tags at the released image
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          MAJOR_MINOR="${VER%.*}"
+          # newest and newest_of_minor, as when it was released.
+          eval "$(bash scripts/release/newest.sh "$TAG")"
+          digest_of() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -r .digest; }
+
+          image=docker.io/kividb/kividb
+          digest=$(digest_of "${image}:${TAG}-full")
+          tags=()
+          if [ "$newest_of_minor" = true ]; then tags+=("${MAJOR_MINOR}-full"); fi
+          if [ "$newest" = true ]; then tags+=("latest-full"); fi
+          if [ "${#tags[@]}" -eq 0 ]; then echo "::error::$TAG is not the newest release of ${MAJOR_MINOR}"; exit 1; fi
+          for t in "${tags[@]}"; do
+            docker buildx imagetools create -t "${image}:${t}" "${image}@${digest}"
+            got=$(digest_of "${image}:${t}")
+            [ "$got" = "$digest" ] || { echo "::error::${image}:${t} is $got, not $digest"; exit 1; }
+            echo "- \`${image}:${t}\` is \`${digest}\`" >> "$GITHUB_STEP_SUMMARY"
+          done
