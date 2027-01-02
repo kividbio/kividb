@@ -852,6 +852,11 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
             }
         })
         .collect();
+    let tail: Vec<&[u8]> = q.tail.iter().map(Vec::as_slice).collect();
+    let wanted = crate::commands::aggregate_pipeline::Wanted::of(&tail, 0);
+    // Its values are those of dialect 2 whatever `search-default-dialect` is,
+    // as in Redis.
+    let dialect = 2;
     let mut rows: Vec<Row> = Vec::with_capacity(fused.len());
     for (key, score) in fused {
         let mut row: Row = AHashMap::new();
@@ -859,34 +864,9 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
         // they show: only when there are any.
         if !q.tail.is_empty() {
             crate::commands::search::with_doc(db, &def, &key, now, |fields, doc| {
-                for (name, value) in fields.iter() {
-                    // Text only: a vector's bytes are not a value a row can
-                    // show or a step can compute with.
-                    let Ok(value) = std::str::from_utf8(&value) else {
-                        continue;
-                    };
-                    // A row's names are text (`key_bytes::text_of`).
-                    let name = crate::key_bytes::text_of(name);
-                    let name: &str = &name;
-                    let shown = match def.fields.iter().find(|f| json && f.name == name) {
-                        Some(f) => f.attribute().to_string(),
-                        None => name.to_string(),
-                    };
-                    // A NUMERIC field's value is a number in the row, as in
-                    // `FT.AGGREGATE`'s.
-                    let number = numeric
-                        .contains(&shown)
-                        .then(|| value.trim().parse::<f64>().ok())
-                        .flatten();
-                    let value = match number {
-                        Some(x) => number_value(x),
-                        None => crate::commands::aggregate_pipeline::escaped(value).into_owned(),
-                    };
-                    row.insert(shown, value);
-                }
-                if load_all && let Some(doc) = doc {
-                    row.insert("$".to_string(), doc.to_string());
-                }
+                crate::commands::aggregate_pipeline::load_document(
+                    &mut row, &def, fields, doc, &numeric, &wanted, dialect,
+                );
             });
         }
         if let (Some(name), Some(s)) = (&q.text_yield, text_of.get(key.as_str())) {
@@ -954,7 +934,7 @@ fn run(ctx: &mut Ctx, started: Instant) -> Result<Vec<u8>, String> {
     } else {
         resp_bulk_str(&format!("{millis:.6}"))
     };
-    let name = |n: &str| crate::commands::search::map_name(resp, n);
+    let name = crate::resp::write::resp_simple;
     Ok(resp_map_for(
         resp,
         vec![
@@ -1054,7 +1034,8 @@ fn row_reply(
         pairs.extend(fields.into_iter().map(|(k, v)| (k.as_str(), v.as_str())));
     } else {
         for (field, name) in shown {
-            if let Some(value) = row.get(field) {
+            // A field loaded under another name is in the row by it.
+            if let Some(value) = row.get(name).or_else(|| row.get(field)) {
                 pairs.push((name.as_str(), value.as_str()));
             }
         }

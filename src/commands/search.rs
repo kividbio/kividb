@@ -2330,12 +2330,9 @@ pub(crate) fn count_by_number(
         with_doc(db, def, &key, now, |fields, _| {
             stream.add(written, id, |name| {
                 // What its row would hold, as `ft_aggregate` adds it.
-                match fields
-                    .get_bytes(name)
-                    .and_then(|v| std::str::from_utf8(v).ok())
-                {
-                    Some(v) => Some(v),
-                    None if name == "__key" => Some(&key),
+                match fields.get_bytes(name) {
+                    Some(v) => Some(crate::key_bytes::text_of(v)),
+                    None if name == "__key" => Some((&*key).into()),
                     None => None,
                 }
             });
@@ -2954,7 +2951,7 @@ enum SortKey {
 /// What SORTBY orders a document by: its field `source`, a number if the
 /// field is NUMERIC, folded to lower case unless the field is UNF.
 fn sort_key_of(fields: &Fields, source: &str, numeric: bool, unf: bool) -> Option<SortKey> {
-    let raw = std::str::from_utf8(fields.get_bytes(source)?).ok()?;
+    let raw = crate::key_bytes::text_of(fields.get_bytes(source)?);
     if numeric {
         raw.trim().parse::<f64>().ok().map(SortKey::Number)
     } else if unf {
@@ -3534,8 +3531,15 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                         match json {
                             // From the document, not from what the index reads
                             // of it: a vector comes back as the array it is.
-                            Some(doc) => crate::vector::json_return_value(doc, stored)
-                                .map(|value| (name.clone().into_bytes(), shown(stored, &value))),
+                            Some(doc) => crate::vector::json_return_value(
+                                doc,
+                                stored,
+                                args.query.dialect,
+                                def.fields
+                                    .iter()
+                                    .any(|f| f.options.sortable && f.name == stored),
+                            )
+                            .map(|value| (name.clone().into_bytes(), shown(stored, &value))),
                             None => fields
                                 .get_bytes(stored)
                                 .map(|value| (name.clone().into_bytes(), shown(stored, value))),
@@ -3545,7 +3549,8 @@ fn search(ctx: &mut Ctx) -> Result<Vec<u8>, String> {
                 // A JSON document is returned whole, under `$`.
                 (None, Some(doc)) => {
                     let mut out = extras();
-                    out.push((b"$".to_vec(), crate::commands::json::json_bytes(doc)));
+                    let whole = crate::vector::json_whole(doc, args.query.dialect);
+                    out.push((b"$".to_vec(), whole));
                     out
                 }
                 (None, None) => {

@@ -3478,11 +3478,11 @@ fn test_a_replica_of_1_2_0_reads_its_ts_incrby_as_1_2_0_did() {
     let field = |name: &str| {
         let at = info
             .iter()
-            .position(|v| matches!(v, RespValue::Bulk(b) if b == name.as_bytes()))
+            .position(|v| matches!(v, RespValue::SimpleStr(_)) && v.as_str() == name)
             .unwrap_or_else(|| panic!("no {name}"));
         &info[at + 1]
     };
-    assert_eq!(field("retentionTime").as_str(), "0");
+    assert_eq!(field("retentionTime").as_int(), 0);
     assert_eq!(field("labels"), &RespValue::Array(vec![]));
 }
 

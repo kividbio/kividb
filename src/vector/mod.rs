@@ -3324,13 +3324,47 @@ pub(crate) fn json_score_field_number(path: &str, doc: &crate::json_tree::Value)
 
 /// What `FT.SEARCH … RETURN` shows for `path` of a JSON document: a string
 /// as it is, anything else as JSON. `None` if the path selects nothing.
-pub fn json_return_value(doc: &crate::json_tree::Value, path: &str) -> Option<Vec<u8>> {
+///
+/// From dialect 3 on, every value the path finds, as a JSON array; but for a
+/// `SORTABLE` field, the one it is sorted by.
+pub fn json_return_value(
+    doc: &crate::json_tree::Value,
+    path: &str,
+    dialect: u8,
+    sortable: bool,
+) -> Option<Vec<u8>> {
+    use crate::commands::json::json_bytes;
+    use crate::json_tree::Value;
     let query = json_path(path)?;
     let values = query.values(doc);
-    Some(match values.first()?.as_ref() {
-        crate::json_tree::Value::String(s) => s.clone().into_bytes(),
-        other => crate::commands::json::json_bytes(other),
+    let first = values.first()?;
+    if dialect >= 3 && !sortable {
+        let mut all = b"[".to_vec();
+        for (i, value) in values.iter().enumerate() {
+            if i > 0 {
+                all.push(b',');
+            }
+            all.extend_from_slice(&json_bytes(value));
+        }
+        all.push(b']');
+        return Some(all);
+    }
+    Some(match first.as_ref() {
+        Value::String(s) => s.clone().into_bytes(),
+        // As Redis gives a boolean.
+        Value::Bool(b) => vec![b'0' + u8::from(*b)],
+        other => json_bytes(other),
     })
+}
+
+/// A JSON document as `$`: itself, and from dialect 3 on in an array, as
+/// every value a path finds is.
+pub fn json_whole(doc: &crate::json_tree::Value, dialect: u8) -> Vec<u8> {
+    let whole = crate::commands::json::json_bytes(doc);
+    if dialect < 3 {
+        return whole;
+    }
+    [&b"["[..], &whole, b"]"].concat()
 }
 
 /// A JSON document was written: bring the `ON JSON` indexes of database

@@ -98,6 +98,14 @@ enum RespValue {
 }
 
 impl RespValue {
+    /// Whether it is this text, as a simple string or a bulk one.
+    fn is_named(&self, name: impl AsRef<[u8]>) -> bool {
+        match self {
+            RespValue::SimpleStr(s) => s.as_bytes() == name.as_ref(),
+            RespValue::Bulk(b) => b == name.as_ref(),
+            _ => false,
+        }
+    }
     fn as_str(&self) -> &str {
         match self {
             RespValue::SimpleStr(s) => s,
@@ -126,9 +134,6 @@ impl RespValue {
     }
     fn is_error(&self) -> bool {
         matches!(self, RespValue::Error(_))
-    }
-    fn is_nil(&self) -> bool {
-        matches!(self, RespValue::Nil)
     }
 }
 
@@ -220,7 +225,7 @@ fn test_ts_create_basic() {
     // Find totalSamples field
     let pos = arr
         .iter()
-        .position(|v| v.as_str() == "totalSamples")
+        .position(|v| v.is_named(b"totalSamples"))
         .unwrap();
     assert_eq!(arr[pos + 1].as_int(), 0);
 }
@@ -256,13 +261,13 @@ fn test_ts_create_with_options() {
 
     let ret_pos = arr
         .iter()
-        .position(|v| v.as_str() == "retentionTime")
+        .position(|v| v.is_named(b"retentionTime"))
         .unwrap();
     assert_eq!(arr[ret_pos + 1].as_int(), 86400000);
 
     let dup_pos = arr
         .iter()
-        .position(|v| v.as_str() == "duplicatePolicy")
+        .position(|v| v.is_named(b"duplicatePolicy"))
         .unwrap();
     assert_eq!(arr[dup_pos + 1].as_str(), "last");
 }
@@ -313,13 +318,13 @@ fn test_ts_alter_retention_and_policy() {
     let arr = info.as_array();
     let pos = arr
         .iter()
-        .position(|v| v.as_str() == "retentionTime")
+        .position(|v| v.is_named(b"retentionTime"))
         .unwrap();
     assert_eq!(arr[pos + 1].as_int(), 7200000);
 
     let dp = arr
         .iter()
-        .position(|v| v.as_str() == "duplicatePolicy")
+        .position(|v| v.is_named(b"duplicatePolicy"))
         .unwrap();
     assert_eq!(arr[dp + 1].as_str(), "min");
 }
@@ -666,13 +671,13 @@ fn test_ts_get_returns_latest() {
     assert_eq!(arr[1].as_f64(), 3.0);
 }
 
-/// TS.GET on non-existent key returns nil
+/// TS.GET of a key that is not there is an error, as in Redis 8.12
 #[test]
 fn test_ts_get_missing_key() {
     let port = start_server();
     let mut c = Conn::connect(port);
 
-    assert!(c.cmds(&["TS.GET", "ts:nokey"]).is_nil());
+    assert!(c.cmds(&["TS.GET", "ts:nokey"]).is_error());
 }
 
 // ── TS.RANGE / TS.REVRANGE ───────────────────────────────────────────────────
@@ -1287,7 +1292,7 @@ fn test_ts_compaction_writes_closed_buckets_and_latest_adds_the_open_one() {
         let arr = info.as_array();
         let at = arr
             .iter()
-            .position(|v| *v == RespValue::Bulk(b"sourceKey".to_vec()))
+            .position(|v| v.is_named(b"sourceKey"))
             .expect("sourceKey");
         match &arr[at + 1] {
             RespValue::Bulk(b) => Some(String::from_utf8(b.clone()).unwrap()),
@@ -1726,9 +1731,10 @@ fn test_ts_twa_holds_one_sample_before_its_bucket() {
     for at in 2..2000 {
         c.cmds(&["TS.ADD", "raw", &at.to_string(), "nan"]);
     }
-    // 16 bytes a sample here: at most the retention, a bucket and one.
+    // 16 bytes a sample, 200 for the series and the key's: at most the
+    // retention, a bucket and one.
     let held: i64 = info_field(&mut c, "raw", "memoryUsage").parse().unwrap();
-    assert!(held <= 31 * 16, "{held} bytes");
+    assert!(held <= 31 * 16 + 203, "{held} bytes");
 }
 
 /// The samples a series holds past its retention for its compactions are
@@ -2052,10 +2058,11 @@ fn info_field(c: &mut Conn, key: &str, name: &str) -> String {
     let arr = info.as_array();
     let at = arr
         .iter()
-        .position(|v| matches!(v, RespValue::Bulk(b) if b == name.as_bytes()))
+        .position(|v| v.is_named(name.as_bytes()))
         .unwrap_or_else(|| panic!("no {name} in {info:?}"));
     match &arr[at + 1] {
         RespValue::Bulk(b) => String::from_utf8_lossy(b).into_owned(),
+        RespValue::SimpleStr(s) => s.clone(),
         RespValue::Int(n) => n.to_string(),
         other => format!("{other:?}"),
     }
@@ -2193,7 +2200,7 @@ fn test_ts_chunk_size_keyword() {
         assert_eq!(
             r,
             RespValue::Error(
-                "TSDB: CHUNK_SIZE value must be a multiple of 8 in the range [48 .. 1048576]"
+                "ERR TSDB: CHUNK_SIZE value must be a multiple of 8 in the range [48 .. 1048576]"
                     .to_string()
             ),
             "CHUNK_SIZE {bad}"
@@ -2288,10 +2295,10 @@ fn test_ts_alter_sets_default_values() {
     assert_eq!(query_index(&mut c, "room=kitchen"), ["opt:a"]);
     assert!(c.cmds(&["TS.ALTER", "opt:a", "LABELS"]).is_ok());
     assert!(query_index(&mut c, "room=kitchen").is_empty());
-    assert_eq!(
-        c.cmds(&["TS.INFO", "opt:a"]).as_array()[15],
-        RespValue::Array(vec![])
-    );
+    let info = c.cmds(&["TS.INFO", "opt:a"]);
+    let info = info.as_array();
+    let at = info.iter().position(|v| v.is_named("labels")).unwrap();
+    assert_eq!(info[at + 1], RespValue::Array(vec![]));
 }
 
 /// `TS.ADD … ON_DUPLICATE policy` is the policy for that sample; the series
@@ -2502,7 +2509,7 @@ fn test_ts_dump_restore() {
         let arr = info.as_array();
         let at = |name: &str| {
             arr.iter()
-                .position(|v| matches!(v, RespValue::Bulk(b) if b == name.as_bytes()))
+                .position(|v| v.is_named(name.as_bytes()))
                 .unwrap()
                 + 1
         };
@@ -2549,10 +2556,7 @@ fn test_ts_dump_restore() {
 fn ts_source(c: &mut Conn, key: &str) -> Option<String> {
     let info = c.cmds(&["TS.INFO", key]);
     let arr = info.as_array();
-    let at = arr
-        .iter()
-        .position(|v| matches!(v, RespValue::Bulk(b) if b == b"sourceKey"))
-        .unwrap();
+    let at = arr.iter().position(|v| v.is_named(b"sourceKey")).unwrap();
     match &arr[at + 1] {
         RespValue::Bulk(b) => Some(String::from_utf8_lossy(b).into_owned()),
         _ => None,
@@ -2730,10 +2734,7 @@ fn test_ts_rename_and_copy_keep_compactions_right() {
     assert!(c.cmds(&["RENAME", "rn:a", "rn:b"]).is_ok());
     let info = c.cmds(&["TS.INFO", "rn:w"]);
     let arr = info.as_array();
-    let at = arr
-        .iter()
-        .position(|v| matches!(v, RespValue::Bulk(b) if b == b"rules"))
-        .unwrap();
+    let at = arr.iter().position(|v| v.is_named(b"rules")).unwrap();
     assert_eq!(arr[at + 1].as_array().len(), 1, "{info:?}");
     assert_eq!(ts_source(&mut c, "rn:b").as_deref(), Some("rn:w"));
     c.cmds(&["TS.ADD", "rn:w", "1", "2"]);
@@ -2783,7 +2784,7 @@ fn test_ts_restore_of_a_payload_with_links_leaves_them_out() {
     let arr = info.as_array();
     let at = |name: &str| {
         arr.iter()
-            .position(|v| matches!(v, RespValue::Bulk(b) if b == name.as_bytes()))
+            .position(|v| v.is_named(name.as_bytes()))
             .unwrap()
             + 1
     };
@@ -2834,10 +2835,7 @@ fn order_given(at: usize) -> Vec<String> {
 fn info_labels(c: &mut Conn, key: &str) -> Vec<String> {
     let info = c.cmds(&["TS.INFO", key]);
     let arr = info.as_array();
-    let at = arr
-        .iter()
-        .position(|v| matches!(v, RespValue::Bulk(b) if b == b"labels"))
-        .unwrap();
+    let at = arr.iter().position(|v| v.is_named(b"labels")).unwrap();
     arr[at + 1]
         .as_array()
         .iter()
@@ -2942,7 +2940,7 @@ fn test_ts_create_and_alter_ignore() {
         })
     };
     let time_pos = find_field("ignoreMaxTimeDiff").unwrap();
-    assert_eq!(arr[time_pos + 1].as_str(), "5000");
+    assert_eq!(arr[time_pos + 1].as_int(), 5000);
     let val_pos = find_field("ignoreMaxValDiff").unwrap();
     assert_eq!(arr[val_pos + 1].as_str(), "0.5");
 
@@ -2954,7 +2952,7 @@ fn test_ts_create_and_alter_ignore() {
     let info = c.cmds(&["TS.INFO", "ts:ign:create"]);
     let arr = info.as_array();
     let time_pos = find_field("ignoreMaxTimeDiff").unwrap();
-    assert_eq!(arr[time_pos + 1].as_str(), "10000");
+    assert_eq!(arr[time_pos + 1].as_int(), 10000);
     let val_pos = find_field("ignoreMaxValDiff").unwrap();
     assert_eq!(arr[val_pos + 1].as_str(), "1.25");
 }
@@ -3046,7 +3044,7 @@ fn test_ts_ignore_malformed_syntax() {
     let port = start_server();
     let mut c = Conn::connect(port);
 
-    let err_msg = "TSDB: Couldn't parse IGNORE";
+    let err_msg = "ERR TSDB: Couldn't parse IGNORE";
     assert_eq!(
         c.cmds(&["TS.CREATE", "ts:bad", "IGNORE"]),
         RespValue::Error(err_msg.to_string())
@@ -3063,7 +3061,7 @@ fn test_ts_ignore_malformed_syntax() {
         c.cmds(&["TS.CREATE", "ts:bad", "IGNORE", "5000", "xyz"]),
         RespValue::Error(err_msg.to_string())
     );
-    let neg_msg = "TSDB: IGNORE arguments cannot be negative";
+    let neg_msg = "ERR TSDB: IGNORE arguments cannot be negative";
     assert_eq!(
         c.cmds(&["TS.CREATE", "ts:bad", "IGNORE", "5000", "-0.5"]),
         RespValue::Error(neg_msg.to_string())
@@ -3252,12 +3250,12 @@ fn test_ts_ignore_persistence_across_restart() {
     let arr = info.as_array();
     let time_diff_idx = arr
         .iter()
-        .position(|item| matches!(item, RespValue::Bulk(b) if b == b"ignoreMaxTimeDiff"))
+        .position(|item| item.is_named(b"ignoreMaxTimeDiff"))
         .unwrap();
     assert_eq!(arr[time_diff_idx + 1].as_int(), 5000);
     let val_diff_idx = arr
         .iter()
-        .position(|item| matches!(item, RespValue::Bulk(b) if b == b"ignoreMaxValDiff"))
+        .position(|item| item.is_named(b"ignoreMaxValDiff"))
         .unwrap();
     assert_eq!(arr[val_diff_idx + 1].as_f64(), 2.5);
 
@@ -3300,11 +3298,7 @@ fn test_ts_ignore_through_the_aof_and_its_rewrite() {
     let ignore_settings = |c: &mut Conn| {
         let info = c.cmds(&["TS.INFO", "s"]);
         let arr = info.as_array();
-        let at = |name: &[u8]| {
-            arr.iter()
-                .position(|item| matches!(item, RespValue::Bulk(b) if b == name))
-                .unwrap()
-        };
+        let at = |name: &[u8]| arr.iter().position(|item| item.is_named(name)).unwrap();
         (
             arr[at(b"ignoreMaxTimeDiff") + 1].as_int(),
             arr[at(b"ignoreMaxValDiff") + 1].as_f64(),

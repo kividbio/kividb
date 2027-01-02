@@ -7068,12 +7068,12 @@ pub fn replicate_one_write(ctx: &crate::commands::ctx::Ctx<'_>, parts: &[Vec<u8>
 
 /// The commands `feeds`, which stand for the one write `name` that has just
 /// run (`script_feed::commands_for_propagation`). A `SORT` sent as the list
-/// it stored is two: between a `MULTI` and an `EXEC`, so that no reader of a
-/// replica, and no replay of an AOF cut short, finds its destination between
-/// them.
+/// it stored is two, and a `CMS.INCRBY` that adds and takes away is two or
+/// more: between a `MULTI` and an `EXEC`, so that no reader of a replica, and
+/// no replay of an AOF cut short, finds the key between them.
 #[inline(never)]
 pub fn replicate_feeds(ctx: &crate::commands::ctx::Ctx<'_>, name: &str, feeds: &[Vec<Vec<u8>>]) {
-    let _whole = (feeds.len() > 1 && name == "SORT")
+    let _whole = (feeds.len() > 1 && matches!(name, "SORT" | "CMS.INCRBY"))
         .then(|| PropagationGroup::begin(ctx.repl_state, ctx.hub_tx, ctx.aof_tx));
     for parts in feeds {
         replicate_one_write(ctx, parts);

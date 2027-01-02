@@ -8670,7 +8670,7 @@ fn atomic_slot_migration_keeps_every_write_made_during_its_capture() {
     let items = info.array();
     let at = items
         .iter()
-        .position(|i| matches!(i, Resp::Bulk(b) if b == b"rules"))
+        .position(|i| matches!(i, Resp::Simple(_)) && i.text() == "rules")
         .unwrap();
     assert!(
         items[at + 1]
@@ -19632,6 +19632,21 @@ fn aggregate_pages_beside_a_sort_are_the_clusters() {
         assert!(matches!(r, Resp::Int(1)), "{r:?}");
     }
     assert!(on.iter().all(|n| *n > 0), "{on:?}");
+    // Each node counts the searches it was sent, and its parts of the others'
+    // by another name.
+    let r = nodes[1]
+        .conn()
+        .cmd(&["FT.AGGREGATE", "nums", "*", "LIMIT", "0", "1"]);
+    assert_eq!(r.array().len(), 2, "{r:?}");
+    for (at, node) in nodes.iter().enumerate() {
+        let coordinated = u64::from(at == 1);
+        assert_eq!(calls_of(node, "ft.aggregate"), coordinated, "node {at}");
+        assert_eq!(
+            calls_of(node, "_ft.aggregate"),
+            1 - coordinated,
+            "node {at}"
+        );
+    }
     for (steps, total, rows) in [
         ("LIMIT 0 3 SORTBY 2 @n DESC", 30, &[30, 29, 28][..]),
         ("LIMIT 28 5 SORTBY 2 @n ASC", 30, &[29, 30]),
@@ -19654,6 +19669,56 @@ fn aggregate_pages_beside_a_sort_are_the_clusters() {
                 .collect();
             assert_eq!(got, rows, "{steps} on port {}", node.port);
             assert_eq!(reply.array()[0].int(), total, "{steps} on {}", node.port);
+        }
+    }
+}
+
+/// From dialect 3 on, the steps of an aggregation over the JSON documents of
+/// every master compute with the values, and its rows show the arrays.
+#[test]
+fn json_values_are_computed_with_and_shown_as_arrays_across_masters() {
+    let (nodes, ranges) = form_cluster(3);
+    let create = "FT.CREATE js ON JSON PREFIX 1 js: SCHEMA $.p AS p NUMERIC $.t AS t TAG";
+    let r = nodes[0].conn().cmd(&create.split(' ').collect::<Vec<_>>());
+    assert!(r.is_ok(), "{r:?}");
+    for i in 1..=30 {
+        let key = format!("js:{i}");
+        let slot = slot_of(&key);
+        let node = ranges
+            .iter()
+            .position(|(a, b)| (*a..=*b).contains(&slot))
+            .unwrap();
+        let doc = format!(r#"{{"p":{i},"t":"{}"}}"#, if i > 20 { "b" } else { "a" });
+        let r = nodes[node].conn().cmd(&["JSON.SET", &key, "$", &doc]);
+        assert!(r.is_ok(), "{r:?}");
+    }
+    for (steps, rows) in [
+        (
+            "LOAD 1 @p APPLY @p*2 AS d SORTBY 2 @p DESC LIMIT 0 2",
+            &[["p", "[30]", "d", "60"], ["p", "[29]", "d", "58"]][..],
+        ),
+        (
+            "LOAD 1 @p FILTER @p>28 SORTBY 2 @p ASC APPLY @p AS q",
+            &[["p", "[29]", "q", "[29]"], ["p", "[30]", "q", "[30]"]],
+        ),
+        (
+            "LOAD 2 @p @t GROUPBY 1 @t REDUCE SUM 1 @p AS s SORTBY 2 @t ASC",
+            &[
+                [r"t", r#"["a"]"#, "s", "210"],
+                ["t", r#"["b"]"#, "s", "255"],
+            ],
+        ),
+    ] {
+        let mut args = vec!["FT.AGGREGATE", "js", "*"];
+        args.extend(steps.split(' '));
+        args.extend(["DIALECT", "3"]);
+        for node in &nodes {
+            let reply = node.conn().cmd(&args);
+            let got: Vec<Vec<String>> = reply.array()[1..]
+                .iter()
+                .map(|row| row.array().iter().map(Resp::text).collect())
+                .collect();
+            assert_eq!(got, rows, "{steps} on port {}", node.port);
         }
     }
 }
@@ -20235,7 +20300,7 @@ fn a_replica_runs_a_search_again_whose_slot_left_and_came_back() {
 /// 20 searches asked of `node`, each of which finds `want` documents, and
 /// reaches each of `others` once: none is run again. How long they took.
 fn asked_once_each(node: &Node, others: &[&Node], want: i64) -> Duration {
-    let before: Vec<u64> = others.iter().map(|n| calls_of(n, "ft.search")).collect();
+    let before: Vec<u64> = others.iter().map(|n| calls_of(n, "_ft.search")).collect();
     let mut c = node.conn();
     let from = Instant::now();
     for _ in 0..20 {
@@ -20244,7 +20309,7 @@ fn asked_once_each(node: &Node, others: &[&Node], want: i64) -> Duration {
     }
     let took = from.elapsed();
     for (other, before) in others.iter().zip(before) {
-        assert_eq!(calls_of(other, "ft.search") - before, 20);
+        assert_eq!(calls_of(other, "_ft.search") - before, 20);
     }
     took
 }
@@ -20369,7 +20434,7 @@ fn a_search_that_waits_for_slots_is_not_a_blocked_client() {
         assert_eq!(c.cmd(&["CLIENT", "UNBLOCK", &id]).int(), 0, "{io}");
         let blocked = c.cmd(&["INFO", "clients"]).text();
         assert!(blocked.contains("blocked_clients:0\r\n"), "{io}: {blocked}");
-        let asked = calls_of(&nodes[2], "ft.search");
+        let asked = calls_of(&nodes[2], "_ft.search");
         drop(goes);
         let r = c.cmd(&["CLUSTER", "REPLICATE", &nodes[2].id()]);
         assert!(r.is_ok(), "{io}: {r:?}");
@@ -20388,7 +20453,7 @@ fn a_search_that_waits_for_slots_is_not_a_blocked_client() {
             ),
             None => assert_eq!(reply.array()[0].int(), 60, "{io}"),
         }
-        assert!(calls_of(&nodes[2], "ft.search") <= asked + 1, "{io}");
+        assert!(calls_of(&nodes[2], "_ft.search") <= asked + 1, "{io}");
         wait_until("the replica to answer", Duration::from_secs(30), || {
             let r = stays.cmd(&["FT.SEARCH", "docs", "*", "LIMIT", "0", "0"]);
             r.err().is_none() && r.array()[0].int() == 60
@@ -20891,9 +20956,9 @@ fn searches_wait_in_a_queue_for_a_master_that_does_not_answer() {
             c.stream.set_read_timeout(Some(wait)).unwrap();
             assert_eq!(c.read().unwrap().array()[0].int(), 60, "{io}");
         }
-        let calls = calls_of(&nodes[2], "ft.search");
+        let calls = calls_of(&nodes[2], "_ft.search");
         answered(&nodes[0]);
-        assert_eq!(calls_of(&nodes[2], "ft.search"), calls + 1, "{io}");
+        assert_eq!(calls_of(&nodes[2], "_ft.search"), calls + 1, "{io}");
         // The first, those that waited, and this last one: not the killed
         // client's, nor those that gave up.
         assert_eq!(calls + 1, 1 + asking.len() as u64 + 1, "{io}");
@@ -21130,14 +21195,14 @@ fn the_parts_held_for_a_master_that_does_not_answer_are_bounded() {
             assert!(counted, "{io}: {:.200}", format!("{r:?}"));
         };
         answered(&nodes[0].conn().cmd(&ask));
-        let before = calls_of(&nodes[2], "ft.aggregate");
+        let before = calls_of(&nodes[2], "_ft.aggregate");
         let stopped = Stopped::stop(&nodes[1]);
         let mut asking: Vec<Conn> = (0..60).map(|_| sent(&nodes[0], &ask)).collect();
         let mut asked = 0;
         wait_until("no more to be asked for", Duration::from_secs(8), || {
             let last = asked;
             std::thread::sleep(Duration::from_millis(700));
-            asked = calls_of(&nodes[2], "ft.aggregate") - before;
+            asked = calls_of(&nodes[2], "_ft.aggregate") - before;
             asked > 0 && asked == last
         });
         drop(stopped);
@@ -24440,7 +24505,7 @@ fn an_atomic_import_keeps_the_order_of_a_series_labels() {
         let info = info.array();
         let at = info
             .iter()
-            .position(|v| matches!(v, Resp::Bulk(b) if b == b"labels"))
+            .position(|v| matches!(v, Resp::Simple(_)) && v.text() == "labels")
             .expect("labels in TS.INFO");
         info[at + 1]
             .array()

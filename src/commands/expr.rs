@@ -215,7 +215,9 @@ impl<'a> Tokenizer<'a> {
     fn skip_ws(&mut self) {
         while match self.peek() {
             Some(b' ' | b'\t' | b'\n' | b'\r') => true,
-            Some(b'\x0b' | b'\x0c') => self.reading == Reading::Given,
+            // A `:` between tokens is passed over too, as in Redis, where
+            // `@score:` is `@score`.
+            Some(b'\x0b' | b'\x0c' | b':') => self.reading == Reading::Given,
             _ => false,
         } {
             self.pos += 1;
@@ -518,6 +520,35 @@ pub enum Expr {
 
     // Function call: name + argument list
     Call(String, Vec<Expr>),
+}
+
+impl Expr {
+    /// Every field the expression names, as a row is asked for it.
+    pub fn each_field(&self, found: &mut impl FnMut(&str)) {
+        match self {
+            Expr::Literal(_) => {}
+            Expr::Field(name) => found(name),
+            Expr::Neg(a) | Expr::Not(a) => a.each_field(found),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Mod(a, b)
+            | Expr::Pow(a, b)
+            | Expr::Compare(_, a, b)
+            | Expr::CompareLoosely(_, a, b)
+            | Expr::And(a, b)
+            | Expr::Or(a, b) => {
+                a.each_field(found);
+                b.each_field(found);
+            }
+            Expr::Call(_, args) => {
+                for arg in args {
+                    arg.each_field(found);
+                }
+            }
+        }
+    }
 }
 
 // ── Parser ────────────────────────────────────────────────────────────────────
@@ -1348,10 +1379,11 @@ impl Eval<'_> {
                     .map(|v| v.as_str().to_lowercase())
                     .unwrap_or_default(),
             ),
+            // In bytes, of a value of any bytes too (`key_bytes::text_of`).
             "strlen" | "length" => Value::Num(
                 eargs
                     .first()
-                    .map(|v| v.as_str().len() as f64)
+                    .map(|v| crate::key_bytes::bytes_of(&v.as_str()).len() as f64)
                     .unwrap_or(0.0),
             ),
 

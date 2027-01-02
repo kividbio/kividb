@@ -1,0 +1,194 @@
+# TS.INFO. The duplicate policy is given: the default is another (`last`).
+> TS.CREATE t DUPLICATE_POLICY BLOCK
+< +OK
+> TS.INFO t
+< *28 +totalSamples :0 +memoryUsage :? +firstTimestamp :0 +lastTimestamp :0 +retentionTime :0 +chunkCount :1 +chunkSize :4096 +chunkType +compressed +duplicatePolicy +block +labels *0 +sourceKey $-1 +rules *0 +ignoreMaxTimeDiff :0 +ignoreMaxValDiff $1 0
+> TS.INFO t DEBUG
+< *32 +totalSamples :0 +memoryUsage :? +firstTimestamp :0 +lastTimestamp :0 +retentionTime :0 +chunkCount :1 +chunkSize :4096 +chunkType +compressed +duplicatePolicy +block +labels *0 +sourceKey $-1 +rules *0 +ignoreMaxTimeDiff :0 +ignoreMaxValDiff $1 0 +keySelfName $1 t +Chunks *1 *10 +startTimestamp :-1 +endTimestamp :-1 +samples :0 +size :4096 +bytesPerSample $1 0
+> TS.CREATE u ENCODING UNCOMPRESSED RETENTION 5000 CHUNK_SIZE 128 DUPLICATE_POLICY LAST IGNORE 10 0.5 LABELS z 1 a 2
+< +OK
+> TS.ADD u 1 1
+< :1
+> TS.INFO u
+< *28 +totalSamples :1 +memoryUsage :? +firstTimestamp :1 +lastTimestamp :1 +retentionTime :5000 +chunkCount :1 +chunkSize :128 +chunkType +uncompressed +duplicatePolicy +last +labels *2 *2 $1 z $1 1 *2 $1 a $1 2 +sourceKey $-1 +rules *0 +ignoreMaxTimeDiff :10 +ignoreMaxValDiff $3 0.5
+> TS.CREATE c ENCODING UNCOMPRESSED CHUNK_SIZE 128 DUPLICATE_POLICY MAX
+< +OK
+> TS.MADD c 1 1 c 2 1 c 3 1 c 4 1 c 5 1 c 6 1 c 7 1 c 8 1 c 9 1 c 10 1
+< *10 :1 :2 :3 :4 :5 :6 :7 :8 :9 :10
+> TS.INFO c debug
+< *32 +totalSamples :10 +memoryUsage :? +firstTimestamp :1 +lastTimestamp :10 +retentionTime :0 +chunkCount :2 +chunkSize :128 +chunkType +uncompressed +duplicatePolicy +max +labels *0 +sourceKey $-1 +rules *0 +ignoreMaxTimeDiff :0 +ignoreMaxValDiff $1 0 +keySelfName $1 c +Chunks *2 *10 +startTimestamp :1 +endTimestamp :8 +samples :8 +size :128 +bytesPerSample $2 16 *10 +startTimestamp :9 +endTimestamp :10 +samples :2 +size :128 +bytesPerSample $2 64
+> TS.CREATE d DUPLICATE_POLICY SUM
+< +OK
+> TS.CREATE e DUPLICATE_POLICY FIRST LABELS q 1
+< +OK
+> TS.CREATERULE t d AGGREGATION avg 1000
+< +OK
+> TS.CREATERULE t e AGGREGATION std.p 60000 7
+< +OK
+> TS.INFO t
+< *28 +totalSamples :0 +memoryUsage :? +firstTimestamp :0 +lastTimestamp :0 +retentionTime :0 +chunkCount :1 +chunkSize :4096 +chunkType +compressed +duplicatePolicy +block +labels *0 +sourceKey $-1 +rules *2 *4 $1 d :1000 +AVG :0 *4 $1 e :60000 +STD.P :7 +ignoreMaxTimeDiff :0 +ignoreMaxValDiff $1 0
+> TS.INFO e
+< *28 +totalSamples :0 +memoryUsage :? +firstTimestamp :0 +lastTimestamp :0 +retentionTime :0 +chunkCount :1 +chunkSize :4096 +chunkType +compressed +duplicatePolicy +first +labels *1 *2 $1 q $1 1 +sourceKey $1 t +rules *0 +ignoreMaxTimeDiff :0 +ignoreMaxValDiff $1 0
+> TS.INFO t DEBUG x
+< -ERR wrong number of arguments for 'ts.info' command
+> TS.INFO none
+< -ERR TSDB: the key does not exist
+
+# The last sample of each series, by key.
+> TS.CREATE m:10 LABELS host b metric cpu
+< +OK
+> TS.CREATE m:2 LABELS host a metric cpu dc x
+< +OK
+> TS.CREATE z LABELS metric cpu
+< +OK
+> TS.ADD m:2 5 1.5
+< :5
+> TS.ADD z 6 NaN
+< :6
+> TS.MGET FILTER metric=cpu
+< *3 *3 $4 m:10 *0 *0 *3 $3 m:2 *0 *2 :5 +1.5 *3 $1 z *0 *2 :6 +NaN
+> TS.MGET WITHLABELS FILTER metric=cpu
+< *3 *3 $4 m:10 *2 *2 $4 host $1 b *2 $6 metric $3 cpu *0 *3 $3 m:2 *3 *2 $4 host $1 a *2 $6 metric $3 cpu *2 $2 dc $1 x *2 :5 +1.5 *3 $1 z *1 *2 $6 metric $3 cpu *2 :6 +NaN
+> TS.MGET SELECTED_LABELS host dc FILTER metric=cpu
+< *3 *3 $4 m:10 *2 *2 $4 host $1 b *2 $2 dc $-1 *0 *3 $3 m:2 *2 *2 $4 host $1 a *2 $2 dc $1 x *2 :5 +1.5 *3 $1 z *2 *2 $4 host $-1 *2 $2 dc $-1 *2 :6 +NaN
+> TS.MGET SELECTED_LABELS dc nope FILTER metric=cpu host!=a
+< *2 *3 $4 m:10 *2 *2 $2 dc $-1 *2 $4 nope $-1 *0 *3 $1 z *2 *2 $2 dc $-1 *2 $4 nope $-1 *2 :6 +NaN
+> TS.MGET FILTER metric=none
+< *0
+> TS.MGET SELECTED_LABELS FILTER metric=cpu
+< -ERR TSDB: SELECT_LABELS should have at least 1 parameter
+> TS.MGET WITHLABELS SELECTED_LABELS host FILTER metric=cpu
+< -ERR TSDB: cannot accept WITHLABELS and SELECT_LABELS together
+> TS.MGET SELECTED_LABELS host WITHLABELS FILTER metric=cpu
+< -ERR TSDB: cannot accept WITHLABELS and SELECT_LABELS together
+> TS.MGET FILTER x
+< -ERR TSDB: failed parsing labels
+> TS.MGET FILTER metric=cpu WITHLABELS
+< -ERR TSDB: failed parsing labels
+> TS.MGET FILTER
+< -ERR wrong number of arguments for 'ts.mget' command
+> TS.QUERYINDEX metric=cpu
+< *3 $4 m:10 $3 m:2 $1 z
+> TS.QUERYINDEX x
+< -ERR TSDB: failed parsing labels
+> TS.GET none
+< -ERR TSDB: the key does not exist
+
+# In RESP3.
+@ RESP3
+> TS.CREATE t DUPLICATE_POLICY BLOCK
+< +OK
+> TS.INFO t
+< %14 +totalSamples :0 +memoryUsage :? +firstTimestamp :0 +lastTimestamp :0 +retentionTime :0 +chunkCount :1 +chunkSize :4096 +chunkType +compressed +duplicatePolicy +block +labels %0 +sourceKey _ +rules %0 +ignoreMaxTimeDiff :0 +ignoreMaxValDiff ,0
+> TS.INFO t DEBUG
+< %16 +totalSamples :0 +memoryUsage :? +firstTimestamp :0 +lastTimestamp :0 +retentionTime :0 +chunkCount :1 +chunkSize :4096 +chunkType +compressed +duplicatePolicy +block +labels %0 +sourceKey _ +rules %0 +ignoreMaxTimeDiff :0 +ignoreMaxValDiff ,0 +keySelfName $1 t +Chunks *1 %5 +startTimestamp :-1 +endTimestamp :-1 +samples :0 +size :4096 +bytesPerSample ,0
+> TS.CREATE u ENCODING UNCOMPRESSED RETENTION 5000 CHUNK_SIZE 128 DUPLICATE_POLICY LAST IGNORE 10 0.5 LABELS z 1 a 2
+< +OK
+> TS.ADD u 1 1
+< :1
+> TS.INFO u
+< %14 +totalSamples :1 +memoryUsage :? +firstTimestamp :1 +lastTimestamp :1 +retentionTime :5000 +chunkCount :1 +chunkSize :128 +chunkType +uncompressed +duplicatePolicy +last +labels %2 $1 z $1 1 $1 a $1 2 +sourceKey _ +rules %0 +ignoreMaxTimeDiff :10 +ignoreMaxValDiff ,0.5
+> TS.CREATE c ENCODING UNCOMPRESSED CHUNK_SIZE 128 DUPLICATE_POLICY MAX
+< +OK
+> TS.MADD c 1 1 c 2 1 c 3 1 c 4 1 c 5 1 c 6 1 c 7 1 c 8 1 c 9 1 c 10 1
+< *10 :1 :2 :3 :4 :5 :6 :7 :8 :9 :10
+> TS.INFO c debug
+< %16 +totalSamples :10 +memoryUsage :? +firstTimestamp :1 +lastTimestamp :10 +retentionTime :0 +chunkCount :2 +chunkSize :128 +chunkType +uncompressed +duplicatePolicy +max +labels %0 +sourceKey _ +rules %0 +ignoreMaxTimeDiff :0 +ignoreMaxValDiff ,0 +keySelfName $1 c +Chunks *2 %5 +startTimestamp :1 +endTimestamp :8 +samples :8 +size :128 +bytesPerSample ,16 %5 +startTimestamp :9 +endTimestamp :10 +samples :2 +size :128 +bytesPerSample ,64
+> TS.CREATE d DUPLICATE_POLICY SUM
+< +OK
+> TS.CREATE e DUPLICATE_POLICY FIRST LABELS q 1
+< +OK
+> TS.CREATERULE t d AGGREGATION avg 1000
+< +OK
+> TS.CREATERULE t e AGGREGATION std.p 60000 7
+< +OK
+> TS.INFO t
+< %14 +totalSamples :0 +memoryUsage :? +firstTimestamp :0 +lastTimestamp :0 +retentionTime :0 +chunkCount :1 +chunkSize :4096 +chunkType +compressed +duplicatePolicy +block +labels %0 +sourceKey _ +rules %2 $1 d *3 :1000 +AVG :0 $1 e *3 :60000 +STD.P :7 +ignoreMaxTimeDiff :0 +ignoreMaxValDiff ,0
+> TS.INFO e
+< %14 +totalSamples :0 +memoryUsage :? +firstTimestamp :0 +lastTimestamp :0 +retentionTime :0 +chunkCount :1 +chunkSize :4096 +chunkType +compressed +duplicatePolicy +first +labels %1 $1 q $1 1 +sourceKey $1 t +rules %0 +ignoreMaxTimeDiff :0 +ignoreMaxValDiff ,0
+> TS.INFO t DEBUG x
+< -ERR wrong number of arguments for 'ts.info' command
+> TS.INFO none
+< -ERR TSDB: the key does not exist
+
+@ RESP3
+> TS.CREATE m:10 LABELS host b metric cpu
+< +OK
+> TS.CREATE m:2 LABELS host a metric cpu dc x
+< +OK
+> TS.CREATE z LABELS metric cpu
+< +OK
+> TS.ADD m:2 5 1.5
+< :5
+> TS.ADD z 6 NaN
+< :6
+> TS.MGET FILTER metric=cpu
+< %3 $4 m:10 *2 %0 *0 $3 m:2 *2 %0 *2 :5 ,1.5 $1 z *2 %0 *2 :6 ,nan
+> TS.MGET WITHLABELS FILTER metric=cpu
+< %3 $4 m:10 *2 %2 $4 host $1 b $6 metric $3 cpu *0 $3 m:2 *2 %3 $4 host $1 a $6 metric $3 cpu $2 dc $1 x *2 :5 ,1.5 $1 z *2 %1 $6 metric $3 cpu *2 :6 ,nan
+> TS.MGET SELECTED_LABELS host dc FILTER metric=cpu
+< %3 $4 m:10 *2 %2 $4 host $1 b $2 dc _ *0 $3 m:2 *2 %2 $4 host $1 a $2 dc $1 x *2 :5 ,1.5 $1 z *2 %2 $4 host _ $2 dc _ *2 :6 ,nan
+> TS.MGET SELECTED_LABELS dc nope FILTER metric=cpu host!=a
+< %2 $4 m:10 *2 %2 $2 dc _ $4 nope _ *0 $1 z *2 %2 $2 dc _ $4 nope _ *2 :6 ,nan
+> TS.MGET FILTER metric=none
+< %0
+> TS.MGET SELECTED_LABELS FILTER metric=cpu
+< -ERR TSDB: SELECT_LABELS should have at least 1 parameter
+> TS.MGET WITHLABELS SELECTED_LABELS host FILTER metric=cpu
+< -ERR TSDB: cannot accept WITHLABELS and SELECT_LABELS together
+> TS.MGET SELECTED_LABELS host WITHLABELS FILTER metric=cpu
+< -ERR TSDB: cannot accept WITHLABELS and SELECT_LABELS together
+> TS.MGET FILTER x
+< -ERR TSDB: failed parsing labels
+> TS.MGET FILTER metric=cpu WITHLABELS
+< -ERR TSDB: failed parsing labels
+> TS.MGET FILTER
+< -ERR wrong number of arguments for 'ts.mget' command
+> TS.QUERYINDEX metric=cpu
+< ~3 $4 m:10 $3 m:2 $1 z
+> TS.QUERYINDEX x
+< -ERR TSDB: failed parsing labels
+> TS.GET none
+< -ERR TSDB: the key does not exist
+
+# A bucket is there when an aggregator counts one of its samples.
+> TS.CREATE t
+< +OK
+> TS.MADD t 1 1 t 2 NaN t 11 NaN t 12 NaN t 31 4 t 32 5
+< *6 :1 :2 :11 :12 :31 :32
+> TS.RANGE t - + AGGREGATION avg 10
+< *2 *2 :0 +1 *2 :30 +4.5
+> TS.RANGE t - + AGGREGATION avg 10 EMPTY
+< *4 *2 :0 +1 *2 :10 +NaN *2 :20 +NaN *2 :30 +4.5
+> TS.RANGE t - + AGGREGATION sum 10
+< *2 *2 :0 +1 *2 :30 +9
+> TS.RANGE t - + AGGREGATION sum 10 EMPTY
+< *4 *2 :0 +1 *2 :10 +0 *2 :20 +0 *2 :30 +9
+> TS.RANGE t - + AGGREGATION count 10
+< *2 *2 :0 +1 *2 :30 +2
+> TS.RANGE t - + AGGREGATION count 10 EMPTY
+< *4 *2 :0 +1 *2 :10 +0 *2 :20 +0 *2 :30 +2
+> TS.RANGE t - + AGGREGATION last 10
+< *2 *2 :0 +1 *2 :30 +5
+> TS.RANGE t - + AGGREGATION last 10 EMPTY
+< *4 *2 :0 +1 *2 :10 +1 *2 :20 +1 *2 :30 +5
+> TS.RANGE t - + AGGREGATION std.p 10
+< *2 *2 :0 +0 *2 :30 +5E-1
+> TS.RANGE t - + AGGREGATION std.p 10 EMPTY
+< *4 *2 :0 +0 *2 :10 +NaN *2 :20 +NaN *2 :30 +5E-1
+> TS.RANGE t - + AGGREGATION countnan 10
+< *2 *2 :0 +1 *2 :10 +2
+> TS.RANGE t - + AGGREGATION countnan 10 EMPTY
+< *4 *2 :0 +1 *2 :10 +2 *2 :20 +0 *2 :30 +0
+> TS.RANGE t - + AGGREGATION countall 10
+< *3 *2 :0 +2 *2 :10 +2 *2 :30 +2
+> TS.RANGE t - + AGGREGATION countall 10 EMPTY
+< *4 *2 :0 +2 *2 :10 +2 *2 :20 +0 *2 :30 +2
+> TS.RANGE t - + AGGREGATION avg,countnan 10
+< *3 *3 :0 +1 +1 *3 :10 +NaN +2 *3 :30 +4.5 +0
+> TS.RANGE t - + AGGREGATION avg,countnan 10 EMPTY
+< *4 *3 :0 +1 +1 *3 :10 +NaN +2 *3 :20 +NaN +0 *3 :30 +4.5 +0
+> TS.RANGE t 31 + AGGREGATION countnan 10
+< *0
+> TS.REVRANGE t 11 12 AGGREGATION sum 10
+< *0

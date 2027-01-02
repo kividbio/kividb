@@ -1172,6 +1172,10 @@ fn run_from_script(ctx: &mut Ctx, read_only_script: bool) -> Vec<u8> {
         );
     }
 
+    if !inner_write {
+        publish_to_replicas(ctx, name2, &result);
+    }
+
     // A write that changed nothing — a pop that took nothing, a `PERSIST`
     // that answered 0 — is not sent, not counted, and a `WATCH` on its keys
     // holds (`changed_nothing`).
@@ -3321,6 +3325,9 @@ fn changed_nothing(name: &str, cmd: &[&[u8]], result: &[u8]) -> bool {
         "SETNX" | "MSETNX" | "HSETNX" | "RENAMENX" | "PERSIST" | "EXPIRE" | "PEXPIRE"
         | "EXPIREAT" | "PEXPIREAT" | "SADD" | "SREM" | "ZREM" | "HDEL" | "LREM" | "DEL"
         | "UNLINK" | "COPY" | "MOVE" | "SMOVE" | "LPUSHX" | "RPUSHX" => zero,
+        // `MNX`, `MXX`, `FNX` or `FXX` not met, or members that are there
+        // with the deadline given.
+        "SADDEX" | "HSETEX" => zero,
         // No list (0), or no such pivot (-1).
         "LINSERT" => zero || result == b":-1\r\n",
         // A sample `IGNORE` left out, or a `TS.MADD` that added none: the
@@ -3767,10 +3774,10 @@ fn notify_failed_bf_write(ctx: &Ctx) {
 ///   again under it.
 /// * `CMS.INCRBY`: the sketch found under the shard's read lock, and
 ///   checked and added to under one hold of its own write lock; two of
-///   them on a key run one before the other. Its additions commute (each
-///   counter is held at 2^32 − 1, the total wraps, and an item at the top
-///   is answered with an error but added to all the same), so the sketch
-///   ends as it would in either order.
+///   them on a key run one before the other. Which comes first can decide
+///   whether an item fits (one that does not changes nothing), as it can
+///   for two clients of Redis: each is answered by what it found, and the
+///   sketch is what the two leave in the order they ran.
 ///
 /// The hash commands only while no search index is defined: they bring the
 /// indexes up to date after the shard is let go of, and two of them beside
@@ -4243,16 +4250,25 @@ fn side_effects(ctx: &Ctx, name: &str, result: &[u8], writes_operation: bool) {
         notify_failed_bf_write(ctx);
     }
 
-    // ── PUBLISH reaches replicas' subscribers too ───────────────────────────
-    // Not a write — nothing is stored, and it never goes to the AOF — but
-    // Redis propagates it so a client subscribed on a replica receives what
-    // was published on the master. The byte count is in the offset like any
-    // other stream content.
-    // In cluster mode the bus forwards it to every node instead, replicas
-    // included (see `commands::pubsub`), so it is one or the other.
-    // `SPUBLISH` as well: standalone, a shard channel is a channel (#161).
-    if !writes_operation
-        && matches!(name, "PUBLISH" | "SPUBLISH")
+    if !writes_operation {
+        publish_to_replicas(ctx, name, result);
+    }
+
+    track(ctx, name, result, is_mutating_ok_write, writes_operation);
+}
+
+/// `PUBLISH` reaches replicas' subscribers too, from a client, a transaction
+/// or a script. Not a write — nothing is stored, and it never goes to the AOF
+/// — but Redis propagates it so a client subscribed on a replica receives what
+/// was published on the master. The byte count is in the offset like any
+/// other stream content.
+///
+/// In cluster mode the bus forwards it to every node instead, replicas
+/// included (see `commands::pubsub`), so it is one or the other. `SPUBLISH`
+/// as well: standalone, a shard channel is a channel (#161).
+#[inline]
+fn publish_to_replicas(ctx: &Ctx, name: &str, result: &[u8]) {
+    if matches!(name, "PUBLISH" | "SPUBLISH")
         && !ctx.cluster.enabled
         && !ctx.apply_replication
         && !ctx.repl_state.is_slave()
@@ -4264,8 +4280,6 @@ fn side_effects(ctx: &Ctx, name: &str, result: &[u8], writes_operation: bool) {
         // In a transaction or a script, after the writes made before it.
         replication::propagate_in_order(ctx.repl_state, ctx.hub_tx, payload);
     }
-
-    track(ctx, name, result, is_mutating_ok_write, writes_operation);
 }
 
 /// Client-side caching: what a command that has just run means for the

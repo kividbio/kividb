@@ -640,7 +640,7 @@ fn replies_and_errors_follow_redis_8_12() {
         1
     );
     assert_eq!(
-        c.cmd(&["SADDEX", "x", "EX", "100", "MEMBERS", "1", "a"])
+        c.cmd(&["SADDEX", "x", "EX", "200", "MEMBERS", "1", "a"])
             .i(),
         1
     );

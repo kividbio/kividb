@@ -253,6 +253,30 @@ fn store_set(ctx: &mut Ctx, dst_key: &[u8], (set, deadlines): Stored) {
     }
 }
 
+/// What `SINTERSTORE`, `SUNIONSTORE` and `SDIFFSTORE` do with their result:
+/// stored at `dst_key`, with `event`; or, when it is empty, the destination
+/// deleted, with Redis's `del` and no other event, and nothing at all where
+/// there was none: Redis fails no watch on it then (#674).
+fn store_result(ctx: &mut Ctx, dst_key: &[u8], result: Stored, event: &str) -> Vec<u8> {
+    let len = result.0.len() as i64;
+    let db = *ctx.selected_db;
+    if len == 0
+        && read_lock!(store::get_shard(&ctx.store[db], dst_key))
+            .get(dst_key)
+            .is_none()
+    {
+        crate::watch::unchanged(db, dst_key);
+        return resp_integer(0);
+    }
+    // An empty one is deleted after the command, and `del` announced
+    // (`handler::can_leave_a_key_empty`).
+    store_set(ctx, dst_key, result);
+    if len > 0 {
+        notify(ctx.pubsub, db, KS_SET, event, dst_key);
+    }
+    resp_integer(len)
+}
+
 pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     let cmd = &ctx.cmd;
 
@@ -991,23 +1015,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 Ok(result) => result,
                 Err(e) => return Some(e),
             };
-            let len = result.0.len() as i64;
-            // An empty difference into a destination that is not there
-            // writes nothing and deletes nothing: Redis fails no watch on
-            // it, and so must we, as for an empty `SINTERSTORE` (#674). A
-            // destination that is there goes, and fails its watch either
-            // way.
-            let absent = len == 0
-                && ctx.watch_registry.has_watchers()
-                && read_lock!(store::get_shard(&ctx.store[*ctx.selected_db], &dst_key))
-                    .get(dst_key.as_slice())
-                    .is_none();
-            store_set(ctx, &dst_key, result);
-            if absent {
-                crate::watch::unchanged(*ctx.selected_db, &dst_key);
-            }
-            notify(ctx.pubsub, *ctx.selected_db, KS_SET, "sdiffstore", &dst_key);
-            Some(resp_integer(len))
+            Some(store_result(ctx, &dst_key, result, "sdiffstore"))
         }
 
         "SINTER" => {
@@ -1037,28 +1045,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 Ok(result) => result,
                 Err(e) => return Some(e),
             };
-            let len = result.0.len() as i64;
-            // An empty intersection into a destination that is not there
-            // writes nothing and deletes nothing: Redis fails no watch on
-            // it, and so must we (#674). A destination that is there goes,
-            // and fails its watch either way.
-            let absent = len == 0
-                && ctx.watch_registry.has_watchers()
-                && read_lock!(store::get_shard(&ctx.store[*ctx.selected_db], &dst_key))
-                    .get(dst_key.as_slice())
-                    .is_none();
-            store_set(ctx, &dst_key, result);
-            if absent {
-                crate::watch::unchanged(*ctx.selected_db, &dst_key);
-            }
-            notify(
-                ctx.pubsub,
-                *ctx.selected_db,
-                KS_SET,
-                "sinterstore",
-                &dst_key,
-            );
-            Some(resp_integer(len))
+            Some(store_result(ctx, &dst_key, result, "sinterstore"))
         }
 
         "SINTERCARD" => {
@@ -1122,29 +1109,7 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
                 Ok(result) => result,
                 Err(e) => return Some(e),
             };
-            let len = result.0.len() as i64;
-            // An empty union into a destination that is not there writes
-            // nothing and deletes nothing: Redis fails no watch on it, and
-            // so must we, as for an empty `SINTERSTORE` (#674). A
-            // destination that is there goes, and fails its watch either
-            // way.
-            let absent = len == 0
-                && ctx.watch_registry.has_watchers()
-                && read_lock!(store::get_shard(&ctx.store[*ctx.selected_db], &dst_key))
-                    .get(dst_key.as_slice())
-                    .is_none();
-            store_set(ctx, &dst_key, result);
-            if absent {
-                crate::watch::unchanged(*ctx.selected_db, &dst_key);
-            }
-            notify(
-                ctx.pubsub,
-                *ctx.selected_db,
-                KS_SET,
-                "sunionstore",
-                &dst_key,
-            );
-            Some(resp_integer(len))
+            Some(store_result(ctx, &dst_key, result, "sunionstore"))
         }
 
         "SSCAN" => {

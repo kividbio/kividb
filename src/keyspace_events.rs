@@ -26,9 +26,10 @@ pub const KS_OVERWRITTEN: u32 = 1 << 17;
 /// `c` (Redis 8.2): it was replaced by a value of another type. (Not one of
 /// `A`'s.)
 pub const KS_TYPE_CHANGED: u32 = 1 << 18;
-// Subkey notifications (Redis 8.8): which fields of a hash a command touched.
-// Four channel shapes, each enabled by its own flag, independent of the
-// key-level flags above.
+// Subkey notifications (Redis 8.8; for set members 8.12): which fields of a
+// hash, or members of a set with TTLs, a command touched. Four channel
+// shapes, each enabled by its own flag. The event's class (`h`, `s`) has to
+// be on too, as in Redis; `K` and `E` do not.
 pub const KS_SUBKEYSPACE: u32 = 1 << 12;
 pub const KS_SUBKEYEVENT: u32 = 1 << 13;
 pub const KS_SUBKEYSPACEITEM: u32 = 1 << 14;
@@ -185,7 +186,9 @@ pub fn command_events(name: &str, cmd: &[&[u8]], reply: &[u8]) -> Vec<CommandEve
             .flat_map(|key| one(KS_MODULE, "ts.add", key))
             .collect(),
         "TS.CREATERULE" | "TS.DELETERULE" => Vec::new(),
-        "JSON.DEL" | "JSON.FORGET" | "JSON.CLEAR" | "VREM" | "VSETATTR" if int() == Some(0) => {
+        "JSON.DEL" | "JSON.FORGET" | "JSON.CLEAR" | "VREM" | "VSETATTR"
+            if int() == Some(0) || reply == b"#f\r\n" =>
+        {
             Vec::new()
         }
         // A JSON write that changed nothing announces nothing, as in
@@ -582,19 +585,21 @@ fn subkey_messages(
     out
 }
 
-/// Publish a subkey notification: `event` happened to these fields of `key`.
-/// Nothing is published for an empty list, and nothing is computed when no
-/// subkey channel is enabled.
+/// Publish a subkey notification: `event`, one of the class `class`, happened
+/// to these fields (or set members) of `key`. Nothing is published for an
+/// empty list, and nothing is computed when no subkey channel is enabled or
+/// the class is off.
 #[inline]
 pub fn notify_subkeys<'a>(
     pubsub: &crate::pubsub::PubSubHub,
     db: usize,
+    class: u32,
     event: &str,
     key: &(impl AsRef<[u8]> + ?Sized),
     subkeys: impl IntoIterator<Item = &'a [u8]>,
 ) {
     let flags = KS_FLAGS.load(Ordering::Relaxed);
-    if flags & KS_SUBKEY_ANY == 0 {
+    if flags & KS_SUBKEY_ANY == 0 || flags & class == 0 {
         return;
     }
     let subkeys: Vec<&[u8]> = subkeys.into_iter().collect();

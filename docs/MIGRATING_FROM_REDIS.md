@@ -153,8 +153,6 @@ What the RDB reader takes from Redis:
   once. A file or full sync whose bitmaps and template hashes come to more
   than `maxmemory` (or, without it, the machine's memory) is refused,
   naming the key; `MEMORY USAGE` on the Redis side does not show this.
-- **Not from Redis 8.12:** a Count-min sketch made with a `CELL_SIZE` other
-  than 4, the default, is refused.
 - **Valkey's files, full syncs and `DUMP` payloads**, Valkey 7.2 to 9.1,
   including Valkey 9's format (a `VALKEY080` header) and its hashes with
   field TTLs. Valkey 9.2's format (RDB 81) is refused. So is a file a

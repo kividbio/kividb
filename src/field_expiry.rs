@@ -379,7 +379,14 @@ fn expire_ordered(
     if let Some(hub) = crate::keyspace_events::hub_for(store) {
         use crate::keyspace_events::{KS_GENERIC, KS_HASH, notify, notify_subkeys};
         notify(&hub, db, KS_HASH, "hexpired", key);
-        notify_subkeys(&hub, db, "hexpired", key, fields.iter().map(|f| &f[..]));
+        notify_subkeys(
+            &hub,
+            db,
+            KS_HASH,
+            "hexpired",
+            key,
+            fields.iter().map(|f| &f[..]),
+        );
         if key_removed {
             notify(&hub, db, KS_GENERIC, "del", key);
         }
@@ -468,8 +475,16 @@ fn expire_set_ordered(
         }
     }
     if let Some(hub) = crate::keyspace_events::hub_for(store) {
-        use crate::keyspace_events::{KS_GENERIC, KS_SET, notify};
+        use crate::keyspace_events::{KS_GENERIC, KS_SET, notify, notify_subkeys};
         notify(&hub, db, KS_SET, "sexpired", key);
+        notify_subkeys(
+            &hub,
+            db,
+            KS_SET,
+            "sexpired",
+            key,
+            members.iter().map(|m| &m[..]),
+        );
         if key_removed {
             notify(&hub, db, KS_GENERIC, "del", key);
         }

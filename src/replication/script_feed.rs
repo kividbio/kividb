@@ -276,6 +276,8 @@ fn rewritten_for_propagation(
             crate::commands::cf::propagation(cmd)
         }
         "TS.MADD" => ts_madd_feed(cmd, resp),
+        "CMS.INCRBY" => crate::commands::cms::incrby_feed(cmd, resp),
+        "CMS.INITBYDIM" | "CMS.INITBYPROB" => vec![crate::commands::cms::init_feed(cmd)],
         "TS.INCRBY" | "TS.DECRBY" => {
             ts_incrby_feed(cmd, resp, crate::commands::ts::applied_as_1_2_0(ctx, cmd))
         }

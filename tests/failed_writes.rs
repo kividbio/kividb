@@ -38,6 +38,7 @@ impl V {
         match self {
             V::Bulk(b) => Some(String::from_utf8_lossy(b).into_owned()),
             V::Simple(s) => Some(s.clone()),
+            V::Int(n) => Some(n.to_string()),
             V::Nil => None,
             other => panic!("not a string: {other:?}"),
         }

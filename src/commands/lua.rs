@@ -1041,6 +1041,7 @@ fn function_environment(lua: &Lua) -> LuaResult<(LuaTable, LuaTable, LuaTable)> 
 fn run_library_code(lua: &Lua, code: &str) -> LuaResult<()> {
     let (env, meta, loading) = function_environment(lua)?;
     meta.raw_set("__index", loading)?;
+    let code = &*with_numeric_loops(lua, code);
     let code = &*super::lua_arg::with_implicit_arg(code);
     let result = table_errors(
         lua.load(code)
@@ -1050,6 +1051,20 @@ fn run_library_code(lua: &Lua, code: &str) -> LuaResult<()> {
     );
     meta.raw_set("__index", lua.globals())?;
     result
+}
+
+/// [`super::lua_arg::with_numeric_loops`], if the text it gives compiles: if not,
+/// the script runs, or is refused, as it was written.
+fn with_numeric_loops<'a>(lua: &Lua, source: &'a str) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let changed = super::lua_arg::with_numeric_loops(source);
+    let compiles = |text: String| lua.load(text).into_function().is_ok();
+    match changed {
+        Cow::Owned(text) if compiles(text.clone()) || compiles(format!("return {text}")) => {
+            Cow::Owned(text)
+        }
+        _ => Cow::Borrowed(source),
+    }
 }
 
 /// What a Lua error says, without the traceback and the wrapping.
@@ -1905,8 +1920,9 @@ pub(crate) fn busy_reply() -> Vec<u8> {
 /// waited for. As `EVAL` runs it: an expression (`1 + 1`) is taken too.
 fn script_compiles(source: &str) -> Result<(), String> {
     let (body, _) = preprocess_eval_script(source).map_err(|e| format!("ERR {e}"))?;
-    let body = &*super::lua_arg::with_implicit_arg(body);
     let lua = Lua::new();
+    let body = &*with_numeric_loops(&lua, body);
+    let body = &*super::lua_arg::with_implicit_arg(body);
     if lua
         .load(format!("return {body}"))
         .set_name("=user_script")
@@ -5928,6 +5944,7 @@ fn compiled_script(lua: &Lua, source: &Arc<str>, body: &str) -> LuaResult<LuaFun
     }
     // The implicit `arg` of Lua 5.1's vararg functions, added to the text
     // (here, once, and not at each call: the function is kept).
+    let body = &*with_numeric_loops(lua, body);
     let body = &*super::lua_arg::with_implicit_arg(body);
     // As `eval` does: an expression if it is one (`1 + 1`), else a chunk.
     //
@@ -6375,18 +6392,7 @@ fn function_list(ctx: &mut Ctx) -> Vec<u8> {
                 .and_then(|f| f.description.as_deref())
                 .map_or_else(|| resp_null_for(resp), resp_bulk_str);
             let flags = registered
-                .map(|f| {
-                    f.flags
-                        .iter()
-                        .map(|flag| {
-                            if resp >= 3 {
-                                resp_simple(flag)
-                            } else {
-                                resp_bulk_str(flag)
-                            }
-                        })
-                        .collect()
-                })
+                .map(|f| f.flags.iter().map(|flag| resp_simple(flag)).collect())
                 .unwrap_or_default();
             fn_entries.push(resp_map_for(
                 resp,
@@ -6505,12 +6511,16 @@ fn lua_vms_renew_for_admin_and<R>(
     Ok((old, done))
 }
 
+/// How many function libraries there are, and how many functions in them.
+pub(crate) fn function_counts() -> (i64, i64) {
+    let store = function_store().read();
+    let functions = store.values().map(|l| l.functions.len() as i64).sum();
+    (store.len() as i64, functions)
+}
+
 fn function_stats(ctx: &Ctx) -> Vec<u8> {
     let resp = crate::commands::handler::effective_resp_for_reply(ctx);
-    let store = function_store().read();
-    let lib_count = store.len() as i64;
-    let fn_count: i64 = store.values().map(|l| l.functions.len() as i64).sum();
-    drop(store);
+    let (lib_count, fn_count) = function_counts();
 
     // The function that is running, if one is, and for how long it has been.
     let running = match RUNNING_FUNCTION.lock().clone() {

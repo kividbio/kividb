@@ -88,6 +88,136 @@ pub fn movable(name: &str) -> Option<bool> {
     })
 }
 
+/// `dest numkeys source [source ...]`, as Redis reports `CMS.MERGE`'s and
+/// `TDIGEST.MERGE`'s. Not in the table: `COMMAND GETKEYS` has their keys
+/// from `keyspec`, with the flags KiviDB checks them by.
+const MERGE: &[Spec] = &[
+    Spec {
+        flags: "RW",
+        begin: Begin::Index(1),
+        find: Find::Range(0, 1, 0),
+    },
+    Spec {
+        flags: "RO",
+        begin: Begin::Index(2),
+        find: Find::KeyNum(0, 1, 1),
+    },
+];
+
+fn specs_of(name: &str) -> Option<&'static [Spec]> {
+    match name {
+        "CMS.MERGE" | "TDIGEST.MERGE" => Some(MERGE),
+        _ => BY_NAME.get(name).map(|(_, specs)| *specs),
+    }
+}
+
+/// The first key, the last and the step of `name` by its first key spec, if
+/// that says them: what `COMMAND INFO` reports beside `movablekeys`.
+pub fn fixed_keys(name: &str) -> Option<(i64, i64, i64)> {
+    match specs_of(name)?.first()? {
+        Spec {
+            begin: Begin::Index(first),
+            find: Find::Range(last, step, 0),
+            ..
+        } => {
+            let first = *first as i64;
+            let last = if *last < 0 { *last } else { first + last };
+            Some((first, last, *step as i64))
+        }
+        _ => None,
+    }
+}
+
+/// The key specs of `name`, as `COMMAND INFO` gives them. For a command that
+/// is not in the table, its `keys` at fixed places (first, last and step; no
+/// first, no keys), which it writes if it `writes`.
+pub fn reply(resp: u8, name: &str, keys: (i64, i64, i64), writes: bool) -> Vec<u8> {
+    use crate::resp::write::{
+        resp_array, resp_bulk_str, resp_integer, resp_map_for, resp_set_for, resp_simple,
+    };
+    let word = |w: &str| resp_bulk_str(w);
+    let number = |n: i64| resp_integer(n);
+    // How the keys are found: a type, and what goes with it.
+    let step = |kind: &str, with: Vec<Vec<u8>>| {
+        let spec = resp_map_for(resp, with);
+        resp_map_for(resp, vec![word("type"), word(kind), word("spec"), spec])
+    };
+    let begin = |begin: &Begin| match begin {
+        Begin::Index(at) => step("index", vec![word("index"), number(*at as i64)]),
+        Begin::Keyword(keyword, from) => step(
+            "keyword",
+            vec![
+                word("keyword"),
+                word(keyword),
+                word("startfrom"),
+                number(*from),
+            ],
+        ),
+        Begin::Unknown => step("unknown", vec![]),
+    };
+    let find = |find: &Find| match find {
+        Find::Range(last, each, limit) => step(
+            "range",
+            vec![
+                word("lastkey"),
+                number(*last),
+                word("keystep"),
+                number(*each as i64),
+                word("limit"),
+                number(*limit),
+            ],
+        ),
+        Find::KeyNum(at, first, each) => step(
+            "keynum",
+            vec![
+                word("keynumidx"),
+                number(*at as i64),
+                word("firstkey"),
+                number(*first as i64),
+                word("keystep"),
+                number(*each as i64),
+            ],
+        ),
+        Find::Unknown => step("unknown", vec![]),
+    };
+    let spec = |flags: &str, begin: Vec<u8>, find: Vec<u8>| {
+        // `RO`, `RW`, `OW` and `RM` as they are, and the rest in lower case.
+        let flags = flags.split(' ').map(resp_simple).collect();
+        resp_map_for(
+            resp,
+            vec![
+                word("flags"),
+                resp_set_for(resp, flags),
+                word("begin_search"),
+                begin,
+                word("find_keys"),
+                find,
+            ],
+        )
+    };
+    let specs: Vec<Vec<u8>> = match specs_of(name) {
+        Some(specs) => specs
+            .iter()
+            .map(|s| spec(s.flags, begin(&s.begin), find(&s.find)))
+            .collect(),
+        None if keys.0 > 0 => {
+            let (first, last, each) = keys;
+            let last = if last < 0 { last } else { last - first };
+            vec![spec(
+                if writes { "RW" } else { "RO" },
+                begin(&Begin::Index(first as usize)),
+                find(&Find::Range(last, each as usize, 0)),
+            )]
+        }
+        None => Vec::new(),
+    };
+    if resp >= 3 {
+        resp_set_for(resp, specs)
+    } else {
+        resp_array(specs)
+    }
+}
+
 /// The keys of `cmd` — positions in it, each with its flags — if `cmd` is a
 /// command of Redis's. `None` if it is not: the table has nothing to say.
 pub fn keys_of(cmd: &[&[u8]]) -> Option<Result<Vec<(usize, &'static str)>, NoKeys>> {

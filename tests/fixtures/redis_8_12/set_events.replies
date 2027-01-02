@@ -1,0 +1,290 @@
+# The members in the events of a set given TTLs, on all four channels.
+> CONFIG SET notify-keyspace-events KEASTIV
+< +OK
+> SADDEX s MEMBERS 3 a b a
+< :1
+~ __keyspace@0__:s sadd
+~ __keyevent@0__:sadd s
+~ __subkeyspace@0__:s sadd|1:a,1:b
+~ __subkeyevent@0__:sadd 1:s|1:a,1:b
+~ __subkeyspaceitem@0__:s\x0aa sadd
+~ __subkeyspaceitem@0__:s\x0ab sadd
+~ __subkeyspaceevent@0__:sadd|s 1:a,1:b
+> SADDEX s MEMBERS 2 a b
+< :0
+> SADDEX s PXAT 4000000000000 MEMBERS 2 a c
+< :1
+~ __keyspace@0__:s sadd
+~ __keyevent@0__:sadd s
+~ __subkeyspace@0__:s sadd|1:a,1:c
+~ __subkeyevent@0__:sadd 1:s|1:a,1:c
+~ __subkeyspaceitem@0__:s\x0aa sadd
+~ __subkeyspaceitem@0__:s\x0ac sadd
+~ __subkeyspaceevent@0__:sadd|s 1:a,1:c
+~ __keyspace@0__:s sexpire
+~ __keyevent@0__:sexpire s
+~ __subkeyspace@0__:s sexpire|1:a,1:c
+~ __subkeyevent@0__:sexpire 1:s|1:a,1:c
+~ __subkeyspaceitem@0__:s\x0aa sexpire
+~ __subkeyspaceitem@0__:s\x0ac sexpire
+~ __subkeyspaceevent@0__:sexpire|s 1:a,1:c
+> SADDEX s MEMBERS 3 a b d
+< :1
+~ __keyspace@0__:s sadd
+~ __keyevent@0__:sadd s
+~ __subkeyspace@0__:s sadd|1:a,1:d
+~ __subkeyevent@0__:sadd 1:s|1:a,1:d
+~ __subkeyspaceitem@0__:s\x0aa sadd
+~ __subkeyspaceitem@0__:s\x0ad sadd
+~ __subkeyspaceevent@0__:sadd|s 1:a,1:d
+> SADDEX s KEEPTTL MEMBERS 2 a e
+< :1
+~ __keyspace@0__:s sadd
+~ __keyevent@0__:sadd s
+~ __subkeyspace@0__:s sadd|1:e
+~ __subkeyevent@0__:sadd 1:s|1:e
+~ __subkeyspaceitem@0__:s\x0ae sadd
+~ __subkeyspaceevent@0__:sadd|s 1:e
+> SADDEX s MXX PXAT 4000000000000 MEMBERS 1 a
+< :1
+~ __keyspace@0__:s sadd
+~ __keyevent@0__:sadd s
+~ __subkeyspace@0__:s sadd|1:a
+~ __subkeyevent@0__:sadd 1:s|1:a
+~ __subkeyspaceitem@0__:s\x0aa sadd
+~ __subkeyspaceevent@0__:sadd|s 1:a
+~ __keyspace@0__:s sexpire
+~ __keyevent@0__:sexpire s
+~ __subkeyspace@0__:s sexpire|1:a
+~ __subkeyevent@0__:sexpire 1:s|1:a
+~ __subkeyspaceitem@0__:s\x0aa sexpire
+~ __subkeyspaceevent@0__:sexpire|s 1:a
+> SADDEX s MXX PXAT 4000000000000 MEMBERS 1 a
+< :0
+> SADDEX s PXAT 4000000000000 MEMBERS 3 a b n
+< :1
+~ __keyspace@0__:s sadd
+~ __keyevent@0__:sadd s
+~ __subkeyspace@0__:s sadd|1:b,1:n
+~ __subkeyevent@0__:sadd 1:s|1:b,1:n
+~ __subkeyspaceitem@0__:s\x0ab sadd
+~ __subkeyspaceitem@0__:s\x0an sadd
+~ __subkeyspaceevent@0__:sadd|s 1:b,1:n
+~ __keyspace@0__:s sexpire
+~ __keyevent@0__:sexpire s
+~ __subkeyspace@0__:s sexpire|1:b,1:n
+~ __subkeyevent@0__:sexpire 1:s|1:b,1:n
+~ __subkeyspaceitem@0__:s\x0ab sexpire
+~ __subkeyspaceitem@0__:s\x0an sexpire
+~ __subkeyspaceevent@0__:sexpire|s 1:b,1:n
+> SADDEX s PXAT 4000000000000 MEMBERS 2 a a
+< :0
+> SADDEX s EX 0 MEMBERS 3 a x b
+< :1
+~ __keyspace@0__:s srem
+~ __keyevent@0__:srem s
+~ __subkeyspace@0__:s srem|1:a,1:b
+~ __subkeyevent@0__:srem 1:s|1:a,1:b
+~ __subkeyspaceitem@0__:s\x0aa srem
+~ __subkeyspaceitem@0__:s\x0ab srem
+~ __subkeyspaceevent@0__:srem|s 1:a,1:b
+> SADDEX s EXAT 1 MEMBERS 5 a b c d e
+< :1
+~ __keyspace@0__:s srem
+~ __keyevent@0__:srem s
+~ __subkeyspace@0__:s srem|1:c,1:d,1:e
+~ __subkeyevent@0__:srem 1:s|1:c,1:d,1:e
+~ __subkeyspaceitem@0__:s\x0ac srem
+~ __subkeyspaceitem@0__:s\x0ad srem
+~ __subkeyspaceitem@0__:s\x0ae srem
+~ __subkeyspaceevent@0__:srem|s 1:c,1:d,1:e
+> SADD s n p
+< :1
+~ __keyspace@0__:s sadd
+~ __keyevent@0__:sadd s
+> SREM s p
+< :1
+~ __keyspace@0__:s srem
+~ __keyevent@0__:srem s
+> SADDEX s MNX MEMBERS 1 n
+< :0
+
+> CONFIG SET notify-keyspace-events sT
+< +OK
+> SADD s a b c
+< :3
+> SPEXPIREAT s 4000000000000 MEMBERS 3 a x b
+< *3 :1 :-2 :1
+~ __subkeyevent@0__:sexpire 1:s|1:a,1:b
+> SPEXPIREAT s 4000000000000 MEMBERS 2 a a
+< *2 :1 :1
+~ __subkeyevent@0__:sexpire 1:s|1:a,1:a
+> SEXPIRE s 0 MEMBERS 2 a x
+< *2 :2 :-2
+~ __subkeyevent@0__:srem 1:s|1:a
+> SPEXPIREAT s 4000000000000 NX MEMBERS 2 b c
+< *2 :0 :1
+~ __subkeyevent@0__:sexpire 1:s|1:c
+> SPERSIST s MEMBERS 3 c b x
+< *3 :1 :1 :-2
+~ __subkeyevent@0__:spersist 1:s|1:c,1:b
+> SPERSIST s MEMBERS 1 b
+< *1 :-1
+> SEXPIRE s 0 MEMBERS 2 b c
+< *2 :2 :2
+~ __subkeyevent@0__:srem 1:s|1:b,1:c
+
+# SMOVE takes the deadline along, and names no member.
+> CONFIG SET notify-keyspace-events sET
+< +OK
+> SADDEX s PXAT 4000000000000 MEMBERS 1 a
+< :1
+~ __keyevent@0__:sadd s
+~ __subkeyevent@0__:sadd 1:s|1:a
+~ __keyevent@0__:sexpire s
+~ __subkeyevent@0__:sexpire 1:s|1:a
+> SADD s b
+< :1
+~ __keyevent@0__:sadd s
+> SMOVE s t a
+< :1
+~ __keyevent@0__:srem s
+~ __keyevent@0__:sadd t
+~ __keyevent@0__:sexpire t
+> SMOVE s t b
+< :1
+~ __keyevent@0__:srem s
+~ __keyevent@0__:sadd t
+
+# The channels of fields and members need the class of the event, not K or E.
+> CONFIG SET notify-keyspace-events STIV
+< +OK
+> SADDEX s PXAT 4000000000000 MEMBERS 1 a
+< :1
+> HSET h f v
+< :1
+> CONFIG SET notify-keyspace-events gI
+< +OK
+> HSET h f v
+< :0
+> CONFIG SET notify-keyspace-events hI
+< +OK
+> HSET h f v
+< :0
+~ __subkeyspaceitem@0__:h\x0af hset
+> SADDEX s PXAT 4000000000000 MEMBERS 1 b
+< :1
+> CONFIG SET notify-keyspace-events sI
+< +OK
+> HSET h f v
+< :0
+> SADDEX s PXAT 4000000000000 MEMBERS 1 c
+< :1
+~ __subkeyspaceitem@0__:s\x0ac sadd
+~ __subkeyspaceitem@0__:s\x0ac sexpire
+> CONFIG SET notify-keyspace-events AV
+< +OK
+> HSET h f v
+< :0
+~ __subkeyspaceevent@0__:hset|h 1:f
+> SADDEX s PXAT 4000000000000 MEMBERS 1 d
+< :1
+~ __subkeyspaceevent@0__:sadd|s 1:d
+~ __subkeyspaceevent@0__:sexpire|s 1:d
+
+# A result with no members deletes the destination, where there is one.
+> CONFIG SET notify-keyspace-events EA
+< +OK
+> SADD a 1
+< :1
+~ __keyevent@0__:sadd a
+> SADD b 1
+< :1
+~ __keyevent@0__:sadd b
+> SADD c 9
+< :1
+~ __keyevent@0__:sadd c
+> SDIFFSTORE c a b
+< :0
+~ __keyevent@0__:del c
+> SDIFFSTORE c a b
+< :0
+> SINTERSTORE c a b
+< :1
+~ __keyevent@0__:sinterstore c
+> SINTERSTORE c a none
+< :0
+~ __keyevent@0__:del c
+> SINTERSTORE c a none
+< :0
+> SUNIONSTORE c a
+< :1
+~ __keyevent@0__:sunionstore c
+> SUNIONSTORE c none
+< :0
+~ __keyevent@0__:del c
+> SUNIONSTORE c none
+< :0
+> SORT a STORE c
+< :1
+~ __keyevent@0__:sortstore c
+> SORT none STORE c
+< :0
+~ __keyevent@0__:del c
+> SORT none STORE c
+< :0
+
+# The end of it all: one that expires.
+> CONFIG SET notify-keyspace-events xsEV
+< +OK
+> SADDEX s PX 20 MEMBERS 1 a
+< :1
+~ __keyevent@0__:sadd s
+~ __subkeyspaceevent@0__:sadd|s 1:a
+~ __keyevent@0__:sexpire s
+~ __subkeyspaceevent@0__:sexpire|s 1:a
+~ __keyevent@0__:sexpired s
+~ __subkeyspaceevent@0__:sexpired|s 1:a
+
+# What changed nothing leaves a transaction that watches the key alone.
+> SADDEX s PXAT 4000000000000 MEMBERS 1 a
+< :1
+> WATCH s d
+< +OK
+> SADDEX s PXAT 4000000000000 MEMBERS 1 a
+< :0
+> SADDEX s MNX MEMBERS 1 a
+< :0
+> SADDEX s MXX MEMBERS 1 b
+< :0
+> SPERSIST s MEMBERS 1 b
+< *1 :-2
+> SPEXPIREAT s 4000000000000 NX MEMBERS 1 a
+< *1 :0
+> SORT none STORE d
+< :0
+> MULTI
+< +OK
+> PING
+< +QUEUED
+> EXEC
+< *1 +PONG
+
+> HSET h f v
+< :1
+> WATCH h
+< +OK
+> HPERSIST h FIELDS 1 f
+< *1 :-1
+> HEXPIRE h 10 XX FIELDS 1 f
+< *1 :0
+> HSETEX h FNX FIELDS 1 f w
+< :0
+> HSETEX h FXX FIELDS 1 g w
+< :0
+> MULTI
+< +OK
+> PING
+< +QUEUED
+> EXEC
+< *1 +PONG

@@ -511,6 +511,16 @@ impl PubSubHub {
         self.counts(CHANNEL, names)
     }
 
+    /// How many channels, patterns and shard channels have a subscriber.
+    pub fn totals(&self) -> (usize, usize, usize) {
+        let tables = self.inner.tables.read();
+        (
+            tables[CHANNEL].len(),
+            tables[PATTERN].len(),
+            tables[SHARD].len(),
+        )
+    }
+
     /// The number of distinct patterns subscribed to, by however many clients.
     pub fn numpat(&self) -> usize {
         self.inner.tables.read()[PATTERN].len()

@@ -81,6 +81,14 @@ pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
         return None;
     }
     let reply = handle_ft(ctx, name)?;
+    // This node's part of a search another node coordinates: counted apart.
+    if ctx.cluster.enabled
+        && matches!(name, "FT.SEARCH" | "FT.AGGREGATE")
+        && !crate::pause::is_held(&reply)
+        && crate::cluster::search::is_forwarded(ctx)
+    {
+        crate::cmdstats::note_part_of_search();
+    }
     // valkey-search names a missing index in its own words (the clients that
     // look for `not found in database` read them); Redis's are the default.
     if reply.starts_with(b"-SEARCH_INDEX_NOT_FOUND ")
@@ -835,6 +843,7 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         skip_shapes: false,
         shape_allowance: Default::default(),
     };
+    let dialect = options.dialect;
     if let Some(at) = option("LANGUAGE") {
         match value_of(at).and_then(crate::vector::stem::Language::parse) {
             Some(language) => options.language = Some(language),
@@ -991,6 +1000,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     // add up the same in any order (`COUNT`, `MIN`, `MAX`,
     // `COUNT_DISTINCT`), reads them in any (by id): its groups come out in
     // the order of their first documents written all the same.
+    let wanted = crate::commands::aggregate_pipeline::Wanted::of(cmd, 3);
+    // Whether a row's values are shown in a form of their own.
+    let shows_forms = json && dialect > 2;
     let in_order = !stream.as_ref().is_some_and(|stream| stream.order_free());
     let numbered = stream.is_some();
     // Counts by a NUMERIC field, where postings know the matches: from the
@@ -1012,17 +1024,12 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                        inner: &crate::vector::Fields,
                        json_doc: Option<&crate::json_tree::Value>| {
         if let Some(stream) = stream.as_mut() {
-            // What the row would hold: each field that is text, and the
+            // What the row would hold: each field, and the
             // key as `__key` unless the hash has a field of that name.
-            stream.add(number, 0, |name| {
-                match inner
-                    .get_bytes(name)
-                    .and_then(|v| std::str::from_utf8(v).ok())
-                {
-                    Some(v) => Some(v),
-                    None if name == "__key" => Some(key),
-                    None => None,
-                }
+            stream.add(number, 0, |name| match inner.get_bytes(name) {
+                Some(v) => Some(crate::key_bytes::text_of(v)),
+                None if name == "__key" => Some(key.into()),
+                None => None,
             });
             return;
         }
@@ -1054,38 +1061,13 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         {
             unseen.insert(key.to_string());
         }
-        for (field, val) in inner.iter() {
-            // Text only: a vector's bytes are not a value a row can show
-            // or a pipeline can compute with.
-            let Ok(s) = std::str::from_utf8(&val) else {
-                continue;
-            };
-            // A row's names are text (`key_bytes::text_of`).
-            let field = crate::key_bytes::text_of(field);
-            let field: &str = &field;
-            // A field of a JSON document goes by the name the schema
-            // gives its path.
-            let shown = match def.fields.iter().find(|f| json && f.name == field) {
-                Some(f) => f.attribute().to_string(),
-                None => field.to_string(),
-            };
-            // A NUMERIC field's value is a number in the row, and written
-            // as Redis writes one.
-            if !numeric.is_empty()
-                && numeric.contains(&shown)
-                && let Ok(x) = s.trim().parse::<f64>()
-            {
-                row.insert(shown, crate::commands::aggregate_pipeline::number_value(x));
-                continue;
-            }
-            row.insert(
-                shown,
-                crate::commands::aggregate_pipeline::escaped(s).into_owned(),
-            );
-        }
+        crate::commands::aggregate_pipeline::load_document(
+            &mut row, &def, inner, json_doc, &numeric, &wanted, dialect,
+        );
         if !range_yields.is_empty() {
             for (name, distance) in crate::vector::filter::yielded(&filter, inner) {
-                row.insert(
+                crate::commands::aggregate_pipeline::set_value(
+                    &mut row,
                     name,
                     crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
                 );
@@ -1199,7 +1181,8 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
         rows.retain(|row| row.get("__key").is_some_and(|key| rank.contains_key(key)));
         for row in &mut rows {
             let (_, distance) = rank[&row["__key"]];
-            row.insert(
+            crate::commands::aggregate_pipeline::set_value(
+                row,
                 knn.alias.clone(),
                 crate::commands::aggregate_pipeline::number_value(f64::from(distance)),
             );
@@ -1234,6 +1217,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 }
                 placed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| row_key(&a.1).cmp(row_key(&b.1))));
                 rows = placed.into_iter().map(|(_, row)| row).collect();
+                if shows_forms {
+                    crate::commands::aggregate_pipeline::level_forms(&mut rows, &def.fields);
+                }
             }
             Err(e) => return Some(crate::cluster::search::refused(&e)),
         }
@@ -1391,6 +1377,9 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let rows_out: Vec<crate::commands::search_tools::ShownRow> = rows
         .into_iter()
         .map(|mut row| {
+            if shows_forms {
+                crate::commands::aggregate_pipeline::show_forms(&mut row);
+            }
             let mut pairs: Vec<(String, String)> = Vec::with_capacity(row.len());
             if everything || grouped {
                 // A group is not a document: it has no score, and what it
@@ -1428,9 +1417,17 @@ pub(crate) fn ft_aggregate(ctx: &mut Ctx) -> Option<Vec<u8>> {
                     if seen.contains(&label.as_str()) {
                         continue;
                     }
+                    // A field loaded under another name is in the row by it.
+                    let field = if row.contains_key(label) {
+                        label
+                    } else {
+                        field
+                    };
                     // A field shown once is moved out of the row, one shown
                     // under more than one name is copied.
-                    let again = shown[at + 1..].iter().any(|(f, _)| f == field);
+                    let again = shown[at + 1..]
+                        .iter()
+                        .any(|(f, l)| f == field || l == field);
                     if again {
                         if let Some(value) = row.get(field) {
                             seen.push(label);

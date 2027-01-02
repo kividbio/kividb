@@ -140,6 +140,30 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   34 and 35) are read, TTLs included, and so are Dragonfly's `SADDEX` sets
   and KeyDB's `EXPIREMEMBER` on a set member, in a file or a replication
   stream. Plain sets take no more memory.
+- **Events of sets name the members they are about.** With the flags `S`, `T`,
+  `I` and `V` of `notify-keyspace-events`, `SADDEX`, `SEXPIRE` and its
+  siblings, `SPERSIST` and the expiry of members publish on the channels hash fields have, as Redis 8.12 does.
+- **`CELL_SIZE` and negative increments for Count-min sketches**, as in Redis
+  8.12: `CMS.INITBYDIM` and `CMS.INITBYPROB` take `CELL_SIZE 1|2|4|8`, the bytes
+  of a counter, `CMS.INFO` says it, and `CMS.INCRBY` takes an item away with a
+  number below 0. Sketches with any size of counter are read from Redis 8.12's
+  files, full syncs and `DUMP` payloads. 1.3.x reads neither a sketch whose
+  counters are not of 4 bytes, in a snapshot or a stream, nor a negative
+  increment in a stream or a log: use them once every node runs this release.
+  The items a `CMS.INCRBY` adds go to replicas apart from those it takes away,
+  in one step, so a 1.3.x replica applies the additions.
+- **`TS.INFO` says what Redis's says**: `chunkCount`, `chunkType`, and with `DEBUG`
+  `keySelfName` and `Chunks`. Numbers are integers, and RESP3 gets maps. The
+  `ENCODING` a series is made with is kept in snapshots, in a bit of the chunk
+  size: 1.3.x reads the series whole, and its `TS.INFO` says a `chunkSize` one
+  higher.
+- **`COMMAND INFO` says where a command's keys are**: the key specs, in Redis's
+  form, and the flags `denyoom` and `module`; in RESP3, sets and maps.
+- **`MEMORY STATS` has Redis's fields**, `keys.count` and `peak.allocated` among
+  them, with numbers as integers and a map in RESP3; KiviDB's own follow them.
+  `INFO` has `pubsub_channels`, `pubsub_patterns`, `pubsubshard_channels`,
+  `number_of_functions`, `number_of_libraries`, `total_system_memory`,
+  `server_time_usec`, `lru_clock`, `allocator_frag_ratio` and others.
 
 ### Fixed
 
@@ -219,6 +243,56 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Replies of other commands, as in Redis.** `BF.RESERVE` over a key of
   another probabilistic type answers `WRONGTYPE`, and `SLOWLOG GET` refuses a
   second argument. Part of #1200.
+- **A `for` loop in a script that starts at a string counts in integers**, as in
+  Redis: `for c = redis.call('HGET', k, f), 1, -1 do` builds `'lock:' .. c` as
+  `lock:1`. Scripts that keep one key for each hold of a shared lock find those
+  keys.
+- **`SADDEX` with the TTL a member has answers 0**, and sends nothing to
+  replicas and the AOF. Only the members it changes are sent and announced.
+- **An empty `SINTERSTORE`, `SUNIONSTORE` or `SDIFFSTORE` announces `del` alone**,
+  and nothing where there was no destination. `SORT ... STORE` announces
+  `sortstore`, or `del`.
+- **A command that changes nothing leaves a `WATCH` on its key alone**, for
+  `SADDEX`, `SEXPIRE`, `SPERSIST`, `HEXPIRE`, `HPERSIST` and their siblings,
+  `HSETEX` and an empty `SORT ... STORE`.
+- **`CMS.INCRBY` of an item that does not fit changes nothing**, and the
+  highest count is 2^32 − 1 itself, as in Redis 8.12. Only the items that were
+  added go to replicas and the AOF. `CMS.MERGE` answers an overflow where a
+  weighted count, or a sum on the way, passes a signed 64-bit number.
+- **`TS.MGET` lists the series by key, and a selected label a series does not
+  have as null**; in RESP3 it answers a map. `SELECTED_LABELS` with no label,
+  both label options, and a filter that cannot be read are errors.
+- **An aggregation without `EMPTY` leaves out a bucket with nothing to count**:
+  one that has only NaN samples, or none for `countNaN`. With `EMPTY`, `last`
+  over such a bucket is the value before it.
+- **Scripts: `tonumber` of a string at the end of the 64-bit range is the double
+  Redis has**, so `9223372036854775807` compares as the score a sorted set
+  keeps for it.
+- **`VADD`, `VREM`, `VSETATTR` and `VISMEMBER` answer a boolean in RESP3**, as in
+  Redis, and `VINFO` of no key a null array in RESP2.
+- **`FUNCTION LIST` gives the flags as simple strings in RESP2 too.**
+- **A message a script publishes on a master reaches the subscribers of its
+  replicas**, as one from a client or a transaction does, and as in Redis. The
+  stream carries the `PUBLISH`, which every version applies.
+- **`FT.AGGREGATE` and `FT.HYBRID` give values of any bytes as they are**, and
+  group, sort and measure by them, text or not. `FT.SEARCH` sorts by them too.
+- **`FT.AGGREGATE` and `FT.HYBRID` over JSON load what the path finds**, as
+  `FT.SEARCH` returns it: an array as JSON, and the first of several values.
+  `LOAD` takes a path the schema does not have, and `LOAD *` gives the document
+  under `$`. A group by a field with several values goes by the first of them;
+  1.3.x grouped by all of them, joined by commas.
+- **The steps of `FT.AGGREGATE` and `FT.HYBRID` read a field by the name `LOAD
+  ... AS` gives it**, as in Redis: `LOAD 3 $.price AS pp APPLY "@pp*2" AS d`.
+- **`DIALECT 3` and 4 give every value a path finds, as a JSON array**, in
+  `RETURN`, `LOAD` and the document under `$`; a `SORTABLE` field stays the value
+  it is sorted by. A JSON boolean is `1` or `0` in the other dialects. The steps
+  of an aggregation compute with the first value in every dialect, as in Redis:
+  `@price * 2` is `20` where `price` shows as `[10]`. `FT.HYBRID` gives the
+  values of dialect 2 whatever `search-default-dialect` says.
+- **Expressions pass over a `:` between tokens**, as in Redis: `@score: > 3` is
+  `@score > 3`.
+- **A node's part of a clustered search is counted in `INFO commandstats` as
+  `_ft.search` or `_ft.aggregate`**, apart from the searches clients sent to it.
 
 ### Changed
 
@@ -245,6 +319,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   enough, or once a millisecond. On 48 cores of a c7i.metal-24xl, 100-byte values at pipeline 16
   with ten reads for each write: 39.4M operations a second against 35.1M in 1.3.1, and 25.5M
   against 21.9M on 24 cores. 1.3.1 without a limit serves 39.3M and 25.5M there.
+- **The events that name hash fields need the class `h` in
+  `notify-keyspace-events`**, as in Redis: `hT` or `AT`, where `T` alone
+  publishes nothing. `K` and `E` need not be there. Add `h` to a setting that has
+  only `S`, `T`, `I` or `V` before upgrading.
+- **Errors of `TS.*` start with `ERR TSDB:`**, as in Redis 8.12, `TS.GET` of a
+  key that is not there is one, and `TS.QUERYINDEX` answers a set in RESP3.
 - **`FT.AGGREGATE ... GROUPBY 1 @number REDUCE COUNT 0` counts from the
   index (part of #1227).** Grouped by one NUMERIC field of an index on
   hashes, with no reducer but `COUNT`, the documents a query matches are

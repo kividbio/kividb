@@ -40,7 +40,7 @@ counterpart here and are left out.
 | `TS.RANGE` / `TS.REVRANGE` / `TS.MRANGE` / `TS.MREVRANGE` with several aggregators | `AGGREGATION min,max,avg 1000` |
 | `slowlog-entry-max-argc`, `slowlog-entry-max-string-len` | |
 | `INFO commandstats` slowlog fields | `slowlog_count`, `slowlog_time_ms_sum`, `slowlog_time_ms_max`. |
-| Hash subkey notifications | Flags `S`, `T`, `I`, `V`. |
+| Hash subkey notifications | Flags `S`, `T`, `I`, `V`, with the class `h` (or `A`). |
 
 ### Redis 8.10
 

@@ -1,7 +1,7 @@
 //! `CMS.*`: count-min sketches, as Redis 8 has them built in (formerly
 //! RedisBloom). The sketch itself is `sketch::cms`.
 //!
-//! The replies and errors are Redis 8.10's, in RESP2 and RESP3, with the
+//! The replies and errors are Redis 8.12's, in RESP2 and RESP3, with the
 //! order in which Redis checks a command's arguments: `CMS.INITBYDIM` and
 //! `CMS.INITBYPROB` look at the key before the numbers (`key already
 //! exists` for a key of any type); `CMS.INCRBY` and `CMS.MERGE` look up the
@@ -31,7 +31,8 @@ use crate::commands::ctx::Ctx;
 use crate::resp::write::{resp_array, resp_error, resp_integer, resp_map_for, resp_simple};
 use crate::sketch::Sketch;
 use crate::sketch::cms::{
-    Added, CmsError, CountMin, ITEM_BUDGET, MAX_COUNTERS, MAX_DEPTH, MERGE_BUDGET, dims_for, merged,
+    Added, CmsError, CountMin, DEFAULT_CELL, ITEM_BUDGET, MAX_COUNTERS, MAX_DEPTH, MERGE_BUDGET,
+    cell_size, dims_for, fits, merged,
 };
 use crate::store::{self, Key, ValueRef};
 use crate::types::KiviDBValue;
@@ -62,12 +63,50 @@ fn cms_error(e: CmsError) -> Vec<u8> {
 /// alone: the handlers check their own arguments.
 pub(crate) fn arity(name: &str) -> Option<i16> {
     Some(match name {
-        "CMS.INITBYDIM" | "CMS.INITBYPROB" => 4,
-        "CMS.INCRBY" | "CMS.MERGE" => -4,
+        "CMS.INITBYDIM" | "CMS.INITBYPROB" | "CMS.INCRBY" | "CMS.MERGE" => -4,
         "CMS.QUERY" => -3,
         "CMS.INFO" => 2,
         _ => return None,
     })
+}
+
+/// What a `CMS.INCRBY` that answered `reply` is sent on as: the items it
+/// added, without those it refused, which a replica or a log of 1.3.x would
+/// add to by its own rules. In their order, and where items to take away come
+/// next to items to add, in a command for each: 1.3.x refuses a command with a
+/// negative increment whole. They are one step to a replica and the AOF
+/// (`replication::replicate_feeds`).
+pub(crate) fn incrby_feed(cmd: &[&[u8]], reply: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    if reply.first() != Some(&b'*') {
+        // Applied from a stream: sent on as it came.
+        return vec![cmd.iter().map(|word| word.to_vec()).collect()];
+    }
+    // One line for each item, after the array's.
+    let lines = reply.split(|b| *b == b'\n').skip(1);
+    let mut feeds: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut taking = None;
+    for (pair, line) in cmd[2..].as_chunks::<2>().0.iter().zip(lines) {
+        if line.first() == Some(&b'-') {
+            continue;
+        }
+        let takes = pair[1].first() == Some(&b'-');
+        if taking != Some(takes) {
+            taking = Some(takes);
+            feeds.push(cmd[..2].iter().map(|word| word.to_vec()).collect());
+        }
+        if let Some(feed) = feeds.last_mut() {
+            feed.extend(pair.iter().map(|word| word.to_vec()));
+        }
+    }
+    feeds
+}
+
+/// What `CMS.INITBYDIM` and `CMS.INITBYPROB` are sent on as: without a
+/// `CELL_SIZE` of the default, which 1.3.x does not take.
+pub(crate) fn init_feed(cmd: &[&[u8]]) -> Vec<Vec<u8>> {
+    let default = cmd.len() == 6 && parse_ll(cmd[5]) == Some(i64::from(DEFAULT_CELL));
+    let words = if default { &cmd[..4] } else { cmd };
+    words.iter().map(|word| word.to_vec()).collect()
 }
 
 thread_local! {
@@ -184,16 +223,30 @@ fn sketch_for_write(ctx: &Ctx, key: &[u8]) -> Result<Arc<parking_lot::RwLock<Ske
     }
 }
 
-/// Make a sketch of `width × depth` at `key`, which the caller found
+/// `[CELL_SIZE 1|2|4|8]`, the last two words of `CMS.INITBYDIM` and
+/// `CMS.INITBYPROB`.
+fn cell_of(cmd: &[&[u8]]) -> Result<u8, Vec<u8>> {
+    let [_, _, _, _, word, size] = cmd else {
+        return Ok(DEFAULT_CELL);
+    };
+    if !word.eq_ignore_ascii_case(b"CELL_SIZE") {
+        return Err(resp_error("CMS: unknown argument"));
+    }
+    parse_ll(size)
+        .and_then(|n| cell_size(u64::try_from(n).ok()?))
+        .ok_or_else(|| resp_error("CMS: CELL_SIZE must be 1, 2, 4 or 8"))
+}
+
+/// Make a sketch of `width × depth` counters of `cell` bytes at `key`, which the caller found
 /// missing; `EXISTS` if one came meanwhile.
-fn create(ctx: &mut Ctx, key: &[u8], width: u64, depth: u64) -> Vec<u8> {
-    if !crate::sketch::cms::fits(width, depth) {
+fn create(ctx: &mut Ctx, key: &[u8], width: u64, depth: u64, cell: u8) -> Vec<u8> {
+    if !fits(width, depth, cell) {
         return too_large();
     }
-    if let Err(e) = room(ctx, CountMin::bytes_for(width, depth)) {
+    if let Err(e) = room(ctx, CountMin::bytes_for(width, depth, cell)) {
         return e;
     }
-    let cms = match CountMin::new(width, depth) {
+    let cms = match CountMin::new(width, depth, cell) {
         Ok(cms) => cms,
         Err(e) => return cms_error(e),
     };
@@ -231,10 +284,10 @@ fn positive(raw: &[u8]) -> Option<u64> {
 
 // ── Commands ─────────────────────────────────────────────────────────────
 
-/// `CMS.INITBYDIM key width depth`
+/// `CMS.INITBYDIM key width depth [CELL_SIZE size]`
 fn initbydim(ctx: &mut Ctx) -> Vec<u8> {
     TOUCHED.set(false);
-    if ctx.cmd.len() != 4 {
+    if !matches!(ctx.cmd.len(), 4 | 6) {
         return wrong_args("CMS.INITBYDIM");
     }
     TOUCHED.set(true);
@@ -248,13 +301,16 @@ fn initbydim(ctx: &mut Ctx) -> Vec<u8> {
     let Some(depth) = positive(ctx.cmd[3]) else {
         return resp_error("CMS: invalid depth");
     };
-    create(ctx, key, width, depth)
+    match cell_of(&ctx.cmd) {
+        Ok(cell) => create(ctx, key, width, depth, cell),
+        Err(e) => e,
+    }
 }
 
-/// `CMS.INITBYPROB key error probability`
+/// `CMS.INITBYPROB key error probability [CELL_SIZE size]`
 fn initbyprob(ctx: &mut Ctx) -> Vec<u8> {
     TOUCHED.set(false);
-    if ctx.cmd.len() != 4 {
+    if !matches!(ctx.cmd.len(), 4 | 6) {
         return wrong_args("CMS.INITBYPROB");
     }
     TOUCHED.set(true);
@@ -272,7 +328,10 @@ fn initbyprob(ctx: &mut Ctx) -> Vec<u8> {
     let Some((width, depth)) = dims_for(error, probability) else {
         return resp_error("CMS: invalid init arguments");
     };
-    create(ctx, key, width, depth)
+    match cell_of(&ctx.cmd) {
+        Ok(cell) => create(ctx, key, width, depth, cell),
+        Err(e) => e,
+    }
 }
 
 /// `CMS.INCRBY key item increment [item increment ...]`
@@ -309,8 +368,8 @@ fn incrby(ctx: &mut Ctx) -> Vec<u8> {
     for pair in ctx.cmd[2..].as_chunks::<2>().0 {
         match parse_ll(pair[1]) {
             None => return resp_error("CMS: Cannot parse number"),
-            Some(v) if v < 0 => return resp_error("CMS: Number cannot be negative"),
-            Some(v) => values.push(v as u64),
+            Some(i64::MIN) => return resp_error("CMS: invalid increment"),
+            Some(v) => values.push(v),
         }
     }
     let items = values.len() as u64;
@@ -320,11 +379,22 @@ fn incrby(ctx: &mut Ctx) -> Vec<u8> {
     if let Err(e) = room(ctx, cms.copy_bytes()) {
         return e;
     }
+    if ctx.apply_replication {
+        // From a master or the AOF: what was applied there, which 1.3.x did
+        // by other rules (`CountMin::incr_held`).
+        for (pair, value) in ctx.cmd[2..].as_chunks::<2>().0.iter().zip(values) {
+            if let Err(e) = cms.incr_held(pair[0], value) {
+                return cms_error(e);
+            }
+        }
+        return resp_simple("OK");
+    }
     let mut replies = Vec::with_capacity(values.len());
     for (pair, value) in ctx.cmd[2..].as_chunks::<2>().0.iter().zip(values) {
         match cms.incr_by(pair[0], value) {
-            Ok(Added::Count(n)) => replies.push(resp_integer(i64::from(n))),
+            Ok(Added::Count(n)) => replies.push(resp_integer(n as i64)),
             Ok(Added::Overflow) => replies.push(resp_error("CMS: INCRBY overflow")),
+            Ok(Added::Underflow) => replies.push(resp_error("CMS: INCRBY underflow")),
             Err(e) => return cms_error(e),
         }
     }
@@ -346,7 +416,7 @@ fn query(ctx: &mut Ctx) -> Vec<u8> {
         resp_array(
             items
                 .iter()
-                .map(|item| resp_integer(i64::from(cms.query(item))))
+                .map(|item| resp_integer(cms.query(item) as i64))
                 .collect(),
         )
     }) {
@@ -371,8 +441,9 @@ fn info(ctx: &mut Ctx) -> Vec<u8> {
                 resp_simple("depth"),
                 as_int(cms.depth),
                 resp_simple("count"),
-                // Wrapped, and shown signed, as Redis shows it.
                 resp_integer(cms.count as i64),
+                resp_simple("cell_size"),
+                resp_integer(i64::from(cms.counters.cell())),
             ],
         )
     }) {
@@ -394,13 +465,13 @@ fn merge(ctx: &mut Ctx) -> Vec<u8> {
         Ok(sketch) => sketch,
         Err(e) => return e,
     };
-    let (width, depth) = {
+    let (width, depth, cell) = {
         let guard = dest.read();
         #[allow(irrefutable_let_patterns)]
         let Sketch::CountMin(d) = &*guard else {
             return resp_error(WRONGTYPE);
         };
-        (d.width, d.depth)
+        (d.width, d.depth, d.counters.cell())
     };
     let Some(numkeys) = parse_ll(ctx.cmd[2]) else {
         return resp_error("CMS: invalid numkeys");
@@ -441,8 +512,13 @@ fn merge(ctx: &mut Ctx) -> Vec<u8> {
             weights.push(1);
         }
         match sketch_at(ctx, key) {
-            Ok(Some(cms)) if cms.width == width && cms.depth == depth => copies.push(cms),
-            Ok(Some(_)) => return resp_error("CMS: width/depth is not equal"),
+            Ok(Some(cms)) if cms.width != width || cms.depth != depth => {
+                return resp_error("CMS: width/depth is not equal");
+            }
+            Ok(Some(cms)) if cms.counters.cell() != cell => {
+                return resp_error("CMS: cell size is not equal");
+            }
+            Ok(Some(cms)) => copies.push(cms),
             Ok(None) => return resp_error(NO_KEY),
             Err(()) => return resp_error(WRONGTYPE),
         }
@@ -451,12 +527,12 @@ fn merge(ctx: &mut Ctx) -> Vec<u8> {
     if budgeted(ctx) && (n as u64).saturating_mul(counters) > MERGE_BUDGET {
         return resp_error(OVER_BUDGET);
     }
-    if let Err(e) = room(ctx, counters * 4) {
+    if let Err(e) = room(ctx, counters * u64::from(cell)) {
         return e;
     }
     debug_assert!(!crate::sketch::room::asking());
     let weighted: Vec<(&CountMin, i64)> = copies.iter().zip(weights).collect();
-    let (sums, count) = match merged(&weighted) {
+    let (sums, count) = match merged(&weighted, cell, ctx.apply_replication) {
         Ok(Some(done)) => done,
         Ok(None) => return resp_error("CMS: MERGE overflow"),
         Err(e) => return cms_error(e),
@@ -468,10 +544,10 @@ fn merge(ctx: &mut Ctx) -> Vec<u8> {
     let Sketch::CountMin(d) = &mut *guard else {
         return resp_error(WRONGTYPE);
     };
-    if d.width != width || d.depth != depth {
+    if d.width != width || d.depth != depth || d.counters.cell() != cell {
         return resp_error("CMS: width/depth is not equal");
     }
-    d.counters = crate::sketch::cms::Counters::from_vec(sums);
+    d.counters = sums;
     d.count = count;
     resp_simple("OK")
 }
@@ -482,10 +558,43 @@ mod tests {
 
     #[test]
     fn arities_as_redis_reports_them() {
-        assert_eq!(arity("CMS.INITBYDIM"), Some(4));
+        assert_eq!(arity("CMS.INITBYDIM"), Some(-4));
         assert_eq!(arity("CMS.MERGE"), Some(-4));
         assert_eq!(arity("CMS.QUERY"), Some(-3));
         assert_eq!(arity("CMS.INFO"), Some(2));
         assert_eq!(arity("CMS.NOPE"), None);
+    }
+
+    /// The items added and the items taken away go in commands of their own,
+    /// in the order they came; those refused do not go.
+    #[test]
+    fn what_is_taken_away_is_sent_apart() {
+        let feeds = |line: &str, reply: &str| -> Vec<String> {
+            let cmd: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+            incrby_feed(&cmd, reply.as_bytes())
+                .iter()
+                .map(|feed| String::from_utf8(feed.join(&b' ')).unwrap())
+                .collect()
+        };
+        assert_eq!(
+            feeds(
+                "CMS.INCRBY k a 5 b 0 a -2 c -9 b -1 c 3",
+                "*6\r\n:5\r\n:0\r\n:3\r\n-CMS: x\r\n:0\r\n:3\r\n"
+            ),
+            [
+                "CMS.INCRBY k a 5 b 0",
+                "CMS.INCRBY k a -2 b -1",
+                "CMS.INCRBY k c 3"
+            ]
+        );
+        assert_eq!(
+            feeds("CMS.INCRBY k a 1 c -9 b 1", "*3\r\n:1\r\n-CMS: x\r\n:1\r\n"),
+            ["CMS.INCRBY k a 1 b 1"]
+        );
+        assert!(feeds("CMS.INCRBY k c -9", "*1\r\n-CMS: x\r\n").is_empty());
+        assert_eq!(
+            feeds("CMS.INCRBY k a 1 b -1", "+OK\r\n"),
+            ["CMS.INCRBY k a 1 b -1"]
+        );
     }
 }

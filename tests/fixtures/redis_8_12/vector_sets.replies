@@ -1,0 +1,61 @@
+# Vector sets: whether it was done is a boolean in RESP3. The quantization is
+# given, since the default is another (full precision).
+> VADD v VALUES 2 1 2 a Q8
+< :1
+> VADD v VALUES 2 1 2 a Q8
+< :0
+> VISMEMBER v a
+< :1
+> VSETATTR v a "{}"
+< :1
+> VREM v b
+< :0
+> VREM v a
+< :1
+> VINFO none
+< *-1
+@ RESP3
+> VREM none a
+< #f
+> VSETATTR none a "{}"
+< #f
+> VISMEMBER none a
+< #f
+> VADD v VALUES 2 1 2 a Q8
+< #t
+> VADD v VALUES 2 1 2 a Q8
+< #f
+> VISMEMBER v a
+< #t
+> VISMEMBER v b
+< #f
+> VSETATTR v a "{}"
+< #t
+> VSETATTR v b "{}"
+< #f
+> MULTI
+< +OK
+> VADD v VALUES 2 1 2 b Q8
+< +QUEUED
+> VREM v b
+< +QUEUED
+> EXEC
+< *2 #t #t
+> VREM v a
+< #t
+> VINFO none
+< _
+
+> CONFIG SET notify-keyspace-events EA
+< +OK
+@ RESP3
+> VADD v VALUES 2 1 2 a Q8
+< #t
+> VSETATTR v b "{}"
+< #f
+> VSETATTR v a "{}"
+< #t
+> VREM v b
+< #f
+> VREM v a
+< #t

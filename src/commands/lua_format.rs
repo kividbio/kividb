@@ -21,6 +21,10 @@
 //! as 5.1's `strlen(buff)` did. It formats with the host's `sprintf`,
 //! and an error names the argument at fault, which the Rust wrapper it
 //! replaces could not always do.
+//!
+//! `tonumber` is there too: the library's own, but for a string that holds
+//! an integer a double cannot tell from 2^63 or -2^63, which gives that
+//! double, as in Redis.
 
 use mlua::ffi;
 use std::ffi::c_int;
@@ -33,9 +37,11 @@ use std::ffi::c_int;
 #[link(name = "lua51_str_format", kind = "static")]
 unsafe extern "C-unwind" {
     fn kividb_str_format(state: *mut ffi::lua_State) -> c_int;
+    fn kividb_tonumber(state: *mut ffi::lua_State) -> c_int;
 }
 
-/// Install it as `string.format`, where the library's own was.
+/// Install them as `string.format` and `tonumber`, where the library's own
+/// were.
 ///
 /// SAFETY: the state has the `string` library, and the calls leave the
 /// stack as they found it.
@@ -46,5 +52,7 @@ pub(crate) unsafe fn install(state: *mut ffi::lua_State) {
         ffi::lua_pushcfunction(state, kividb_str_format);
         ffi::lua_setfield(state, -2, c"format".as_ptr());
         ffi::lua_pop(state, 1);
+        ffi::lua_pushcfunction(state, kividb_tonumber);
+        ffi::lua_setglobal(state, c"tonumber".as_ptr());
     }
 }

@@ -519,3 +519,73 @@ int kividb_str_format (lua_State *L) {
   luaL_pushresult(&b);
   return 1;
 }
+
+
+/*
+** `tonumber` for scripts: Lua 5.4.7's `luaB_tonumber` and `l_str2int`
+** (lbaselib.c), with one change, marked PATCH. A string that holds an
+** integer no double tells from 2^63 or -2^63 gives that double, as Redis's
+** Lua 5.1 has every number: 9223372036854775807, written for "no end", is
+** then not less than the score 2^63 it is stored as, and one more than it
+** is more. Every other integer stays one, exact.
+*/
+#define SPACECHARS	" \f\n\r\t\v"
+
+static const char *l_str2int (const char *s, int base, lua_Integer *pn) {
+  lua_Unsigned n = 0;
+  int neg = 0;
+  s += strspn(s, SPACECHARS);  /* skip initial spaces */
+  if (*s == '-') { s++; neg = 1; }  /* handle sign */
+  else if (*s == '+') s++;
+  if (!isalnum(uchar(*s)))  /* no digit? */
+    return NULL;
+  do {
+    int digit = (isdigit(uchar(*s))) ? *s - '0'
+                   : (toupper(uchar(*s)) - 'A') + 10;
+    if (digit >= base) return NULL;  /* invalid numeral */
+    n = n * base + digit;
+    s++;
+  } while (isalnum(uchar(*s)));
+  s += strspn(s, SPACECHARS);  /* skip trailing spaces */
+  *pn = (lua_Integer)((neg) ? (0u - n) : n);
+  return s;
+}
+
+int kividb_tonumber (lua_State *L) {
+  if (lua_isnoneornil(L, 2)) {  /* standard conversion? */
+    if (lua_type(L, 1) == LUA_TNUMBER) {  /* already a number? */
+      lua_settop(L, 1);  /* yes; return it */
+      return 1;
+    }
+    else {
+      size_t l;
+      const char *s = lua_tolstring(L, 1, &l);
+      if (s != NULL && lua_stringtonumber(L, s) == l + 1) {
+        /* PATCH: 512 and nearer to either end */
+        if (lua_isinteger(L, -1)) {
+          lua_Integer n = lua_tointeger(L, -1);
+          if (n >= LUA_MAXINTEGER - 511 || n <= LUA_MININTEGER + 512)
+            lua_pushnumber(L, (lua_Number)n);
+        }
+        return 1;  /* successful conversion to number */
+      }
+      /* else not a number */
+      luaL_checkany(L, 1);  /* (but there must be some parameter) */
+    }
+  }
+  else {
+    size_t l;
+    const char *s;
+    lua_Integer n = 0;  /* to avoid warnings */
+    lua_Integer base = luaL_checkinteger(L, 2);
+    luaL_checktype(L, 1, LUA_TSTRING);  /* no numbers as strings */
+    s = lua_tolstring(L, 1, &l);
+    luaL_argcheck(L, 2 <= base && base <= 36, 2, "base out of range");
+    if (l_str2int(s, (int)base, &n) == s + l) {
+      lua_pushinteger(L, n);
+      return 1;
+    }  /* else not a number */
+  }  /* else not a number */
+  luaL_pushfail(L);  /* not a number */
+  return 1;
+}

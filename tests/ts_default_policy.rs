@@ -118,11 +118,14 @@ fn ts_duplicate_policy_is_the_default_of_new_series() {
     assert_eq!(c.cmd(&["TS.ADD", "after", "1000", "1"]), ":1000");
     assert!(
         c.cmd(&["TS.ADD", "after", "1000", "2"])
-            .starts_with("-TSDB")
+            .starts_with("-ERR TSDB")
     );
     assert_eq!(c.cmd(&["TS.CREATE", "created"]), "+OK");
     assert_eq!(c.cmd(&["TS.ADD", "created", "5", "1"]), ":5");
-    assert!(c.cmd(&["TS.ADD", "created", "5", "2"]).starts_with("-TSDB"));
+    assert!(
+        c.cmd(&["TS.ADD", "created", "5", "2"])
+            .starts_with("-ERR TSDB")
+    );
     // Made before: as it was.
     assert_eq!(c.cmd(&["TS.ADD", "before", "1000", "3"]), ":1000");
     // An explicit policy still wins.

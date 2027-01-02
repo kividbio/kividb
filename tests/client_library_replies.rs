@@ -344,6 +344,19 @@ fn library_functions_of_scripts() {
             ("tostring(math.max(1, 2, '3', 4))", "$1 4"),
             ("tostring(math.min(2, '1.5'))", "$3 1.5"),
             ("math.min(3, 1, 2)", ":1"),
+            // A loop from a string, or by one, counts in integers: its keys are Redis's.
+            (
+                "(function() local keys = '' for c = ARGV[1], 5, '-1' do keys = keys .. 'k:' .. c .. ' ' end return keys end)()",
+                "$12 k:7 k:6 k:5",
+            ),
+            (
+                "(function() redis.call('SET', 'n', 2) local keys = '' for c = redis.call('GET', 'n'), 1, -1 do keys = keys .. c end return keys end)()",
+                "$2 21",
+            ),
+            (
+                "(function() local a, n = '1', 0 for i = a -- x\r, 3 do\n while n < 1 do n = n + 1 end n = n + 1 end return n end)()",
+                ":4",
+            ),
             (
                 "tostring(math.max('0xffffffffffffffff', 1))",
                 "$18 1.844674407371e+19",

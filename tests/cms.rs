@@ -1,11 +1,11 @@
 #![allow(clippy::disallowed_methods)]
 // tests/cms.rs
 //
-// Count-min sketches (`CMS.*`), against what Redis 8.10.2 does:
+// Count-min sketches (`CMS.*`), against what Redis 8.12.2 does:
 //
-//   * every reply Redis 8.10.2 gave to four randomised sequences of CMS
+//   * every reply Redis 8.12.2 gave to four randomised sequences of CMS
 //     commands, byte for byte, in RESP2 and RESP3, on both I/O loops
-//     (`fixtures/redis-8.10.2-cms-replies.json`, made by
+//     (`fixtures/redis-8.12.2-cms-replies.json`, made by
 //     `scripts/checks/sketch/cms/compare.py --capture`);
 //   * an RDB file written by Redis 8.10.2 loads, and its sketches answer as
 //     they did there; Redis's `DUMP` restores here, and ours round-trips;
@@ -233,7 +233,7 @@ impl Drop for Child {
 /// `MULTI`, `PING`, `EXEC`: its reply is the `EXEC`'s.
 fn replay_captures(port: u16) {
     let golden: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/redis-8.10.2-cms-replies.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/redis-8.12.2-cms-replies.json")).unwrap();
     let mut failures = Vec::new();
     let mut compared = 0;
     for sequence in golden["sequences"].as_array().unwrap() {
@@ -289,14 +289,14 @@ fn replay_captures(port: u16) {
 }
 
 #[test]
-fn replies_are_redis_8_10_2_on_tokio() {
+fn replies_are_redis_8_12_2_on_tokio() {
     let _serial = serial();
     replay_captures(start(config(kividb::config::IoModel::Tokio)));
 }
 
 /// The other I/O loop: io_uring where the system has it.
 #[test]
-fn replies_are_redis_8_10_2_on_the_default_loop() {
+fn replies_are_redis_8_12_2_on_the_default_loop() {
     let _serial = serial();
     replay_captures(start(config(kividb::config::IoModel::Auto)));
 }
@@ -331,11 +331,12 @@ fn a_redis_rdb_file_with_sketches_loads() {
             want.extend(format!(":{}\r\n", v.as_i64().unwrap()).as_bytes());
         }
         assert_eq!(shown(&c.cmd(&args)), shown(&want), "{key}: CMS.QUERY");
-        let mut want_info = b"*6\r\n".to_vec();
+        let mut want_info = b"*8\r\n".to_vec();
         for pair in answers[key]["info"].as_array().unwrap().chunks(2) {
             want_info.extend(format!("+{}\r\n", pair[0].as_str().unwrap()).as_bytes());
             want_info.extend(format!(":{}\r\n", pair[1].as_i64().unwrap()).as_bytes());
         }
+        want_info.extend(b"+cell_size\r\n:4\r\n");
         assert_eq!(
             shown(&c.cmd(&["CMS.INFO", key])),
             shown(&want_info),
@@ -368,7 +369,7 @@ fn dump_restore_and_migrate() {
     );
     assert_eq!(
         c.cmd(&["CMS.INFO", "from-redis"]),
-        b"*6\r\n+width\r\n:1000\r\n+depth\r\n:5\r\n+count\r\n:1\r\n"
+        b"*8\r\n+width\r\n:1000\r\n+depth\r\n:5\r\n+count\r\n:1\r\n+cell_size\r\n:4\r\n"
     );
     c.cmd(&["CMS.INITBYDIM", "here", "1000", "5"]);
     c.cmd(&["CMS.INCRBY", "here", "hello", "1"]);
@@ -417,7 +418,11 @@ fn workload(c: &mut Conn, seed: u64, steps: usize) {
     };
     for i in 0..6 {
         let key = format!("w:{i}");
-        if i % 2 == 0 {
+        if i == 2 || i == 4 {
+            // Counters of 2 and of 8 bytes, which some increments do not fit.
+            let cell = if i == 2 { "2" } else { "8" };
+            c.cmd(&["CMS.INITBYDIM", &key, "40", "4", "CELL_SIZE", cell]);
+        } else if i == 0 {
             c.cmd(&["CMS.INITBYDIM", &key, "40", "4"]);
         } else {
             c.cmd(&["CMS.INITBYPROB", &key, "0.05", "0.0625"]);
@@ -433,6 +438,11 @@ fn workload(c: &mut Conn, seed: u64, steps: usize) {
             }
             1 => {
                 c.cmd(&["CMS.INCRBY", &key, "big", "4294967000"]);
+            }
+            2 => {
+                // Below 0 for some of them.
+                let (a, b) = (format!("i{}", next() % 500), format!("i{}", next() % 500));
+                c.cmd(&["CMS.INCRBY", &key, &a, "-30", &b, "-3", "i1", "1"]);
             }
             _ => {
                 let items: Vec<String> = (0..1 + next() % 8)
@@ -510,6 +520,44 @@ fn replicas_snapshots_and_the_aof_keep_every_counter() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&replica_dir);
+}
+
+/// A `CMS.INCRBY` that adds and takes away is logged and sent as a command
+/// for each, in one step: a replica of 1.3.x applies those that add. One that
+/// only adds is logged as it came.
+#[test]
+fn an_increment_that_takes_away_is_logged_apart_in_one_step() {
+    let dir = tmp_dir("apart");
+    let server = Child::start(&dir, &["--aof"]);
+    let mut c = server.conn();
+    c.cmd(&["CMS.INITBYDIM", "k", "100", "3"]);
+    assert_eq!(
+        c.cmd(&["CMS.INCRBY", "k", "a", "5", "a", "-2", "b", "-9", "c", "4"]),
+        b"*4\r\n:5\r\n:3\r\n-CMS: INCRBY underflow\r\n:4\r\n"
+    );
+    c.cmd(&["CMS.INCRBY", "k", "a", "1", "c", "1"]);
+    let record = |words: &[&str]| -> String {
+        let mut out = format!("*{}\r\n", words.len());
+        for word in words {
+            out.push_str(&format!("${}\r\n{word}\r\n", word.len()));
+        }
+        out
+    };
+    let want = [
+        &["MULTI"][..],
+        &["CMS.INCRBY", "k", "a", "5"],
+        &["CMS.INCRBY", "k", "a", "-2"],
+        &["CMS.INCRBY", "k", "c", "4"],
+        &["EXEC"],
+        &["CMS.INCRBY", "k", "a", "1", "c", "1"],
+    ]
+    .map(record)
+    .concat();
+    wait_until("the log", || {
+        let log = std::fs::read(dir.join("appendonly.aof")).unwrap_or_default();
+        String::from_utf8_lossy(&log).ends_with(&want)
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ── Generic commands ─────────────────────────────────────────────────────
@@ -651,7 +699,7 @@ fn size_and_per_command_limits() {
     );
     assert_eq!(
         c.cmd(&["CMS.INFO", "deep"]),
-        b"*6\r\n+width\r\n:1\r\n+depth\r\n:65536\r\n+count\r\n:3\r\n"
+        b"*8\r\n+width\r\n:1\r\n+depth\r\n:65536\r\n+count\r\n:3\r\n+cell_size\r\n:4\r\n"
     );
     // A merge reads at most 2^23 counters: 9 sources of 2^20 counters are
     // over it, 8 are not.
@@ -769,7 +817,7 @@ fn hostile_payloads_are_refused() {
             if reply == b"+OK\r\n" {
                 let info = c.cmd(&["CMS.INFO", "fuzz"]);
                 assert!(
-                    info.starts_with(b"*6") || info.starts_with(b"-WRONGTYPE"),
+                    info.starts_with(b"*8") || info.starts_with(b"-WRONGTYPE"),
                     "{}",
                     shown(&info)
                 );

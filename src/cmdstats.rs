@@ -141,6 +141,28 @@ pub fn add_time(name: &str, extra: std::time::Duration) {
     });
 }
 
+thread_local! {
+    /// Whether the command just run on this thread was this node's part of a
+    /// search another node of the cluster coordinates.
+    static PART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The search that just ran was this node's part of one another node
+/// coordinates: [`record`], which comes next, counts it by the name Redis
+/// gives it (`_ft.search`), apart from the searches clients sent here.
+pub fn note_part_of_search() {
+    PART.set(true);
+}
+
+/// The name such a part is counted by; `None` for any other search. Asked
+/// only for these two, whose names are longer than [`packed`] takes: a command
+/// counted from `RECENT` never comes to it.
+#[cold]
+#[inline(never)]
+fn name_of_part(name: &str) -> Option<String> {
+    PART.take().then(|| format!("_{name}"))
+}
+
 /// Count one call. `name` is the command's name in upper case, `cmd` the
 /// whole command, `reply` what it answered.
 #[inline]
@@ -199,6 +221,13 @@ pub fn record(name: &str, cmd: &[&[u8]], reply: &[u8], elapsed: std::time::Durat
             );
             &composite
         }
+        _ if matches!(name, "FT.SEARCH" | "FT.AGGREGATE") => match name_of_part(name) {
+            Some(part) => {
+                composite = part;
+                &composite
+            }
+            None => name,
+        },
         _ => name,
     };
 

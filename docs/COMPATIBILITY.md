@@ -193,7 +193,8 @@ other files:
   `SPEXPIRE`, `SEXPIREAT`, `SPEXPIREAT`, `STTL`, `SPTTL`, `SEXPIRETIME`,
   `SPEXPIRETIME`, `SPERSIST` and `SADDEX`, with Redis 8.12's replies,
   errors and keyspace events (`sexpire`, `spersist`, `sexpired`, and `del`
-  when the last member goes). A small set with member TTLs is a
+  when the last member goes), the members named on the subkey channels
+  (`S`, `T`, `I`, `V`). A small set with member TTLs is a
   `listpackex`, as in Redis. `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE` and
   `SMOVE` carry the TTLs as Redis 8.12 does. A set with no member TTLs
   costs no more memory than before.
@@ -377,10 +378,7 @@ other files:
   in Redis. A KiviDB replica of that replica gets the master's stream as
   it came, so every KiviDB node behind a Redis 8.12 master needs a release
   that reads it.
-  A Count-min
-  sketch made with `CELL_SIZE` is read when its counters are 4 bytes (the
-  default), and refused with 1, 2 or 8: KiviDB's counters are 4 bytes. A
-  file, full sync or payload from a newer Redis is refused, as Redis refuses
+  A file, full sync or payload from a newer Redis is refused, as Redis refuses
   one newer than its own.
 - Valkey 9.2's RDB format (version 81) isn't read yet: a file, full sync
   or `DUMP` payload from it is refused. Valkey 9.0's and 9.1's (version 80,
@@ -510,7 +508,11 @@ other files:
   before it is used: one Redis could not have made is refused. Their `DUMP` payloads carry RDB version 9, so every Redis
   since 6.0 can `RESTORE` them.
 - Count-min sketches: counts are Redis's exactly (items are placed as
-  Redis places them). `COPY` copies one, which Redis refuses. A sketch has
+  Redis places them), with counters of 1, 2, 4 or 8 bytes (`CELL_SIZE`).
+  1.3.x does not read a sketch whose counters are not of 4 bytes, the
+  default, nor apply an increment below 0 (it applies the other items of the
+  same command): use them once every node, and every version that may have to
+  read the files, is 1.4. `COPY` copies one, which Redis refuses. A sketch has
   at most 134,217,728 counters and 65,536 rows, made or loaded; `CMS.INCRBY`,
   `CMS.QUERY` and `CMS.MERGE` have per-command limits, checked before they
   start. `CMS.MERGE` names its sources as keys (ACL patterns and cluster

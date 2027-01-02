@@ -19,6 +19,14 @@ use crate::{read_lock, write_lock};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
+/// Whether it was done, or is there: a boolean in RESP3, 1 or 0 in RESP2.
+fn yes_or_no(ctx: &Ctx, yes: bool) -> Vec<u8> {
+    match crate::commands::handler::effective_resp_for_reply(ctx) {
+        3 => resp_bool_resp3(yes),
+        _ => resp_integer(i64::from(yes)),
+    }
+}
+
 pub fn handle(ctx: &mut Ctx, name: &str) -> Option<Vec<u8>> {
     match name {
         "VADD" => vadd(ctx),
@@ -414,7 +422,7 @@ fn vadd(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 pending.link();
             }
             vset_graph::after_write(&set);
-            Some(resp_integer(is_new as i64))
+            Some(yes_or_no(ctx, is_new))
         }
         Err(e) => Some(e),
     }
@@ -446,7 +454,7 @@ fn vrem(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 "WRONGTYPE Operation against a key holding the wrong kind of value",
             ));
         }
-        None => return Some(resp_integer(0)),
+        None => return Some(yes_or_no(ctx, false)),
     };
     // Drop shard lock before acquiring VectorSet write lock
     drop(map);
@@ -464,6 +472,10 @@ fn vrem(ctx: &mut Ctx) -> Option<Vec<u8>> {
     }
     vset_graph::shrunk(&mut inner);
 
+    if cmd.len() == 3 {
+        return Some(yes_or_no(ctx, removed == 1));
+    }
+    // Of several, which Redis does not take, how many.
     Some(resp_integer(removed))
 }
 
@@ -629,12 +641,12 @@ fn vismember(ctx: &mut Ctx) -> Option<Vec<u8>> {
     match found {
         Some(ValueRef::VectorSet(vs)) => {
             let found = vs.read().entries.contains_key(element);
-            Some(resp_integer(found as i64))
+            Some(yes_or_no(ctx, found))
         }
         Some(_) => Some(resp_error(
             "WRONGTYPE Operation against a key holding the wrong kind of value",
         )),
-        None => Some(resp_integer(0)),
+        None => Some(yes_or_no(ctx, false)),
     }
 }
 
@@ -701,21 +713,21 @@ fn vsetattr(ctx: &mut Ctx) -> Option<Vec<u8>> {
             // 1 when set, 0 when there is no such element or key, as the
             // vector-sets module replies (#561).
             match inner.entries.get_mut(element.as_slice()) {
-                None => Some(resp_integer(0)),
+                None => Some(yes_or_no(ctx, false)),
                 Some(entry) => {
                     entry.attrs = if attr_str.is_empty() {
                         None
                     } else {
                         Some(attr_str.into_boxed_str())
                     };
-                    Some(resp_integer(1))
+                    Some(yes_or_no(ctx, true))
                 }
             }
         }
         Some(_) => Some(resp_error(
             "WRONGTYPE Operation against a key holding the wrong kind of value",
         )),
-        None => Some(resp_integer(0)),
+        None => Some(yes_or_no(ctx, false)),
     }
 }
 
@@ -769,7 +781,7 @@ fn vinfo(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 ("vset-uid", resp_integer(inner.uid as i64)),
                 (
                     "hnsw-max-node-uid",
-                    resp_integer(graph.map_or(0, |g| g.node_slots()) as i64),
+                    resp_integer(graph.map_or(count, |g| g.node_slots()) as i64),
                 ),
                 ("vector-count", resp_integer(count as i64)),
                 (
@@ -791,9 +803,10 @@ fn vinfo(ctx: &mut Ctx) -> Option<Vec<u8>> {
         Some(_) => Some(resp_error(
             "WRONGTYPE Operation against a key holding the wrong kind of value",
         )),
-        None => Some(resp_null_for(
-            crate::commands::handler::effective_resp_for_reply(ctx),
-        )),
+        None => match crate::commands::handler::effective_resp_for_reply(ctx) {
+            3 => Some(resp_null_for(3)),
+            _ => Some(b"*-1\r\n".to_vec()),
+        },
     }
 }
 
