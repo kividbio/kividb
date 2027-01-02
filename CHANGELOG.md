@@ -15,7 +15,8 @@ See [docs/releases/v1.3.4.md](docs/releases/v1.3.4.md) for who should upgrade.
 
 - **A start reads the append-only file record by record.** It takes the memory
   of the data and a small part of the file, however long the file is, and loads
-  it faster.
+  it faster. A rewrite that follows one that did not finish copies the file in
+  parts too.
 
 ### Fixed
 
