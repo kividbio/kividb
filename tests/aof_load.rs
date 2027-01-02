@@ -1,7 +1,8 @@
 // tests/aof_load.rs
 //
 // A start from an append-only file, which is read record by record: what is loaded,
-// and a file that changes while it is read.
+// and a file that changes while it is read. And a checkpoint after it, which adds the
+// log to the old log of one that did not finish.
 #![allow(clippy::disallowed_methods)]
 
 mod common;
@@ -135,4 +136,57 @@ fn a_log_that_changes_while_it_is_replayed_ends_the_start() {
     let said = std::fs::read_to_string(&out).unwrap();
     assert_eq!(ended.code(), Some(1), "{said}");
     assert!(said.contains("changed while it was read"), "{said}");
+}
+
+/// The most memory the server has held, in MiB.
+#[cfg(target_os = "linux")]
+fn most_memory(server: &Server) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", server.0.id())).unwrap();
+    let most = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+    let kib = most.unwrap().trim().trim_end_matches(" kB");
+    kib.parse::<u64>().unwrap() / 1024
+}
+
+/// Neither a start nor the checkpoint after it holds the log: with the old log of a
+/// checkpoint that did not finish there, the log is added to it a part at a time. Killed
+/// after that checkpoint, it starts with every key.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_checkpoint_after_one_that_did_not_finish_does_not_hold_the_log() {
+    const LOG_MIB: usize = 400;
+    let dir = tempfile::tempdir().unwrap();
+    let old: Vec<u8> = (0..1000)
+        .flat_map(|i| record(&[b"SET", format!("old{i}").as_bytes(), b"1"]))
+        .collect();
+    std::fs::write(dir.path().join("appendonly.aof.prev"), old).unwrap();
+    let mut log = std::fs::File::create(dir.path().join("appendonly.aof")).unwrap();
+    let value = vec![b'v'; 1 << 20];
+    for i in 0..LOG_MIB {
+        // Keys of a few MiB: what is above them is the log's.
+        let key = format!("k{}", i % 4);
+        log.write_all(&record(&[b"SET", key.as_bytes(), &value]))
+            .unwrap();
+        log.write_all(&record(&[b"INCR", b"n"])).unwrap();
+    }
+    drop(log);
+
+    let server = start(dir.path());
+    let started = most_memory(&server);
+    assert!(started < LOG_MIB as u64 / 2, "a start took {started} MiB");
+    assert_eq!(server.cmd(&[b"SET", b"new", b"1"]), b"+OK");
+    assert!(server.cmd(&[b"BGREWRITEAOF"]).starts_with(b"+"));
+    let until = Instant::now() + Duration::from_secs(60);
+    while dir.path().join("appendonly.aof.prev").exists() {
+        assert!(Instant::now() < until, "the checkpoint did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = most_memory(&server);
+    assert!(after < LOG_MIB as u64 / 2, "a checkpoint took {after} MiB");
+    assert_eq!(server.cmd(&[b"SET", b"last", b"1"]), b"+OK");
+    drop(server);
+
+    let server = start(dir.path());
+    assert_eq!(server.cmd(&[b"DBSIZE"]), b":1007");
+    assert_eq!(server.cmd(&[b"GET", b"n"]), format!("{LOG_MIB}").as_bytes());
+    assert!(server.cmd(&[b"GET", b"k3"]) == value);
 }

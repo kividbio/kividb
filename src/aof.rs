@@ -2464,7 +2464,6 @@ enum MovedAside {
 /// is left to the caller ([`MovedAside::ToSync`]), so that a writer holding
 /// the log's lock does not wait for the disk.
 fn move_log_aside() -> std::io::Result<MovedAside> {
-    use std::io::Write;
     if LOG_MOVED_ASIDE.load(Ordering::Acquire) {
         if let Err(e) = std::fs::rename(TURN_OVER_TMP, AOF_PATH) {
             // The writer goes on in the log: with its name back, it is the
@@ -2477,14 +2476,21 @@ fn move_log_aside() -> std::io::Result<MovedAside> {
         return Ok(MovedAside::ToSync);
     }
     let prev = std::path::Path::new(AOF_PREV_PATH);
-    let mut current = Vec::new();
+    // The log, and its first bytes: not the whole of it, which can be longer
+    // than memory has room for.
+    let mut current = None;
+    let mut head = Vec::new();
     if prev.exists() {
-        current = match std::fs::read(AOF_PATH) {
-            Ok(current) => current,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        match std::fs::File::open(AOF_PATH) {
+            Ok(mut log) => {
+                use std::io::Read;
+                (&mut log).take(LOG_HEAD_LEN).read_to_end(&mut head)?;
+                current = Some(log);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
-        };
-        if checkpoint_completed(&current) {
+        }
+        if checkpoint_completed(&head) {
             // Left by a checkpoint that finished, all but removing it: what
             // it holds is in the snapshot. Added to, it would be replayed
             // on top of that snapshot, should this checkpoint not finish.
@@ -2508,11 +2514,12 @@ fn move_log_aside() -> std::io::Result<MovedAside> {
         // length is noted first, so that they are cut off it again rather
         // than replayed twice if this stops before then.
         // Its record of where the old log ended is not one of them.
-        let records = &current[records_start(&current)..];
         let mut old = std::fs::OpenOptions::new().append(true).open(prev)?;
         let before = old.metadata()?.len();
         write_file_durably(TURN_OVER_APPENDING, &before.to_le_bytes())?;
-        old.write_all(records)?;
+        if let Some(mut log) = current {
+            append_rest(&mut log, records_start(&head) as u64, &mut old)?;
+        }
         sync_log(&old, false)?;
         failpoint("turn-over-appended");
         std::fs::rename(TURN_OVER_TMP, AOF_PATH)?;
@@ -2534,6 +2541,32 @@ fn move_log_aside() -> std::io::Result<MovedAside> {
         failpoint("turn-over-renamed");
         Ok(MovedAside::ToSync)
     }
+}
+
+/// Write what is in `log` from byte `from` on to `to`, a part at a time. All
+/// that is there when it begins, or an error.
+fn append_rest(
+    log: &mut std::fs::File,
+    from: u64,
+    to: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek};
+    let mut left = log.metadata()?.len().saturating_sub(from);
+    log.seek(std::io::SeekFrom::Start(from))?;
+    let mut part = vec![0; left.min(LOG_PART as u64) as usize];
+    while left > 0 {
+        let most = left.min(part.len() as u64) as usize;
+        match log.read(&mut part[..most]) {
+            Ok(0) => return Err(log_changed()),
+            Ok(n) => {
+                to.write_all(&part[..n])?;
+                left -= n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Put right what a turn-over that stopped while adding the log's records
@@ -3934,15 +3967,17 @@ fn read_saved() -> Option<Saved> {
     })
 }
 
+/// How much of a log its header takes, and the record of where an old log
+/// ended that may follow it.
+const LOG_HEAD_LEN: u64 = (AOF_DELTA_HEADER_LEN + OLD_LOG_END_LEN) as u64;
+
 /// The first bytes of a log, enough for its header and the record of where
 /// an old log ended that may follow it; empty if there is none.
 fn read_head(path: &str) -> Vec<u8> {
     use std::io::Read;
     let mut head = Vec::new();
     if let Ok(file) = std::fs::File::open(path) {
-        let _ = file
-            .take((AOF_DELTA_HEADER_LEN + OLD_LOG_END_LEN) as u64)
-            .read_to_end(&mut head);
+        let _ = file.take(LOG_HEAD_LEN).read_to_end(&mut head);
     }
     head
 }
