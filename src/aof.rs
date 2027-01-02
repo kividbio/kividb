@@ -4382,49 +4382,409 @@ fn split_aof(buf: &[u8]) -> std::io::Result<(Option<&[u8]>, &[u8])> {
 /// with the flush of the database it covers, so that one made anew after it needs
 /// that flush replayed. And `SELECT`: it carries the database cursor that decides
 /// which flush applies to which record. All of them are free to apply again.
-fn live_after_flushes(commands: &[Vec<Vec<u8>>]) -> Vec<bool> {
-    // Pass 1: the database each record lands in.
-    let mut db_of = Vec::with_capacity(commands.len());
-    let mut db = 0usize;
-    for cmd in commands {
-        if is_command(cmd, b"SELECT")
-            && let Some(n) = cmd
-                .get(1)
-                .and_then(|a| std::str::from_utf8(a).ok())
-                .and_then(|s| s.parse::<usize>().ok())
-        {
-            db = n;
-        }
-        db_of.push(db);
-    }
-
-    // Pass 2, from the end: whether a `FLUSHALL` is still to come, and which
+///
+/// Of the records as [`RecordNote::of`] noted them, each in turn.
+fn live_after_flushes(records: &[RecordNote]) -> Vec<bool> {
+    // From the end: whether a `FLUSHALL` is still to come, and which
     // databases are flushed before anything can leave one.
-    let mut live = vec![true; commands.len()];
+    let mut live = vec![true; records.len()];
     let mut all_flushed = false;
-    let mut flushed: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    for (i, cmd) in commands.iter().enumerate().rev() {
-        if leaves_its_database(cmd) {
+    let mut flushed: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for (i, record) in records.iter().enumerate().rev() {
+        if record.leaves_its_database {
             flushed.clear();
         }
-        let dead = all_flushed || flushed.contains(&db_of[i]);
-        live[i] = !dead || is_no_keys(cmd);
-        if is_command(cmd, b"FLUSHALL") {
-            all_flushed = true;
-        } else if is_command(cmd, b"FLUSHDB") {
-            flushed.insert(db_of[i]);
+        let dead = all_flushed || flushed.contains(&record.db);
+        live[i] = !dead || record.no_keys;
+        match record.flushes {
+            Flushes::All => all_flushed = true,
+            Flushes::ItsDatabase => {
+                flushed.insert(record.db);
+            }
+            Flushes::Nothing => {}
         }
     }
     live
 }
 
-fn is_command(cmd: &[Vec<u8>], name: &[u8]) -> bool {
-    cmd.first().is_some_and(|c| c.eq_ignore_ascii_case(name))
+/// [`live_after_flushes`] of `commands`.
+#[cfg(test)]
+fn live_of(commands: &[Vec<Vec<u8>>]) -> Vec<bool> {
+    let mut db = 0;
+    let notes = commands.iter().map(|cmd| RecordNote::of(cmd, &mut db));
+    live_after_flushes(&notes.collect::<Vec<_>>())
+}
+
+/// What [`live_after_flushes`] asks of a record: a few bytes for each, as a log can
+/// be longer than memory is large.
+#[derive(Clone, Copy)]
+struct RecordNote {
+    /// The database it lands in.
+    db: u32,
+    flushes: Flushes,
+    /// See [`leaves_its_database`] and [`is_no_keys`].
+    leaves_its_database: bool,
+    no_keys: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Flushes {
+    Nothing,
+    ItsDatabase,
+    All,
+}
+
+impl RecordNote {
+    /// Of `cmd`, which comes with database `db` selected: the one selected after it.
+    fn of(cmd: &[impl AsRef<[u8]>], db: &mut u32) -> RecordNote {
+        if is_command(cmd, b"SELECT")
+            && let Some(n) = cmd
+                .get(1)
+                .and_then(|a| std::str::from_utf8(a.as_ref()).ok())
+                .and_then(|s| s.parse::<usize>().ok())
+        {
+            *db = n.try_into().unwrap_or(u32::MAX);
+        }
+        RecordNote {
+            db: *db,
+            flushes: if is_command(cmd, b"FLUSHALL") {
+                Flushes::All
+            } else if is_command(cmd, b"FLUSHDB") {
+                Flushes::ItsDatabase
+            } else {
+                Flushes::Nothing
+            },
+            leaves_its_database: leaves_its_database(cmd),
+            no_keys: is_no_keys(cmd),
+        }
+    }
+}
+
+/// A log read from its file record by record: it can be longer than memory is large.
+/// What is in memory is a part of it, as long as its longest record needs.
+struct LogReader<R> {
+    from: R,
+    /// What is read and not gone through yet, from `at` on.
+    buf: Vec<u8>,
+    at: usize,
+    /// How many bytes of the log are not gone through yet, in `buf` or not.
+    left: u64,
+    /// How much is read at once, at least.
+    part: usize,
+}
+
+const LOG_PART: usize = 1 << 20;
+
+/// What the bytes are that no whole record begins in.
+#[derive(Debug, PartialEq, Eq)]
+enum Look {
+    /// It takes this many to say.
+    More(usize),
+    /// What follows decides: zeros to the end are one thing, anything else is damage.
+    IfZeros,
+    Ends(Tail),
+}
+
+/// Look at `rest`, the first of `left` bytes, which do not begin with a whole record.
+/// What is said of them is what [`classify_tail`] says of all `left`.
+fn look(rest: &[u8], left: u64) -> Look {
+    // Damage at `pos`: but for zeros to the end, which are cut off before it is
+    // asked what the tail is.
+    let damage = |pos: usize| match rest[pos..].iter().any(|&b| b != 0) {
+        true => Look::Ends(Tail::Corrupt),
+        false => Look::IfZeros,
+    };
+    // The number from `from` to its CRLF, and where that ends.
+    let number = |from: usize| match find_crlf(rest, from) {
+        None => Err(Look::More(rest.len() + 1)),
+        Some(end) => std::str::from_utf8(&rest[from..end])
+            .ok()
+            .and_then(|digits| digits.parse::<usize>().ok())
+            .map(|n| (n, end + 2))
+            .ok_or(Look::Ends(Tail::Corrupt)),
+    };
+    match rest.first() {
+        None => return Look::More(1),
+        Some(b'*') => {}
+        Some(_) => return damage(0),
+    }
+    let (argc, mut pos) = match number(1) {
+        Ok(found) => found,
+        Err(look) => return look,
+    };
+    for _ in 0..argc {
+        match rest.get(pos) {
+            None => return Look::More(pos + 1),
+            Some(b'$') => {}
+            Some(_) => return damage(pos),
+        }
+        let (len, data) = match number(pos + 1) {
+            Ok(found) => found,
+            Err(look) => return look,
+        };
+        let Some(end) = data.checked_add(len).and_then(|end| end.checked_add(2)) else {
+            return Look::Ends(Tail::Corrupt);
+        };
+        if end as u64 > left {
+            return Look::Ends(Tail::Truncated);
+        }
+        if end > rest.len() {
+            return Look::More(end);
+        }
+        pos = end;
+    }
+    // Every argument is there, and it is no record: a value without its CRLF.
+    damage(pos - 1)
+}
+
+impl<R: std::io::Read> LogReader<R> {
+    /// Of a log that `from` reads the last `len` bytes of.
+    fn new(from: R, len: u64, part: usize) -> Self {
+        LogReader {
+            from,
+            buf: Vec::new(),
+            at: 0,
+            left: len,
+            part,
+        }
+    }
+
+    /// The next record, as `of` has it, with its length. `Err` where there is no whole
+    /// one: what there is, or `None` at the end of the log.
+    #[allow(clippy::type_complexity)]
+    fn next<T>(
+        &mut self,
+        of: impl FnOnce(&[&[u8]]) -> T,
+    ) -> std::io::Result<Result<(T, usize), Option<Tail>>> {
+        loop {
+            let rest = &self.buf[self.at..];
+            if let Some((cmd, used)) = parse_record(rest) {
+                let record = of(&cmd);
+                self.at += used;
+                self.left -= used as u64;
+                return Ok(Ok((record, used)));
+            }
+            if self.left == 0 {
+                return Ok(Err(None));
+            }
+            let tail = match look(rest, self.left) {
+                Look::Ends(tail) => tail,
+                Look::More(len) if len as u64 <= self.left => {
+                    self.read_to(len)?;
+                    continue;
+                }
+                // It is all there.
+                Look::More(_) => {
+                    self.read_to(self.left as usize)?;
+                    classify_tail(&self.buf[self.at..])
+                }
+                Look::IfZeros => {
+                    let zeros = self.zeros_follow()?;
+                    match zeros {
+                        true => classify_tail(&self.buf[self.at..]),
+                        false => Tail::Corrupt,
+                    }
+                }
+            };
+            return Ok(Err(Some(tail)));
+        }
+    }
+
+    /// Have `len` bytes of what is not gone through in `buf`, and more if that is
+    /// little: as much again, for a record that is longer than what was read of it.
+    fn read_to(&mut self, len: usize) -> std::io::Result<()> {
+        use std::io::Read;
+        self.buf.drain(..std::mem::take(&mut self.at));
+        let there = self.buf.len();
+        let wanted = len
+            .max(there.saturating_add(there.max(self.part)))
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let more = wanted.saturating_sub(there);
+        self.buf.try_reserve(more)?;
+        let n = (&mut self.from)
+            .take(more as u64)
+            .read_to_end(&mut self.buf)?;
+        if n < more {
+            return Err(log_changed());
+        }
+        Ok(())
+    }
+
+    /// Whether nothing but zeros follows what is in `buf`.
+    fn zeros_follow(&mut self) -> std::io::Result<bool> {
+        let mut left = self.left - (self.buf.len() - self.at) as u64;
+        let mut part = vec![0; self.part.min(LOG_PART)];
+        while left > 0 {
+            let some = part.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            self.from.read_exact(&mut part[..some])?;
+            if part[..some].iter().any(|&b| b != 0) {
+                return Ok(false);
+            }
+            left -= some as u64;
+        }
+        Ok(true)
+    }
+}
+
+/// The log is not what it was when its length was looked at.
+fn log_changed() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "the log changed while it was read: it ends before it did",
+    )
+}
+
+/// The records of a log, gone through once before any is applied.
+struct ScannedLog {
+    /// What is to be known of each, without those of a transaction that is left out.
+    notes: Vec<RecordNote>,
+    /// How many bytes they take.
+    len: u64,
+    /// More follows, which is cut off: a record cut short, or a transaction whose
+    /// `EXEC` is not in the file.
+    truncated: bool,
+    /// The records of that transaction, its `MULTI` included.
+    reverted: u64,
+}
+
+/// Go through `log`. `Err` if it is damaged: how many bytes of whole records come
+/// before that.
+fn scan_log<R: std::io::Read>(mut log: LogReader<R>) -> std::io::Result<Result<ScannedLog, u64>> {
+    let mut scanned = ScannedLog {
+        notes: Vec::new(),
+        len: 0,
+        truncated: false,
+        reverted: 0,
+    };
+    // Where the transaction begins that has no `EXEC` so far: its record, and byte.
+    let mut open: Option<(usize, u64)> = None;
+    let mut db = 0;
+    let tail = loop {
+        let next = log.next(|cmd| {
+            (
+                RecordNote::of(cmd, &mut db),
+                is_mark(cmd, b"MULTI"),
+                is_mark(cmd, b"EXEC"),
+            )
+        })?;
+        let ((note, begins, ends), used) = match next {
+            Ok(record) => record,
+            Err(tail) => break tail,
+        };
+        if begins {
+            open = open.or(Some((scanned.notes.len(), scanned.len)));
+        } else if ends {
+            open = None;
+        }
+        scanned.notes.push(note);
+        scanned.len += used as u64;
+    };
+    match tail {
+        None => {}
+        Some(Tail::Truncated) => scanned.truncated = true,
+        Some(Tail::Corrupt) => return Ok(Err(scanned.len)),
+    }
+    // A transaction whose `EXEC` is not in the file — the process died while
+    // it was being written — is dropped whole, and the file cut before its
+    // `MULTI`, as Redis does ("Revert incomplete MULTI/EXEC transaction in AOF
+    // file"). Half of it is a dataset no client ever saw. Everything after
+    // that `MULTI` is in it: one whose `EXEC` never came is unfinished however
+    // much follows, in Redis as here.
+    if let Some((multi, at)) = open {
+        scanned.reverted = (scanned.notes.len() - multi) as u64;
+        scanned.len = at;
+        scanned.truncated = true;
+        scanned.notes.truncate(multi);
+    }
+    Ok(Ok(scanned))
+}
+
+/// A reader of `file` from byte `at` on.
+fn read_from(path: &str, at: u64) -> std::io::Result<std::fs::File> {
+    use std::io::Seek;
+    let mut file = std::fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::Start(at))?;
+    Ok(file)
+}
+
+/// Where the image a log begins with is, and where its records begin: [`split_aof`] of
+/// a log of `len` bytes that begins with `head`, its first ones.
+fn split_log(head: &[u8], len: u64) -> std::io::Result<(Option<std::ops::Range<u64>>, u64)> {
+    if !head.starts_with(AOF_MAGIC) || head.len() < AOF_HEADER_LEN {
+        return split_aof(head).map(|(_, tail)| (None, (head.len() - tail.len()) as u64));
+    }
+    let records = AOF_HEADER_LEN as u64;
+    if head[8] & AOF_FLAG_PREAMBLE == 0 {
+        return Ok((None, records));
+    }
+    let image = u64::from_le_bytes(head[9..17].try_into().expect("8 bytes"));
+    let invalid = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
+    let end = records
+        .checked_add(image)
+        .ok_or_else(|| invalid("AOF preamble length overflows the file".into()))?;
+    if len < end {
+        return Err(invalid(format!(
+            "AOF preamble is truncated: header claims {image} bytes, file holds {}",
+            len - records
+        )));
+    }
+    Ok((Some(records..end), end))
+}
+
+/// The start of a log, and its length: what a start asks of a log before it replays
+/// it, without the rest of it in memory. In place of what follows, if anything does, is
+/// one byte: a zero if there are only zeros.
+///
+/// What [`old_log_end`], [`records_start`] and the others that look at the start of a
+/// log say of it is what they say of all of it: the first record is there whole, if
+/// there is one, and no less than where an old log's end is recorded.
+fn log_start(path: &str) -> std::io::Result<(Vec<u8>, u64)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut start = Vec::new();
+    (&mut file)
+        .take((AOF_DELTA_HEADER_LEN + OLD_LOG_END_LEN) as u64)
+        .read_to_end(&mut start)?;
+    let mut followed = len.saturating_sub(start.len() as u64);
+    if start.len() > AOF_DELTA_HEADER_LEN && aof_delta_generation(&start).is_some() {
+        let header = AOF_DELTA_HEADER_LEN as u64;
+        let mut log = LogReader::new(read_from(path, header)?, len - header, LOG_START_PART);
+        if let Ok((_, used)) = log.next(|_| ())?
+            && used > OLD_LOG_END_LEN
+        {
+            start.truncate(AOF_DELTA_HEADER_LEN);
+            start.extend_from_slice(&log.buf[log.at - used..log.at]);
+            followed = log.left;
+        }
+    }
+    if followed > 0 {
+        let past = len - followed;
+        let mut rest = LogReader::new(read_from(path, past)?, followed, LOG_PART);
+        start.push(!rest.zeros_follow()? as u8);
+    }
+    Ok((start, len))
+}
+
+/// How much of a log is read for its first record, which is short as a rule.
+const LOG_START_PART: usize = 4096;
+
+/// What is in the log at `path` from byte `from` on.
+fn log_from(path: &str, from: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut rest = Vec::new();
+    read_from(path, from)?.read_to_end(&mut rest)?;
+    Ok(rest)
+}
+
+fn is_command(cmd: &[impl AsRef<[u8]>], name: &[u8]) -> bool {
+    cmd.first()
+        .is_some_and(|c| c.as_ref().eq_ignore_ascii_case(name))
 }
 
 /// Whether a record can put what is in one database into another: by its name or
 /// its `DB` option, or as a script, which may do either.
-fn leaves_its_database(cmd: &[Vec<u8>]) -> bool {
+fn leaves_its_database(cmd: &[impl AsRef<[u8]>]) -> bool {
     const ANY: [&[u8]; 8] = [
         b"SWAPDB",
         b"MOVE",
@@ -4436,18 +4796,22 @@ fn leaves_its_database(cmd: &[Vec<u8>]) -> bool {
         b"FCALL_RO",
     ];
     ANY.iter().any(|name| is_command(cmd, name))
-        || (is_command(cmd, b"COPY") && cmd.iter().skip(3).any(|w| w.eq_ignore_ascii_case(b"DB")))
+        || (is_command(cmd, b"COPY")
+            && cmd
+                .iter()
+                .skip(3)
+                .any(|w| w.as_ref().eq_ignore_ascii_case(b"DB")))
 }
 
 /// Whether a record is about no key: a flush, the database selected, a function
 /// library, or a search index or dictionary.
-fn is_no_keys(cmd: &[Vec<u8>]) -> bool {
+fn is_no_keys(cmd: &[impl AsRef<[u8]>]) -> bool {
     ["SELECT", "FLUSHALL", "FLUSHDB", "FUNCTION"]
         .iter()
         .any(|name| is_command(cmd, name.as_bytes()))
         || cmd
             .first()
-            .and_then(|name| name.get(..3))
+            .and_then(|name| name.as_ref().get(..3))
             .is_some_and(|start| start.eq_ignore_ascii_case(b"FT."))
 }
 
@@ -4475,6 +4839,11 @@ fn parse_aof_commands(buf: &[u8]) -> (Vec<Vec<Vec<u8>>>, usize) {
         }
     }
     (out, pos)
+}
+
+/// Whether `cmd` is `name` alone.
+fn is_mark(cmd: &[impl AsRef<[u8]>], name: &[u8]) -> bool {
+    cmd.len() == 1 && is_command(cmd, name)
 }
 
 /// `MULTI` or `EXEC`, the marks around a transaction's records.
@@ -4624,6 +4993,12 @@ pub(crate) fn fatal_persistence(what: &str) -> ! {
 
 /// One `*N\r\n$len\r\n<arg>\r\n…` record. `None` ⇒ incomplete or malformed.
 pub(crate) fn parse_one_command(buf: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+    let (args, used) = parse_record(buf)?;
+    Some((args.into_iter().map(<[u8]>::to_vec).collect(), used))
+}
+
+/// [`parse_one_command`], its arguments where they are in `buf`.
+fn parse_record(buf: &[u8]) -> Option<(Vec<&[u8]>, usize)> {
     if *buf.first()? != b'*' {
         return None;
     }
@@ -4653,7 +5028,7 @@ pub(crate) fn parse_one_command(buf: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
         if buf.get(end..end.checked_add(2)?)? != b"\r\n" {
             return None;
         }
-        args.push(buf[pos..end].to_vec());
+        args.push(&buf[pos..end]);
         pos = end + 2;
     }
     Some((args, pos))
@@ -4727,61 +5102,53 @@ pub fn replay_aof(
     let _hold = crate::expiry::hold();
     let _loading = crate::expiry::Loading::start();
     let _replay = crate::expiry::replay();
-    let buf = std::fs::read(path)?;
+    let (head, len) = log_start(path)?;
     let mut stats = ReplayStats {
-        bytes: buf.len() as u64,
+        bytes: len,
         ..Default::default()
     };
-    if buf.is_empty() {
+    if len == 0 {
         return Ok(stats);
     }
 
-    let (image, tail) = split_aof(&buf)?;
+    let (image, from) = split_log(&head[..head.len().min(len as usize)], len)?;
     // The dump is already in the store. A KDB preamble is a second copy of the
     // same dataset; loading it would overwrite the snapshot we just restored.
     let image = if skip_preamble { None } else { image };
 
-    let (commands, consumed) = parse_aof_commands(tail);
-    stats.valid_len = (buf.len() - tail.len() + consumed) as u64;
-    if consumed < tail.len() {
-        match classify_tail(&tail[consumed..]) {
-            Tail::Truncated => stats.truncated_tail = true,
-            // Before anything is applied: a damaged log is not half-loaded.
-            Tail::Corrupt => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "bad file format at byte offset {} of {} — what follows is not a \
-                         command record",
-                        stats.valid_len,
-                        buf.len()
-                    ),
-                ));
-            }
+    let records = || read_from(path, from).map(|log| LogReader::new(log, len - from, LOG_PART));
+    let scanned = match scan_log(records()?)? {
+        Ok(scanned) => scanned,
+        // Before anything is applied: a damaged log is not half-loaded.
+        Err(whole) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "bad file format at byte offset {} of {len} — what follows is not a \
+                     command record",
+                    from + whole,
+                ),
+            ));
         }
-    }
-    // A transaction whose `EXEC` is not in the file — the process died while
-    // it was being written — is dropped whole, and the file cut before its
-    // `MULTI`, as Redis does ("Revert incomplete MULTI/EXEC transaction in AOF
-    // file"). Half of it is a dataset no client ever saw. Everything after
-    // that `MULTI` is in it: one whose `EXEC` never came is unfinished however
-    // much follows, in Redis as here.
-    let mut commands = commands;
-    if let Some(multi) = unfinished_transaction(&commands) {
-        stats.reverted = (commands.len() - multi) as u64;
-        stats.valid_len = (buf.len() - tail.len() + record_offset(tail, multi)) as u64;
-        stats.truncated_tail = true;
-        commands.truncate(multi);
-    }
-    let live = live_after_flushes(&commands);
-    let flushes_all = commands.iter().any(|c| {
-        c.first()
-            .is_some_and(|n| n.eq_ignore_ascii_case(b"FLUSHALL"))
-    });
+    };
+    stats.valid_len = from + scanned.len;
+    stats.truncated_tail = scanned.truncated;
+    stats.reverted = scanned.reverted;
+    let live = live_after_flushes(&scanned.notes);
+    let flushes_all = scanned
+        .notes
+        .iter()
+        .any(|record| matches!(record.flushes, Flushes::All));
+    drop(scanned);
     // The image is loaded with a `FLUSHALL` in the tail too: that empties the
     // databases, and leaves the function libraries it holds.
     if let Some(image) = image {
-        let loaded = crate::snapshot::load_snapshot_bytes(image)
+        let open = || {
+            use std::io::Read;
+            let from = read_from(path, image.start)?.take(image.end - image.start);
+            Ok(std::io::BufReader::with_capacity(LOG_PART, from))
+        };
+        let (loaded, _) = crate::snapshot::load_snapshot_with(open)
             .map_err(|e| crate::snapshot::refusal_of_file(e, "the AOF's preamble"))?;
         let crate::snapshot::LoadedSnapshot {
             dbs,
@@ -4816,8 +5183,20 @@ pub fn replay_aof(
 
     let _indexing = DeferIndexing::start();
 
-    let mut records = commands.into_iter().zip(live).peekable();
-    while let Some((cmd, live)) = records.next() {
+    let owned = |cmd: &[&[u8]]| cmd.iter().map(|arg| arg.to_vec()).collect::<Vec<_>>();
+    let count = live.len();
+    let mut log = records()?;
+    // Each was there a moment ago.
+    let mut read = || log.next(owned)?.map_err(|_| log_changed());
+    let mut next = if count > 0 { Some(read()?) } else { None };
+    for (n, live) in live.into_iter().enumerate() {
+        let Some((cmd, _)) = next.take() else {
+            break;
+        };
+        // None of a transaction that is left out.
+        if n + 1 < count {
+            next = Some(read()?);
+        }
         // Read with the record before it, below.
         // Where an old log ended: read before the replay, if at all (see
         // [`old_log_end`]).
@@ -4836,8 +5215,8 @@ pub fn replay_aof(
         }
         stats.commands += 1;
         // Without its marker, a `VADD` is 1.2's, which stored f32.
-        let marked = records
-            .peek()
+        let marked = next
+            .as_ref()
             .is_some_and(|(next, _)| is_vset_quant_marker(next));
         let cmd = if marked {
             cmd
@@ -5253,8 +5632,9 @@ pub fn recover_local(
         recover_turn_over();
     }
     if should_recover_from_aof(aof_enabled) {
-        let mut buf = match std::fs::read(AOF_PATH) {
-            Ok(buf) => buf,
+        // Its start alone: it may be larger than memory is.
+        let (mut buf, mut len) = match log_start(AOF_PATH) {
+            Ok(log) => log,
             Err(e) => fatal_persistence(&format!("{AOF_PATH} cannot be read: {e}")),
         };
         // The logs are replayed only over the dump they go on from (#354).
@@ -5265,6 +5645,10 @@ pub fn recover_local(
                  not replayed: replayed on top of it, writes the dump holds would be applied \
                  twice. The old log is kept aside, and {AOF_PATH} starts again on dump.kdb"
             );
+        };
+        let rest_of_log = |from: u64| {
+            log_from(AOF_PATH, from)
+                .unwrap_or_else(|e| fatal_persistence(&format!("{AOF_PATH} cannot be read: {e}")))
         };
         // Left out: it starts again on the dump, empty, before anything is
         // logged. Left as it was, what is written from now on would go after
@@ -5318,14 +5702,10 @@ pub fn recover_local(
                 // kept aside.
                 match on_disk.age_of(AOF_PATH) {
                     LogAge::AddedToFrom(from) => {
-                        added = Some((
-                            AOF_PATH,
-                            false,
-                            buf.get(from as usize..).unwrap_or_default().to_vec(),
-                        ));
+                        added = Some((AOF_PATH, false, rest_of_log(from)));
                     }
                     LogAge::GoesOn if on_disk.replayed_beside_an_older_old_log(&buf) => {
-                        added = Some((AOF_PATH, true, buf[records_start(&buf)..].to_vec()));
+                        added = Some((AOF_PATH, true, rest_of_log(records_start(&buf) as u64)));
                     }
                     _ => {
                         older_than_dump(&format!("{AOF_PREV_PATH} and {AOF_PATH} are"));
@@ -5359,7 +5739,7 @@ pub fn recover_local(
                         ));
                     }
                 } else {
-                    both.extend_from_slice(&buf[records_start(&buf)..]);
+                    both.extend_from_slice(&rest_of_log(records_start(&buf) as u64));
                 }
                 added = Some((AOF_PREV_PATH, true, both));
             } else {
@@ -5437,11 +5817,7 @@ pub fn recover_local(
                     left_out = true;
                 }
                 LogAge::AddedToFrom(from) => {
-                    added = Some((
-                        AOF_PATH,
-                        false,
-                        buf.get(from as usize..).unwrap_or_default().to_vec(),
-                    ));
+                    added = Some((AOF_PATH, false, rest_of_log(from)));
                 }
                 LogAge::GoesOn => {}
             }
@@ -5473,8 +5849,8 @@ pub fn recover_local(
                     "{AOF_PATH} cannot be started again on dump.kdb with what was added to it: {e}"
                 ));
             }
-            buf = match std::fs::read(AOF_PATH) {
-                Ok(buf) => buf,
+            (buf, len) = match log_start(AOF_PATH) {
+                Ok(log) => log,
                 Err(e) => fatal_persistence(&format!("{AOF_PATH} cannot be read: {e}")),
             };
         }
@@ -5492,7 +5868,7 @@ pub fn recover_local(
                 }
             }
             let empty_delta =
-                aof_delta_generation(&buf).is_some() && buf.len() <= records_start(&buf);
+                aof_delta_generation(&buf).is_some() && len <= records_start(&buf) as u64;
             // An empty one has nothing to add: the dump, with the old log if
             // its checkpoint did not finish, is the whole dataset.
             if !empty_delta {
@@ -6245,7 +6621,7 @@ mod old_log_end_tests {
         assert_eq!(consumed, log.len() - AOF_DELTA_HEADER_LEN);
         assert_eq!(commands.iter().filter(|c| is_old_log_end(c)).count(), 1);
         assert_eq!(unfinished_transaction(&commands), None);
-        assert!(live_after_flushes(&commands).iter().all(|&live| live));
+        assert!(live_of(&commands).iter().all(|&live| live));
     }
 
     #[test]
@@ -6480,7 +6856,7 @@ mod flush_skip_tests {
             &["FLUSHALL"],
             &["SET", "kept", "1"],
         ]);
-        assert_eq!(live_after_flushes(&c), vec![false, false, true, true]);
+        assert_eq!(live_of(&c), vec![false, false, true, true]);
     }
 
     #[test]
@@ -6495,10 +6871,7 @@ mod flush_skip_tests {
             &["FLUSHDB"],
             &["SET", "db0-kept", "1"],
         ]);
-        assert_eq!(
-            live_after_flushes(&c),
-            vec![false, true, true, true, true, true]
-        );
+        assert_eq!(live_of(&c), vec![false, true, true, true, true, true]);
     }
 
     #[test]
@@ -6506,7 +6879,7 @@ mod flush_skip_tests {
         // The cursor decides which flush applies to which record, so dropping a
         // SELECT would misattribute every record after it.
         let c = cmds(&[&["SELECT", "3"], &["SET", "a", "1"], &["FLUSHALL"]]);
-        let live = live_after_flushes(&c);
+        let live = live_of(&c);
         assert!(live[0], "SELECT survives even ahead of a FLUSHALL");
         assert!(!live[1]);
     }
@@ -6514,7 +6887,7 @@ mod flush_skip_tests {
     #[test]
     fn a_log_with_no_flush_keeps_everything() {
         let c = cmds(&[&["SET", "a", "1"], &["INCR", "a"], &["DEL", "a"]]);
-        assert_eq!(live_after_flushes(&c), vec![true, true, true]);
+        assert_eq!(live_of(&c), vec![true, true, true]);
     }
 
     #[test]
@@ -6526,7 +6899,7 @@ mod flush_skip_tests {
             &["FLUSHALL"],
             &["SET", "c", "1"],
         ]);
-        assert_eq!(live_after_flushes(&c), vec![false, true, false, true, true]);
+        assert_eq!(live_of(&c), vec![false, true, false, true, true]);
     }
 
     /// What left the database before it was flushed is another's.
@@ -6547,24 +6920,24 @@ mod flush_skip_tests {
                 &["SET", "c", "1"],
             ]);
             assert_eq!(
-                live_after_flushes(&c),
+                live_of(&c),
                 vec![true, true, false, true, true],
                 "{leaves:?}"
             );
         }
         // In the same database: gone with it.
         let c = cmds(&[&["SET", "a", "1"], &["COPY", "a", "db"], &["FLUSHDB"]]);
-        assert_eq!(live_after_flushes(&c), vec![false, false, true]);
+        assert_eq!(live_of(&c), vec![false, false, true]);
         // After the flush: nothing before it can leave.
         let c = cmds(&[&["SET", "a", "1"], &["FLUSHDB"], &["SWAPDB", "0", "1"]]);
-        assert_eq!(live_after_flushes(&c), vec![false, true, true]);
+        assert_eq!(live_of(&c), vec![false, true, true]);
     }
 
     /// It empties the databases that the later `FLUSHDB` does not.
     #[test]
     fn a_flushall_is_kept_before_a_flushdb() {
         let c = cmds(&[&["SET", "a", "1"], &["FLUSHALL"], &["FLUSHDB"]]);
-        assert_eq!(live_after_flushes(&c), vec![false, true, true]);
+        assert_eq!(live_of(&c), vec![false, true, true]);
     }
 
     /// An index is made again under its name once a flush has taken the one before:
@@ -6580,7 +6953,7 @@ mod flush_skip_tests {
             &["SELECT", "0"],
             &["FLUSHDB"],
         ]);
-        let live = live_after_flushes(&c);
+        let live = live_of(&c);
         assert_eq!(live, vec![true, false, true, true, true, true, true]);
     }
 
@@ -6593,14 +6966,14 @@ mod flush_skip_tests {
                 &["SET", "a", "1"],
                 &[flush],
             ]);
-            assert_eq!(live_after_flushes(&c), vec![true, true, false, true]);
+            assert_eq!(live_of(&c), vec![true, true, false, true]);
         }
     }
 
     #[test]
     fn case_does_not_matter() {
         let c = cmds(&[&["set", "a", "1"], &["flushall"], &["set", "b", "1"]]);
-        assert_eq!(live_after_flushes(&c), vec![false, true, true]);
+        assert_eq!(live_of(&c), vec![false, true, true]);
     }
 }
 
@@ -7747,5 +8120,219 @@ mod vset_quant_marker_tests {
                 String::from_utf8_lossy(&payload)
             );
         }
+    }
+}
+
+/// What a log read part by part comes to, beside what it comes to read whole.
+#[cfg(test)]
+mod log_reader_tests {
+    use super::*;
+
+    fn record(args: &[&[u8]]) -> Vec<u8> {
+        let mut out = format!("*{}\r\n", args.len()).into_bytes();
+        for arg in args {
+            out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+            out.extend_from_slice(arg);
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+
+    /// What is done with a log: where it is cut, whether it is, the records left out,
+    /// and those replayed, each with whether it is applied. Or why it is refused.
+    type Outcome = Result<(u64, bool, u64, Vec<(Vec<Vec<u8>>, bool)>), String>;
+
+    /// Of a log that is in memory whole, all its records parsed first.
+    fn read_whole(buf: &[u8]) -> Outcome {
+        let (_, tail) = split_aof(buf).map_err(|e| e.to_string())?;
+        let (mut commands, consumed) = parse_aof_commands(tail);
+        let mut valid_len = buf.len() - tail.len() + consumed;
+        let (mut truncated, mut reverted) = (false, 0);
+        if consumed < tail.len() {
+            match classify_tail(&tail[consumed..]) {
+                Tail::Truncated => truncated = true,
+                Tail::Corrupt => return Err(format!("bad file format at {valid_len}")),
+            }
+        }
+        if let Some(multi) = unfinished_transaction(&commands) {
+            reverted = (commands.len() - multi) as u64;
+            valid_len = buf.len() - tail.len() + record_offset(tail, multi);
+            truncated = true;
+            commands.truncate(multi);
+        }
+        let live = live_of(&commands);
+        let records = commands.into_iter().zip(live).collect();
+        Ok((valid_len as u64, truncated, reverted, records))
+    }
+
+    /// Of the same read `part` bytes at a time.
+    fn read_by(buf: &[u8], part: usize) -> Outcome {
+        let head = &buf[..buf.len().min(AOF_DELTA_HEADER_LEN + OLD_LOG_END_LEN)];
+        let len = buf.len() as u64;
+        let (_, from) = split_log(head, len).map_err(|e| e.to_string())?;
+        let log = || LogReader::new(&buf[from as usize..], len - from, part);
+        let scanned = match scan_log(log()).unwrap() {
+            Ok(scanned) => scanned,
+            Err(whole) => return Err(format!("bad file format at {}", from + whole)),
+        };
+        let mut log = log();
+        let owned = |cmd: &[&[u8]]| cmd.iter().map(|arg| arg.to_vec()).collect::<Vec<_>>();
+        let live = live_after_flushes(&scanned.notes);
+        let records = live
+            .into_iter()
+            .map(|live| (log.next(owned).unwrap().unwrap().0, live))
+            .collect();
+        let at = from + scanned.len;
+        Ok((at, scanned.truncated, scanned.reverted, records))
+    }
+
+    fn same(buf: &[u8], parts: &[usize]) {
+        let whole = read_whole(buf);
+        for &part in parts {
+            let by_part = read_by(buf, part);
+            assert!(
+                by_part == whole,
+                "{part} at a time: {by_part:?}\nwhole: {whole:?}\nof {:?}",
+                String::from_utf8_lossy(buf)
+            );
+        }
+    }
+
+    fn logs() -> Vec<Vec<u8>> {
+        let (long, zeros) = ([b'v'; 90], [0; 12]);
+        let records = [
+            record(&[b"SET", b"a", b"1"]),
+            record(&[b"SELECT", b"3"]),
+            record(&[b"SET", b"b", &zeros]),
+            record(&[b"FLUSHDB"]),
+            record(&[b"MULTI"]),
+            record(&[b"SET", b"", &long]),
+            record(&[b"EXEC"]),
+            record(&[b"SET", b"c", b"*1\r\n$4\r\nEXEC\r\n"]),
+            b"*0\r\n".to_vec(),
+            // Numbers as no release writes them, and as the parser takes them.
+            b"*+1\r\n$000000000000000000000004\r\nPING\r\n".to_vec(),
+            record(&[b"MULTI"]),
+            record(&[b"INCR", b"n"]),
+        ]
+        .concat();
+        let end = old_log_end_record(77, 0x1234_5678_9abc_def0);
+        let mut image = AOF_MAGIC.to_vec();
+        image.resize(AOF_HEADER_LEN, 0);
+        image[8] = AOF_FLAG_PREAMBLE;
+        image[9..17].copy_from_slice(&5u64.to_le_bytes());
+        vec![
+            records.clone(),
+            [delta_header(7).to_vec(), end, records.clone()].concat(),
+            [delta_header(7).to_vec(), records.clone()].concat(),
+            [image, b"image".to_vec(), records].concat(),
+        ]
+    }
+
+    const PARTS: [usize; 5] = [1, 2, 7, 64, LOG_PART];
+
+    #[test]
+    fn a_log_cut_at_every_byte_comes_to_the_same() {
+        for log in logs() {
+            for cut in 0..=log.len() {
+                same(&log[..cut], &PARTS);
+                // What a power loss leaves there, and damage that looks like it.
+                for zeros in [1, 3, 40] {
+                    let mut torn = log[..cut].to_vec();
+                    torn.resize(cut + zeros, 0);
+                    same(&torn, &PARTS);
+                    torn.push(b'x');
+                    same(&torn, &PARTS);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_with_any_byte_changed_comes_to_the_same() {
+        for log in logs() {
+            for at in 0..log.len() {
+                let was = log[at];
+                for to in [0, was ^ 1, was ^ 0x80, b'9', b'*', b'$', b'\r', b'\n', b'+'] {
+                    let mut changed = log.clone();
+                    changed[at] = to;
+                    same(&changed, &[1, 13, LOG_PART]);
+                }
+                // A byte that is not there, and one too many.
+                let mut changed = log.clone();
+                changed.remove(at);
+                same(&changed, &[1, LOG_PART]);
+                changed.insert(at, b'1');
+                changed.insert(at, was);
+                same(&changed, &[1, LOG_PART]);
+            }
+        }
+    }
+
+    /// What is asked of a log's start is answered as of all of it.
+    #[test]
+    fn the_start_of_a_log_says_what_all_of_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let path = path.to_str().unwrap();
+        let said = |log: &[u8], len: u64| {
+            let end = old_log_end(log, 100, |_| Ok(0x1234_5678_9abc_def0)).unwrap();
+            let start = records_start(log);
+            (
+                end,
+                start,
+                aof_delta_generation(log),
+                recorded_old_log_len(log),
+                log.len() <= start,
+                len <= start as u64,
+            )
+        };
+        let check = |log: &[u8]| {
+            std::fs::write(path, log).unwrap();
+            let (start, len) = log_start(path).unwrap();
+            assert_eq!(len, log.len() as u64);
+            assert_eq!(said(&start, len), said(log, len), "{log:?}");
+            assert_eq!(log_from(path, 3).unwrap(), log.get(3..).unwrap_or_default());
+        };
+        for log in &logs()[1..3] {
+            for cut in 0..log.len().min(260) {
+                check(&log[..cut]);
+                for more in [&[0; 200][..], &[&[0; 200][..], b"x"].concat()] {
+                    check(&[&log[..cut], more].concat());
+                }
+            }
+            for at in 0..log.len().min(140) {
+                for to in [0, log[at] ^ 1, b'9', b'\r'] {
+                    let mut changed = log.clone();
+                    changed[at] = to;
+                    check(&changed);
+                }
+            }
+        }
+        let long = record(&[b"SET", b"k", &vec![b'v'; 3 * LOG_START_PART]]);
+        check(&[&delta_header(7)[..], &long].concat());
+        check(&[&delta_header(7)[..], &long, &long].concat());
+        check(&[&delta_header(7)[..], &long[..long.len() - 1]].concat());
+    }
+
+    /// No more of a log is in memory than its longest record and a part.
+    #[test]
+    fn a_part_of_the_log_is_in_memory() {
+        let some = record(&[b"SET", b"k", &[b'v'; 100]]);
+        let long = record(&[b"SET", b"k", &[b'v'; 50_000]]);
+        let log = [some.repeat(5000), long.clone(), some.repeat(5000)].concat();
+        let mut reader = LogReader::new(&log[..], log.len() as u64, 1000);
+        let mut records = 0;
+        while reader.next(|_| ()).unwrap().is_ok() {
+            records += 1;
+            assert!(reader.buf.capacity() <= 2 * long.len() + 2000);
+        }
+        assert_eq!(records, 10_001);
+        // Nor of one that is zeros from some byte on.
+        let log = [some, vec![0; 1 << 20]].concat();
+        let mut reader = LogReader::new(&log[..], log.len() as u64, 1000);
+        assert!(reader.next(|_| ()).unwrap().is_ok());
+        assert_eq!(reader.next(|_| ()).unwrap(), Err(Some(Tail::Truncated)));
+        assert!(reader.buf.capacity() < 10_000);
     }
 }
