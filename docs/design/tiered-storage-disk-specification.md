@@ -291,6 +291,15 @@ Append alignment is a checked common multiple of the read and write requirements
 - A failed write or a failed sync seals the segment, and nothing more is appended to it (Proposed). After a failed sync `append` is refused, and the module goes on in a new segment with the retry (Accepted, design §7.3). Compaction may empty the sealed one like any other, up to its synced end (Accepted, design §7.3).
 - A new or reused file is written under a temporary name and renamed to its segment name only after its header is synced (Proposed). The tier directory is synced after that, and no record in the file counts as synced before (Accepted, #1258). If a step fails, also by a panic, there is no segment; a file that cannot be removed then counts against `maxdisk` until it is (§8.3). After a crash, a file with a segment name that the loaded snapshot does not link is unlinked at `bound()`, never reused, whatever its header says (Accepted).
 
+**A segment in a file that was used before (implemented).** The thread that removes the files of empty segments keeps up to two of them (design §7.2), under their old names. Whoever makes the next segment takes one before it makes a new file:
+1. The file gets the temporary name of the new number. A file with a segment's name therefore has that segment's header at every moment.
+2. The new header is written over the old one, with zeros to the end of its region, and synced.
+3. The file gets its segment name, and the tier directory is synced.
+
+What is after the header stays until it is written over. It is no record of the new segment: reads stop at the end of what this one has, and the checksum of a record covers its segment's number, so that one left from before fails even where a write was not kept (§2.3). If a step fails, also by a panic, the file is unlinked, under whichever name it has. If it cannot be, it counts until it is gone, as above. A start finds the kept files as leftovers and unlinks them.
+
+A loss of power can bring back the directory of a snapshot that was removed, with a link to a file that has been used again since. No start loads that snapshot: it went because the dump that names a later one was in place, durably (design §10.4).
+
 **The next segment is made ahead of time (Accepted, #1277),** so that the `append` that needs it does not wait for its two syncs. There is one at the most. The `kividb-tier` thread, which also removes the files of empty segments, starts on it when a segment comes into use. The first `append` makes its own.
 - It is given to an `append` only after both syncs.
 - An `append` that needs it while it is being made waits for that, and does not make a second one. One whose record fits in the segment in use does not wait.
@@ -686,6 +695,21 @@ A record with a segment of its own is written and synced outside the rounds, and
 The right to retry goes from the `append` to the thread that syncs, with the record's segment, before `append` returns the id. So nothing that the caller does or leaves out can keep it: releasing the record, dropping the answer of `durable()`, or never asking. Closing the store ends it like any sync that is awaited.
 
 An `append` that was under way when the sync failed may still succeed: it came first. Its record is synced or not like any other, and does not end the stop.
+
+**What a reused file saves, measured.** Records of 1,056 bytes, buffered writes, segments of 64 MiB, kernel 7.0. `fdatasync` after each round, one writer. Values a second, and bytes at the device for each value with the padding of a round to 4 KiB (1,088, 1,056 and 1,056 bytes reach the file):
+
+| Values a sync | File | ext4, memory | xfs, memory | ext4, network disk |
+| ---: | --- | ---: | ---: | ---: |
+| 64 | growing | 380,000, 1,441 bytes | 510,000, 1,113 | 17,800, 1,478 |
+| 64 | `fallocate` | 414,000, 1,280 | 541,000, 1,120 | 17,900, 1,282 |
+| 64 | zeros before | 865,000, 1,088 | 975,000, 1,088 | 31,200, 1,088 |
+| 64 | used before | 836,000, 1,088 | 939,000, 1,088 | 30,700, 1,088 |
+| 256 | growing | 966,000, 1,136 | 1,361,000, 1,062 | 55,500, 1,136 |
+| 256 | used before | 1,781,000, 1,056 | 2,015,000, 1,056 | 83,900, 1,056 |
+| 1,024 | growing | 1,539,000, 1,076 | 1,917,000, 1,058 | 149,600, 1,076 |
+| 1,024 | used before | 2,387,000, 1,056 | 2,706,000, 1,056 | 161,100, 1,056 |
+
+"Memory" is a loop device over a file in memory, which takes a flush at no cost. In a growing file each sync commits the filesystem's journal: a second flush there, and a third write on ext4. These runs are of the writes alone, one run a cell, on a virtual machine: not a measurement of an NVMe drive.
 
 **Reused segments.** Reuse waits for no separate deferred flush, which root sync would have needed. The other conditions stand: no slot points into the segment, no pin is held, compaction does not hold it, and the module has the file's only link (§3.2). An outstanding operation keeps its buffer, pin and file handle until it is terminal (design §6.4).
 

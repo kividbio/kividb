@@ -18,7 +18,7 @@ use super::{ExtentId, Record};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 /// Whether a record would be there after a power cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,16 +39,32 @@ pub struct SegmentFile {
     /// Declared after `file`, so that its room comes back once that is closed.
     /// Each directory that links the file has it too.
     charge: Arc<Charge>,
+    /// It was made since the start, for a segment of the length they have now, and
+    /// is open to be written.
+    made_here: bool,
 }
 
 impl SegmentFile {
-    pub fn new(header: SegmentHeader, file: File, charge: Arc<Charge>) -> Self {
+    /// Of a segment that a start found: only to be read.
+    pub fn found(header: SegmentHeader, file: File, charge: Arc<Charge>) -> Self {
         SegmentFile {
             header,
             file,
             charge,
+            made_here: false,
         }
     }
+}
+
+/// The file of a segment that is gone, for the next one. Nobody else has it open or
+/// links it, and its bytes are all written: a sync of what is put over them changes
+/// nothing of the file but those.
+pub struct Spare {
+    /// Of the segment it was, whose name it still has.
+    pub number: u64,
+    pub file: File,
+    /// Declared after `file`, as in [`SegmentFile`].
+    pub charge: Charge,
 }
 
 impl std::ops::Deref for SegmentFile {
@@ -139,6 +155,8 @@ fn again(e: &io::Error) -> io::Error {
 impl Segment {
     fn new(index: u32, file: Arc<SegmentFile>) -> Self {
         let (header, room) = (file.header, file.charge.bytes());
+        // That of a file used before is longer than its header.
+        let file_len = file.charge.length();
         Segment {
             index,
             len: room - room % header.align,
@@ -149,7 +167,7 @@ impl Segment {
                 written: header.region,
                 ahead: Vec::new(),
                 unwritten: Vec::new(),
-                file_len: header.region,
+                file_len,
                 synced: header.region,
                 records: 0,
                 live_bytes: 0,
@@ -174,6 +192,36 @@ impl Segment {
     /// record after that. The segment can go meanwhile.
     pub fn captured(&self) -> Self {
         Segment::ended(self.index, self.file.clone(), self.synced_end())
+    }
+
+    /// The file of an empty segment that nobody holds, if it may be another's. Not
+    /// while somebody reads it, or a snapshot or a capture has a link to it; nor after
+    /// an error, when what the system has of it in memory may not be what is on disk.
+    fn into_spare(mut self) -> Result<Spare, Self> {
+        // Nobody can come to have either: the segment cannot be found any more.
+        let alone = Arc::get_mut(&mut self.file)
+            .is_some_and(|file| file.made_here && Arc::get_mut(&mut file.charge).is_some());
+        if !alone || self.check().is_err() {
+            return Err(self);
+        }
+        // A link that none of these knows of counts too.
+        let links = step("segment links", || Ok(self.file.metadata()?.nlink()));
+        if links.map_or(true, |links| links > 1) {
+            return Err(self);
+        }
+        let file = Arc::try_unwrap(self.file).map_err(|_| ());
+        let SegmentFile {
+            header,
+            file,
+            charge,
+            ..
+        } = file.expect("nobody else has it");
+        let charge = Arc::try_unwrap(charge).map_err(|_| ());
+        Ok(Spare {
+            number: header.number,
+            file,
+            charge: charge.expect("nobody else has it"),
+        })
     }
 
     pub fn header(&self) -> &SegmentHeader {
@@ -576,9 +624,24 @@ pub struct Segments {
     free: Mutex<Vec<u32>>,
     /// The numbers of what there is a file for and no segment.
     leftovers: Mutex<Vec<(u64, Arc<Charge>)>>,
+    spares: Mutex<Vec<Spare>>,
+    most_spares: usize,
 }
 
 impl Segments {
+    /// Keeps so many files of segments that go, for others.
+    pub fn with_spares(most_spares: usize) -> Self {
+        Segments {
+            most_spares,
+            ..Segments::default()
+        }
+    }
+
+    /// The last one kept: the system may still have what was in it in memory.
+    pub fn take_spare(&self) -> Option<Spare> {
+        self.spares.lock().pop()
+    }
+
     /// Puts in a segment made by [`TierDir::create_segment`], which may grow
     /// to what `charge` holds.
     ///
@@ -590,7 +653,26 @@ impl Segments {
         charge: Charge,
     ) -> io::Result<Arc<Segment>> {
         charge.set_len(header.region);
-        let file = SegmentFile::new(header, file, Arc::new(charge));
+        self.add_made(header, file, charge)
+    }
+
+    /// The same for one in the file of another, which has its length already.
+    pub fn add_reused(&self, header: SegmentHeader, spare: Spare) -> io::Result<Arc<Segment>> {
+        self.add_made(header, spare.file, spare.charge)
+    }
+
+    fn add_made(
+        &self,
+        header: SegmentHeader,
+        file: File,
+        charge: Charge,
+    ) -> io::Result<Arc<Segment>> {
+        let file = SegmentFile {
+            header,
+            file,
+            charge: Arc::new(charge),
+            made_here: true,
+        };
         self.add_with(|index| Segment::new(index, Arc::new(file)))
     }
 
@@ -614,6 +696,13 @@ impl Segments {
         let _order = Order::enter(Level::Index);
         *self.table[index as usize].lock() = Some(segment.clone());
         Ok(segment)
+    }
+
+    #[cfg(test)]
+    pub fn drop_spares(&self, gone: impl Fn(u64)) {
+        for spare in self.spares.lock().drain(..) {
+            gone(spare.number);
+        }
     }
 
     /// The segment that a slot's location names. Called with the slot's lock
@@ -640,12 +729,13 @@ impl Segments {
         !self.leftovers.lock().is_empty()
     }
 
-    /// How many files there are: each until it is unlinked.
+    /// How many files there are: each until it is unlinked. A spare being made a
+    /// segment of is in neither for a moment.
     #[cfg(test)]
     pub fn files(&self) -> usize {
-        let leftovers = self.leftovers.lock().len();
+        let others = self.leftovers.lock().len() + self.spares.lock().len();
         let free = self.free.lock();
-        self.table.count() - free.len() + leftovers
+        self.table.count() - free.len() + others
     }
 
     pub fn totals(&self) -> Totals {
@@ -663,7 +753,8 @@ impl Segments {
     }
 
     /// Takes out every sealed segment that has no record and that nobody
-    /// keeps, and has `unlink` remove the file of each. `false` when somebody
+    /// keeps, and has `unlink` remove the file of each, but for those that are kept
+    /// for others ([`Segments::with_spares`]). `false` when somebody
     /// keeps one, for another call to remove. One whose file cannot be removed
     /// stays too, as a leftover does: gives the last error.
     ///
@@ -679,6 +770,21 @@ impl Segments {
                     continue;
                 }
                 Some(Ok(segment)) => segment,
+            };
+            // Only who is here adds one, one at a time.
+            let wanted = self.spares.lock().len() < self.most_spares;
+            let spare = match wanted {
+                true => segment.into_spare(),
+                false => Err(segment),
+            };
+            let segment = match spare {
+                Ok(spare) => {
+                    // Before its file can be taken, as below.
+                    self.free.lock().push(index as u32);
+                    self.spares.lock().push(spare);
+                    continue;
+                }
+                Err(segment) => segment,
             };
             if let Err(e) = unlink(segment.header().number) {
                 let _order = Order::enter(Level::Index);
@@ -1119,6 +1225,74 @@ mod tests {
         assert_eq!(next.place(BLOCK), place, "the index is used again");
         assert_eq!(next.header().number, 2, "the number is not");
         assert_eq!(kept.header().number, 0);
+    }
+
+    /// A segment whose file is for another, unless somebody has it, something links it,
+    /// or it is not known to be as it was written.
+    #[test]
+    fn a_file_is_kept_for_another_segment_or_removed() {
+        for case in [
+            "alone",
+            "captured",
+            "linked",
+            "room shared",
+            "failed",
+            "looked at",
+            "enough",
+        ] {
+            let mut tier = Tier::new();
+            tier.segments = Segments::with_spares(usize::from(case != "enough"));
+            let segment = tier.add(3);
+            write(batch(&segment, 2));
+            segment.sync(|| {}).unwrap();
+            let number = segment.header().number;
+            let name = tier.path.path().join(&tier.files()[0]);
+            let link = tier.path.path().join("link");
+            let inode = segment.file.metadata().unwrap().ino();
+            let (mut captured, mut room) = (None, None);
+            match case {
+                "captured" => captured = Some(segment.captured()),
+                "linked" => std::fs::hard_link(&name, &link).unwrap(),
+                "room shared" => room = Some(segment.charge().clone()),
+                "failed" => {
+                    write(batch(&segment, 1));
+                    let lost = with_failing(["segment data sync"; 2], || segment.sync(|| {}));
+                    lost.unwrap_err();
+                }
+                _ => {}
+            }
+            segment.seal();
+            drop(segment);
+            let looked_at = if case == "looked at" {
+                "segment links"
+            } else {
+                ""
+            };
+            let removed = with_failing([looked_at; 2], || tier.remove_empty().unwrap());
+            assert!(removed, "{case}");
+            let spare = tier.segments.take_spare();
+            assert_eq!(spare.is_some(), case == "alone", "{case}");
+            assert_eq!(name.exists(), case == "alone", "{case}");
+            drop((captured, room));
+            let Some(spare) = spare else {
+                continue;
+            };
+            assert_eq!((spare.number, tier.room.taken()), (number, 4 * 64));
+            assert_eq!(tier.room.lengths(), 3 * 64, "as long as it was written");
+            let header = tier.dir.reuse_segment(number, &spare.file, BLOCK, BLOCK);
+            let next = tier.segments.add_reused(header.unwrap(), spare).unwrap();
+            assert_eq!(next.header().number, number + 1);
+            assert_eq!(next.file.metadata().unwrap().ino(), inode);
+            assert_eq!((tier.room.lengths(), next.synced_end()), (3 * 64, 64));
+            assert_eq!(next.place(0).segment(), 0, "the index is free");
+            // What was there is not read, and the file grows only past its end.
+            assert!(next.read(64, 0).is_err());
+            write(batch(&next, 1));
+            assert_eq!(tier.room.lengths(), 3 * 64);
+            write(batch(&next, 2));
+            assert_eq!(tier.room.lengths(), 4 * 64);
+            assert_eq!(tier.files(), [format!("seg-{}.dat", number + 1)]);
+        }
     }
 
     #[test]
@@ -1688,6 +1862,32 @@ mod loom_tests {
             remover.join().unwrap();
             assert_eq!(room.taken(), if early { BLOCK.into() } else { 0 });
             assert_eq!(segments.files(), usize::from(early));
+        });
+    }
+
+    #[test]
+    fn who_takes_a_file_that_is_kept_finds_its_index() {
+        explore(|| {
+            let room = Arc::new(Room::new(BLOCK.into()));
+            let segments = Arc::new(Segments::with_spares(1));
+            let charge = Charge::take(&room, BLOCK).unwrap();
+            add_charged(&segments, tempfile::tempfile().unwrap(), charge).seal();
+            let remover = {
+                let segments = segments.clone();
+                thread::spawn(move || segments.remove_empty(|_| panic!("it is kept")).unwrap())
+            };
+            if let Some(spare) = segments.take_spare() {
+                let header = SegmentHeader {
+                    region: BLOCK,
+                    align: BLOCK,
+                    number: 2,
+                    tier_id: [0; 16],
+                };
+                assert_eq!(segments.add_reused(header, spare).unwrap().index, 0);
+            }
+            remover.join().unwrap();
+            assert_eq!(room.taken(), u64::from(BLOCK));
+            assert_eq!(segments.files(), 1);
         });
     }
 

@@ -41,6 +41,7 @@ const SMALL: Options = Options {
     batch_len: 256,
     align: 64,
     most_disk_bytes: 4096,
+    spare_files: 2,
     reads: ReadLimits {
         threads: 8,
         admitted: 8,

@@ -882,7 +882,8 @@ What the module guarantees:
   it. A capture links each segment it names while that segment is pinned,
   so the file stays while a published, running or possibly published
   snapshot, a full sync or a backup may read it. A file is reused for a
-  new segment only while the module holds its only link. A reused
+  new segment only while the module holds its only link, and nobody reads
+  it any more; two are kept for that at the most. A reused
   file takes a new number, and each segment's header carries the tier's id
   and its number.
 - **Segment numbers never repeat, across restarts too.** The manifest and

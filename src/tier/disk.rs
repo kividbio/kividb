@@ -15,7 +15,7 @@ use super::format::{
 use super::identity::{NotMade, TierDir};
 use super::reads::{ReadLimits, Reads};
 use super::room::{Charge, Room};
-use super::segment::{Batch, Segment, Segments, Synced};
+use super::segment::{Batch, Segment, Segments, Spare, Synced};
 use super::stop::{Retry, SyncStop};
 use super::sync::mpsc::{Receiver, Sender, channel};
 use super::sync::{
@@ -45,6 +45,10 @@ pub struct Options {
     /// What the segments' files may take together. Each counts at the most it
     /// may grow to, from before it is made.
     pub most_disk_bytes: u64,
+    /// The files of empty segments kept for the next ones. They are written over, and
+    /// a sync then writes nothing of the file but what was put in it. Each counts
+    /// towards `most_disk_bytes`, as long as it is.
+    pub spare_files: usize,
     pub reads: ReadLimits,
 }
 
@@ -89,6 +93,7 @@ impl Options {
             batch_len: 256 << 10,
             align: 4096,
             most_disk_bytes,
+            spare_files: 2,
             reads: ReadLimits {
                 threads: 64,
                 admitted: 64,
@@ -156,6 +161,9 @@ impl DiskStore {
         let unlink = dir.clone();
         let unlink = Box::new(move |number| unlink.unlink_segment(number));
         let (mut records, events) = Records::new(options, may_grow, make, unlink)?;
+        let reuse = dir.clone();
+        records.reuse =
+            Box::new(move |old, file| reuse.reuse_segment(old, file, region, options.align));
         let remove = dir.clone();
         records.remove_dir = Box::new(move |number| remove.remove_capture(number));
         let free = dir.clone();
@@ -370,6 +378,8 @@ impl AsRef<[u8]> for Payload {
 
 type MayGrow = Box<dyn Fn(usize) -> bool + Send + Sync>;
 type MakeSegment = Box<dyn Fn() -> Result<(SegmentHeader, File), NotMade> + Send + Sync>;
+/// Makes a segment in the file of the one with this number.
+type ReuseSegment = Box<dyn Fn(u64, &File) -> Result<SegmentHeader, NotMade> + Send + Sync>;
 type UnlinkSegment = Box<dyn Fn(u64) -> io::Result<()> + Send + Sync>;
 /// By the number of the capture or the snapshot whose directory goes.
 type RemoveDir = Box<dyn Fn(u64) -> io::Result<()> + Send + Sync>;
@@ -421,6 +431,7 @@ struct Records<const GROUP: usize = 256, const GROUPS: usize = 256, const CHUNKS
     sync_stop: Arc<SyncStop>,
     may_grow: MayGrow,
     make: MakeSegment,
+    reuse: ReuseSegment,
     unlink: UnlinkSegment,
     remove_dir: RemoveDir,
     free_bytes: FreeBytes,
@@ -441,6 +452,12 @@ struct Records<const GROUP: usize = 256, const GROUPS: usize = 256, const CHUNKS
     events: Sender<Event>,
     remover: OnceLock<Thread>,
     stopped: AtomicBool,
+}
+
+/// What a segment is made in.
+enum NextFile {
+    Room(Charge),
+    Spare(Spare),
 }
 
 /// The segment that comes into use after the one that is.
@@ -519,7 +536,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
         let (sender, events) = channel();
         let records = Records {
             table: ExtentTable::new(),
-            segments: Segments::default(),
+            segments: Segments::with_spares(options.spare_files),
             open: Mutex::default(),
             making: Mutex::default(),
             made: Condvar::new(),
@@ -531,6 +548,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             sync_stop: Arc::default(),
             may_grow,
             make,
+            reuse: Box::new(|_, _| Err(io::Error::from(io::ErrorKind::Unsupported).into())),
             unlink,
             remove_dir: Box::new(|_| Ok(())),
             free_bytes: Box::new(|| Ok(u64::MAX)),
@@ -634,7 +652,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
                 self.use_segment(Some(segment));
                 continue;
             }
-            let Some(charge) = self.take_room_or_remove() else {
+            let Some(place) = self.take_place_or_remove() else {
                 if !again && let Some(retry) = retry.take() {
                     retry.no_room();
                 }
@@ -642,7 +660,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             };
             // The segment in use stays so until there is another: it may have
             // room for shorter records.
-            match self.make_segment(charge) {
+            match self.make_segment(place) {
                 Ok(segment) => {
                     *next = Next::Wanted;
                     self.use_segment(Some(segment));
@@ -669,7 +687,7 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
     fn make_ahead(&self) -> Option<Duration> {
         const SHORTEST: Duration = Duration::from_millis(100);
         const LONGEST: Duration = Duration::from_secs(60);
-        let (charge, delay) = {
+        let (place, delay) = {
             let mut next = self.making.lock();
             let delay = match *next {
                 Next::Wanted => SHORTEST,
@@ -685,16 +703,16 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
             if self.stopped.load(Relaxed) || self.segments.has_leftovers() {
                 return None;
             }
-            let charge = self.take_room()?;
+            let place = self.take_place()?;
             *next = Next::UnderWay;
-            (charge, delay)
+            (place, delay)
         };
         let mut under_way = UnderWay {
             making: &self.making,
             made: &self.made,
             then: Next::None,
         };
-        match self.make_segment(charge) {
+        match self.make_segment(place) {
             Ok(segment) => {
                 under_way.then = Next::Made(segment);
                 None
@@ -710,7 +728,11 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
 
     /// The room goes to the segment, or to the file that is left of it. With
     /// neither it is given back.
-    fn make_segment(&self, charge: Charge) -> io::Result<Arc<Segment>> {
+    fn make_segment(&self, place: NextFile) -> io::Result<Arc<Segment>> {
+        let charge = match place {
+            NextFile::Room(charge) => charge,
+            NextFile::Spare(spare) => return self.make_segment_in(spare),
+        };
         match (self.make)() {
             Ok((header, file)) => self.segments.add(header, file, charge),
             Err(NotMade { cause, leftover }) => {
@@ -721,6 +743,35 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
                 Err(cause)
             }
         }
+    }
+
+    fn make_segment_in(&self, spare: Spare) -> io::Result<Arc<Segment>> {
+        match (self.reuse)(spare.number, &spare.file) {
+            Ok(header) => self.segments.add_reused(header, spare),
+            Err(NotMade { cause, leftover }) => {
+                let Spare {
+                    number,
+                    file,
+                    charge,
+                } = spare;
+                drop(file);
+                if let Some(header) = leftover {
+                    // It has the one name or the other.
+                    let charge = Arc::new(charge);
+                    self.segments.leave(number, charge.clone());
+                    self.segments.leave(header.number, charge);
+                    self.wake_remover();
+                }
+                Err(cause)
+            }
+        }
+    }
+
+    /// What the next segment is made in, if there is anything: one that was used
+    /// before, and takes no more room.
+    fn take_place(&self) -> Option<NextFile> {
+        let spare = self.segments.take_spare().map(NextFile::Spare);
+        spare.or_else(|| self.take_room().map(NextFile::Room))
     }
 
     /// Whether there is a batch with room, opened now if the segment has it.
@@ -822,10 +873,10 @@ impl<const GROUP: usize, const GROUPS: usize, const CHUNKS: usize> Records<GROUP
     }
 
     /// The same, after what is empty went if need be.
-    fn take_room_or_remove(&self) -> Option<Charge> {
-        self.take_room().or_else(|| {
+    fn take_place_or_remove(&self) -> Option<NextFile> {
+        self.take_place().or_else(|| {
             self.remove_unused();
-            self.take_room()
+            self.take_place()
         })
     }
 
@@ -1171,6 +1222,7 @@ mod tests {
         batch_len: 256,
         align: 64,
         most_disk_bytes: 1 << 20,
+        spare_files: 0,
         reads: ReadLimits {
             threads: 8,
             admitted: 8,
@@ -1242,8 +1294,23 @@ mod tests {
             change: impl Fn(u64, File) -> File + Send + Sync + 'static,
         ) -> Self {
             let files = std::sync::Arc::new(parking_lot::Mutex::new(BTreeMap::new()));
-            let (made, gone) = (files.clone(), files.clone());
-            let next = AtomicU64::new(0);
+            let (made, gone, used) = (files.clone(), files.clone(), files.clone());
+            let next = std::sync::Arc::new(AtomicU64::new(0));
+            let next_used = next.clone();
+            let reuse = move |old: u64, file: &File| {
+                let number = next_used.fetch_add(1, Relaxed);
+                let mut files = used.lock();
+                let kept = files.remove(&old).expect("it is there, and once");
+                files.insert(number, kept);
+                let header = SegmentHeader {
+                    region: 64,
+                    align: 64,
+                    number,
+                    tier_id: [7; 16],
+                };
+                file.write_all_at(&header.encode()?, 0)?;
+                Ok(header)
+            };
             let make = move || {
                 let number = next.fetch_add(1, Relaxed);
                 let file = tempfile::tempfile()?;
@@ -1267,7 +1334,8 @@ mod tests {
                 Box::new(make),
                 Box::new(unlink),
             );
-            let (records, events) = records.unwrap();
+            let (mut records, events) = records.unwrap();
+            records.reuse = Box::new(reuse);
             Fake {
                 records,
                 files,
@@ -3233,7 +3301,10 @@ mod tests {
             let makers = [(); 3].map(|()| {
                 scope.spawn(|| {
                     for _ in 0..500 {
-                        match records.take_room().map(|room| records.make_segment(room)) {
+                        match records
+                            .take_place()
+                            .map(|place| records.make_segment(place))
+                        {
                             Some(Ok(segment)) => segment.seal(),
                             Some(Err(e)) => assert_eq!(e.to_string(), "not made"),
                             None => drop(full.fetch_add(1, Relaxed)),
@@ -3507,7 +3578,11 @@ mod tests {
     fn it_does_what_the_memory_store_does() {
         for seed in 0..100 {
             let mut rng = StdRng::seed_from_u64(seed);
-            let (fake, memory) = (Fake::new(SMALL), MemoryStore::new(1, 1 << 30));
+            let options = Options {
+                spare_files: seed as usize % 4,
+                ..SMALL
+            };
+            let (fake, memory) = (Fake::new(options), MemoryStore::new(1, 1 << 30));
             let mut kept: Vec<(ExtentId, ExtentId, u64, u32)> = Vec::new();
             let mut pins = Vec::new();
             for key in 0..400 {
@@ -3566,6 +3641,13 @@ mod tests {
                 fake.check(id, key, len);
                 fake.records.release(id, len);
             }
+            // Those that are kept go with the last segments.
+            fake.records.use_segment(None);
+            fake.records.remove_empty();
+            assert!(fake.numbers().len() <= options.spare_files, "seed {seed}");
+            fake.records.segments.drop_spares(|number| {
+                fake.files.lock().remove(&number).expect("it is there");
+            });
             fake.check_empty();
         }
     }
@@ -3574,11 +3656,18 @@ mod tests {
     /// that is full at times. A pin is read after its record's release too.
     #[test]
     fn threads_share_a_store() {
+        for spare_files in [0, 2] {
+            share_a_store(spare_files);
+        }
+    }
+
+    fn share_a_store(spare_files: usize) {
         const SEGMENTS: u64 = 8;
         let options = Options {
             segment_len: 16 << 10,
             batch_len: 1 << 10,
             most_disk_bytes: SEGMENTS * (16 << 10),
+            spare_files,
             ..SMALL
         };
         let tier = Tier::new(options);
@@ -3640,8 +3729,17 @@ mod tests {
         let stats = tier.store.stats();
         assert_eq!((stats.records, stats.live_bytes), (0, 0));
         tier.store.records.use_segment(None);
-        tier.wait_for_files(&[]);
+        let until = now() + Duration::from_secs(20);
+        while tier.files().len() > spare_files {
+            assert!(now() < until, "{:?}", tier.files());
+            std::thread::sleep(Duration::from_millis(2));
+        }
         tier.wait_for_next();
+        if spare_files > 0 {
+            let left = tier.store.stats().disk_bytes;
+            assert!(left <= (spare_files as u64 + 1) * (16 << 10), "{left}");
+            return;
+        }
         // The one made ahead of time. A file counts until it is closed, which is
         // after its name went.
         let until = now() + Duration::from_secs(20);
@@ -4067,9 +4165,10 @@ mod tests {
 pub(super) mod loom_tests {
     use super::*;
     use crate::tier::identity::tests::with_failing;
+    use crate::tier::sync::before_file_access;
     use loom::thread;
     use std::pin::Pin;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::task::{Context, Poll, Wake, Waker};
 
     const LEN: u32 = 32;
@@ -4094,6 +4193,17 @@ pub(super) mod loom_tests {
         fails: Option<u64>,
         run: impl Fn(Arc<Records<A, B, C>>, Receiver<Event>) + Send + Sync + 'static,
     ) {
+        explore_spares(preemptions, records, fails, 0, run);
+    }
+
+    /// With so many files of empty segments kept for others.
+    fn explore_spares<const A: usize, const B: usize, const C: usize>(
+        preemptions: Option<usize>,
+        records: u32,
+        fails: Option<u64>,
+        spare_files: usize,
+        run: impl Fn(Arc<Records<A, B, C>>, Receiver<Event>) + Send + Sync + 'static,
+    ) {
         // Written over in each run, by segments that have other numbers: a
         // record of an earlier run is not taken for one of this.
         let files = std::sync::Arc::new([(); 2].map(|()| tempfile::tempfile().unwrap()));
@@ -4102,6 +4212,7 @@ pub(super) mod loom_tests {
             segment_len: 64 * (records + 1),
             batch_len: 64,
             align: 64,
+            spare_files,
             ..Options::new(2 * 64 * u64::from(records + 1))
         };
         let mut model = loom::model::Builder::new();
@@ -4109,7 +4220,17 @@ pub(super) mod loom_tests {
         model.max_branches = 10_000;
         model.check(move || {
             let (files, numbers) = (files.clone(), numbers.clone());
-            let asked = AtomicU64::new(0);
+            let (asked, made) = (AtomicU64::new(0), AtomicUsize::new(0));
+            let next_used = numbers.clone();
+            let reuse = move |_, _: &File| {
+                before_file_access();
+                Ok(SegmentHeader {
+                    region: 64,
+                    align: 64,
+                    number: next_used.fetch_add(1, Relaxed),
+                    tier_id: [0; 16],
+                })
+            };
             let make = move || {
                 if Some(asked.fetch_add(1, Relaxed)) == fails {
                     return Err(io::Error::other("not made").into());
@@ -4121,7 +4242,8 @@ pub(super) mod loom_tests {
                     number,
                     tier_id: [0; 16],
                 };
-                Ok((header, files[number as usize % 2].try_clone()?))
+                let file = made.fetch_add(1, Relaxed) % 2;
+                Ok((header, files[file].try_clone()?))
             };
             let records = Records::new(
                 options,
@@ -4129,7 +4251,8 @@ pub(super) mod loom_tests {
                 Box::new(make),
                 Box::new(|_| Ok(())),
             );
-            let (records, events) = records.unwrap();
+            let (mut records, events) = records.unwrap();
+            records.reuse = Box::new(reuse);
             run(Arc::new(records), events);
         });
     }
@@ -4359,14 +4482,85 @@ pub(super) mod loom_tests {
             let other = {
                 let records = records.clone();
                 thread::spawn(move || {
-                    let charge = records.take_room()?;
-                    Some(records.make_segment(charge).unwrap())
+                    let place = records.take_place()?;
+                    Some(records.make_segment(place).unwrap())
                 })
             };
             let mine = append(&records, 2);
             let other = other.join().unwrap();
             assert!(mine.is_ok() != other.is_some());
             assert_eq!(files(&records), 2);
+        });
+    }
+
+    /// The thread that removes finds the segment empty, and an append needs a file,
+    /// while somebody reads what was in it: by a pin, or by the link of a capture,
+    /// which has the file and not the segment.
+    #[test]
+    fn a_file_is_used_again_only_once_nobody_reads_it() {
+        for captured in [false, true] {
+            explore_spares(Some(3), 1, None, 1, move |records: Arc<Few>, _events| {
+                let id = append(&records, 1).unwrap();
+                records.use_segment(None);
+                let mut pinned = pin(&records, id, 1);
+                if captured {
+                    let (segment, offset) = pinned.at.take().unwrap();
+                    segment.sync(|| {}).unwrap();
+                    pinned.at = Some((Arc::new(segment.captured()), offset));
+                }
+                records.release(id, LEN);
+                let remover = {
+                    let records = records.clone();
+                    thread::spawn(move || records.remove_empty())
+                };
+                let other = {
+                    let records = records.clone();
+                    thread::spawn(move || {
+                        let id = append(&records, 2).unwrap();
+                        // Written over what was there, if it has that file.
+                        records.use_segment(None);
+                        id
+                    })
+                };
+                check(&records, pinned, 1);
+                remover.join().unwrap();
+                let second = other.join().unwrap();
+                check(&records, pin(&records, second, 2), 2);
+                assert!(files(&records) <= 2);
+                // And it is used again.
+                records.use_segment(None);
+                records.remove_empty();
+                let third = append(&records, 3).unwrap();
+                check(&records, pin(&records, second, 2), 2);
+                check(&records, pin(&records, third, 3), 3);
+                assert!(files(&records) <= 2);
+            });
+        }
+    }
+
+    /// Two that need a file, and one that is kept: nobody shares it.
+    #[test]
+    fn a_spare_is_given_to_one() {
+        explore_spares(Some(3), 1, None, 1, |records: Arc<Few>, _events| {
+            let id = append(&records, 1).unwrap();
+            records.use_segment(None);
+            records.release(id, LEN);
+            assert!(records.remove_empty());
+            assert_eq!(files(&records), 1);
+            let maker = {
+                let records = records.clone();
+                thread::spawn(move || {
+                    let place = records.take_place().unwrap();
+                    records.make_segment(place).unwrap().header().number
+                })
+            };
+            let second = append(&records, 2).unwrap();
+            let number = maker.join().unwrap();
+            let (segment, _) = records.hold(second).unwrap();
+            assert_ne!(segment.header().number, number);
+            drop(segment);
+            assert_eq!(files(&records), 2);
+            check(&records, pin(&records, second, 2), 2);
         });
     }
 

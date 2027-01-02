@@ -32,6 +32,10 @@
 //!   what was appended over the whole run, with releases and pauses.
 //! - `noise_mib`: the length of a file that is written and synced meanwhile.
 //! - `disk_mib`: `maxdisk`. Appends `refused` at it are tried again.
+//! - `spares`: how many files of empty segments are kept for the next ones. With 0
+//!   every segment has a new file, which grows as it is written. With more there is
+//!   no `append_next`, `durable_next` or `round_next`: a file that was used before
+//!   does not show when it comes into use.
 //! - `files`: how many files to `create`, and a tenth as many to fill and
 //!   `remove`, in place of rounds.
 //!
@@ -92,6 +96,7 @@ mod bench {
         round_kib: u64,
         keep_mib: u64,
         disk_mib: u64,
+        spares: usize,
         mib_s: f64,
         noise_mib: usize,
         files: usize,
@@ -110,6 +115,7 @@ mod bench {
                 round_kib: 4096,
                 keep_mib: 512,
                 disk_mib: 1 << 20,
+                spares: 0,
                 mib_s: 0.0,
                 noise_mib: 0,
                 files: 0,
@@ -127,6 +133,7 @@ mod bench {
                     "round_kib" => run.round_kib = value.parse().unwrap(),
                     "keep_mib" => run.keep_mib = value.parse().unwrap(),
                     "disk_mib" => run.disk_mib = value.parse().unwrap(),
+                    "spares" => run.spares = value.parse().unwrap(),
                     "mib_s" => run.mib_s = value.parse().unwrap(),
                     "noise_mib" => run.noise_mib = value.parse().unwrap(),
                     "files" => run.files = value.parse().unwrap(),
@@ -209,6 +216,7 @@ mod bench {
 
     fn rounds(run: &Run, dir: &Path) {
         let mut options = Options::new(run.disk_mib << 20);
+        options.spare_files = run.spares;
         options.segment_len = run.segment_mib << 20;
         let store = DiskStore::new(TierDir::create(dir).unwrap(), options, |_| true).unwrap();
         let payload = noise(run.len as usize);
@@ -292,11 +300,18 @@ mod bench {
         let mib_s = bytes as f64 / (1 << 20) as f64 / began.elapsed().as_secs_f64();
         let print = |what, took| line(run, what, took, mib_s, refused);
         print("append", appends);
-        print("append_next", append_next);
+        let next = run.spares == 0;
+        if next {
+            print("append_next", append_next);
+        }
         print("durable", durables);
-        print("durable_next", durable_next);
+        if next {
+            print("durable_next", durable_next);
+        }
         print("round", whole);
-        print("round_next", round_next);
+        if next {
+            print("round_next", round_next);
+        }
     }
 
     /// The segment in use: the highest number of a file with more than a header.
